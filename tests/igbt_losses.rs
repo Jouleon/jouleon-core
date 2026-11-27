@@ -149,7 +149,7 @@ fn switching_energy_power_law_scaling() {
     );
     assert_rel(
         diode().e_rec(25.0, 150.0, 75.0).unwrap(),
-        0.18946457081379978e-3 * 0.7,
+        0.189_464_570_813_799_8e-3 * 0.7,
         1e-12,
     );
     // Linear special case (Graovac/Pürschel): half current, half voltage → a quarter.
