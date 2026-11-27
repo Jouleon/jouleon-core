@@ -231,7 +231,12 @@ proptest! {
         let a = op.losses_coupled(&fet, &fet, (r, r), t_a).unwrap();
         let b = higher.losses_coupled(&fet, &fet, (r, r), t_a).unwrap();
         prop_assert!(a.t_j_high_side <= b.t_j_high_side + 2e-6, "{a:?} vs {b:?}");
-        prop_assert!(a.t_j_low_side <= b.t_j_low_side + 2e-6, "{a:?} vs {b:?}");
+        // Low side only while the valley I_out − ΔI/2 ≥ 0: in forced CCM its hard turn-off
+        // at |I_out − ΔI/2| (symmetric switching rule, #42) shrinks as I_out rises, so its
+        // loss and T_j may fall.
+        if op.i_out >= op.i_ripple / 2.0 {
+            prop_assert!(a.t_j_low_side <= b.t_j_low_side + 2e-6, "{a:?} vs {b:?}");
+        }
     }
 
     #[test]

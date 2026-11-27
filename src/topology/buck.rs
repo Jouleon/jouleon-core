@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::commutation::HardSwitchedCurrents;
 use crate::losses::{Losses, MosfetParams};
 use crate::{Error, Result};
 
@@ -79,9 +80,16 @@ impl BuckOperatingPoint {
 
     /// Loss calculation for the given junction temperatures (high side, low side) in °C.
     ///
-    /// The high side switches hard at the valley (turn-on) and peak (turn-off) current;
-    /// the low side switches at zero voltage (synchronous rectifier), so only conduction loss
-    /// is counted for it in this phase-0 model.
+    /// Switching losses follow the symmetric hard/soft rule of a phase leg
+    /// ([`HardSwitchedCurrents`], issue #42): the inductor current at each commutation decides
+    /// which switch commutates against V_in. With the valley I_v = I_out − ΔI/2 and the peak
+    /// I_p = I_out + ΔI/2:
+    /// - I_p > 0: high-side hard turn-off at I_p, low-side ZVS turn-on;
+    /// - I_v > 0: high-side hard turn-on at I_v, low-side turn-off into its body diode (soft);
+    /// - I_v < 0 (forced CCM): high-side ZVS turn-on, low-side hard turn-off at |I_v|.
+    ///
+    /// Energies scale linearly from the datasheet point:
+    /// P_sw = f_sw · (E_on·I_on + E_off·I_off)/I_ref · V_in/V_ref per switch.
     ///
     /// # Errors
     ///
@@ -121,19 +129,18 @@ impl BuckOperatingPoint {
         t_j: (f64, f64),
     ) -> Result<BuckLosses> {
         let (i_hs, i_ls) = self.switch_rms_currents();
-        let i_on = (self.i_out - self.i_ripple / 2.0).max(0.0);
-        let i_off = self.i_out + self.i_ripple / 2.0;
-        let sw = self.f_sw
-            * (hs.e_on_ref * i_on / hs.i_ref + hs.e_off_ref * i_off / hs.i_ref)
-            * (self.v_in / hs.v_ref);
+        let i_valley = self.i_out - self.i_ripple / 2.0;
+        let i_peak = self.i_out + self.i_ripple / 2.0;
+        let (sw_hs, sw_ls) = HardSwitchedCurrents::from_commutation_currents(i_valley, i_peak)?
+            .mosfet_switching_losses(hs, ls, self.v_in, self.f_sw)?;
         Ok(BuckLosses {
             high_side: Losses {
                 conduction: hs.conduction_loss(i_hs, t_j.0),
-                switching: sw,
+                switching: sw_hs,
             },
             low_side: Losses {
                 conduction: ls.conduction_loss(i_ls, t_j.1),
-                switching: 0.0,
+                switching: sw_ls,
             },
         })
     }
@@ -199,6 +206,72 @@ mod tests {
         // Switching: 100 kHz · 20 µJ = 2 W.
         assert!((l.high_side.switching - 2.0).abs() < 1e-12);
         assert!((l.total() - 3.0).abs() < 1e-12);
+    }
+
+    /// Generic `example-si-100v` part: E_on = 60 µJ, E_off = 40 µJ at 50 A / 50 V.
+    fn si() -> MosfetParams {
+        MosfetParams {
+            r_ds_on_25: 4e-3,
+            r_ds_on_tc: 0.007,
+            e_on_ref: 60e-6,
+            e_off_ref: 40e-6,
+            i_ref: 50.0,
+            v_ref: 50.0,
+        }
+    }
+
+    #[test]
+    fn negative_valley_low_side_turns_off_hard() {
+        // Issue #42, case topology/buck-forced-ccm-zvs: 48 V → 12 V, I = 2 A, ΔI = 8 A,
+        // 200 kHz: valley −2 A, peak 6 A.
+        let op = BuckOperatingPoint {
+            v_in: 48.0,
+            v_out: 12.0,
+            i_out: 2.0,
+            i_ripple: 8.0,
+            f_sw: 200e3,
+        };
+        let l = op.losses(&si(), &si(), (25.0, 25.0)).unwrap();
+        // HS: ZVS turn-on, hard turn-off at 6 A: 200e3 · 40 µJ · 6/50 · 48/50 = 0.9216 W.
+        assert!((l.high_side.switching - 0.9216).abs() < 1e-12);
+        // LS: hard turn-off at |−2 A|: 200e3 · 40 µJ · 2/50 · 48/50 = 0.3072 W.
+        assert!((l.low_side.switching - 0.3072).abs() < 1e-12);
+        // Conduction at 25 °C: I_L,rms² = 4 + 64/12 = 28/3 A²; LS gets (1 − D) = 0.75 of it:
+        // 7 A² · 4 mΩ = 28 mW; HS 7/3 A² · 4 mΩ = 9.3333 mW.
+        assert!((l.low_side.conduction - 0.028).abs() < 1e-15);
+        assert!((l.high_side.conduction - 0.028 / 3.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn positive_valley_low_side_switches_soft() {
+        // 48 V → 12 V, I = 20 A, ΔI = 4 A, 200 kHz: valley 18 A, peak 22 A.
+        let op = BuckOperatingPoint {
+            v_in: 48.0,
+            v_out: 12.0,
+            i_out: 20.0,
+            i_ripple: 4.0,
+            f_sw: 200e3,
+        };
+        let l = op.losses(&si(), &si(), (25.0, 25.0)).unwrap();
+        // HS: 200e3 · (60 µJ · 18 + 40 µJ · 22)/50 · 48/50 = 200e3 · 39.2 µJ · 0.96 = 7.5264 W.
+        assert!((l.high_side.switching - 7.5264).abs() < 1e-12);
+        assert_eq!(l.low_side.switching, 0.0);
+    }
+
+    #[test]
+    fn zero_valley_counts_no_turn_on_or_low_side_loss() {
+        // I = 2 A, ΔI = 4 A: valley exactly 0 A, peak 4 A at 50 V, 100 kHz.
+        let op = BuckOperatingPoint {
+            v_in: 50.0,
+            v_out: 25.0,
+            i_out: 2.0,
+            i_ripple: 4.0,
+            f_sw: 100e3,
+        };
+        let l = op.losses(&si(), &si(), (25.0, 25.0)).unwrap();
+        // HS: 100e3 · 40 µJ · 4/50 = 0.32 W.
+        assert!((l.high_side.switching - 0.32).abs() < 1e-12);
+        assert_eq!(l.low_side.switching, 0.0);
     }
 
     #[test]
