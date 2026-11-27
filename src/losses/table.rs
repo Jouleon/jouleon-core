@@ -18,7 +18,10 @@
 //! **Extrapolation** is clamped: outside the grid the value at the nearest boundary is used and
 //! the axis is flagged in [`Extrapolation`]. Consequence: below the smallest tabulated current
 //! the energy stays at its boundary value instead of falling to 0; add a point at I = 0 with
-//! E = 0 when the datasheet curve starts at the origin.
+//! E = 0 when the datasheet curve starts at the origin. Above the largest tabulated current
+//! (and temperature) the energy keeps rising in reality, so a clamped value there is a lower
+//! bound, not a conservative estimate. Callers must surface [`Extrapolation::any`] to the user
+//! as a warning.
 //!
 //! Grid points are reproduced exactly: at a grid coordinate the interpolation weight is exactly
 //! 0 or 1 in IEEE arithmetic, so no rounding enters.
@@ -203,9 +206,10 @@ impl SwitchingEnergyTable {
         })
     }
 
-    /// Switching loss in W: `f_sw · E(i, v, t_j)` with `f_sw` in Hz (≥ 0), `i` in A, `v` in V
-    /// and `t_j` in °C. The extrapolation flags are those of [`Self::energy`].
-    pub fn switching_loss(&self, i: f64, v: f64, t_j: f64, f_sw: f64) -> Result<TableValue> {
+    /// Switching loss in W: `f_sw · E(i, v, t_j)` with `i` in A, `v` in V, `f_sw` in Hz (≥ 0)
+    /// and `t_j` in °C. Argument order as in [`super::IgbtParams::switching_loss`]. The
+    /// extrapolation flags are those of [`Self::energy`].
+    pub fn switching_loss(&self, i: f64, v: f64, f_sw: f64, t_j: f64) -> Result<TableValue> {
         if !(f_sw.is_finite() && f_sw >= 0.0) {
             return Err(Error::InvalidParameter(format!(
                 "f_sw must be finite and ≥ 0, got {f_sw}"
@@ -292,7 +296,7 @@ mod tests {
     fn rejects_invalid_tables_and_inputs() {
         let ok = table();
         assert!(ok.energy(f64::NAN, 300.0, 25.0).is_err());
-        assert!(ok.switching_loss(10.0, 300.0, 25.0, -1.0).is_err());
+        assert!(ok.switching_loss(10.0, 300.0, -1.0, 25.0).is_err());
         let mut bad = ok.clone();
         bad.energies.pop();
         assert!(bad.energy(10.0, 300.0, 25.0).is_err());

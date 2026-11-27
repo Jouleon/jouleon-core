@@ -100,7 +100,7 @@ fn clamped_extrapolation_with_flags() {
         &[300.0, 600.0, 800.0],
         &[25.0, 150.0],
     );
-    let r = t.switching_loss(200.0, 1000.0, 0.0, 20e3).unwrap();
+    let r = t.switching_loss(200.0, 1000.0, 20e3, 0.0).unwrap();
     assert_rel(r.value, 0.108, 1e-12);
     assert_eq!(
         r.extrapolated,
