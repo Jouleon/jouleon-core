@@ -16,22 +16,26 @@ pub mod igbt;
 pub mod table;
 
 pub use igbt::{DiodeParams, EnergyScaling, IgbtParams, SwitchOperatingPoint};
+
+use crate::Result;
+use igbt::{check_finite, check_non_negative, check_positive, slope_resistance};
 pub use table::{Extrapolation, SwitchingEnergyTable, TableValue};
 
 /// MOSFET parameters taken from a datasheet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MosfetParams {
-    /// On-state resistance at 25 °C in Ω.
+    /// On-state resistance at 25 °C in Ω. Range: finite, ≥ 0.
     pub r_ds_on_25: f64,
     /// Linear temperature coefficient of R_DS(on) in 1/K (e.g. 0.006 for +0.6 %/K).
+    /// Range: finite.
     pub r_ds_on_tc: f64,
-    /// Turn-on energy at the reference point in J.
+    /// Turn-on energy at the reference point in J. Range: finite, ≥ 0.
     pub e_on_ref: f64,
-    /// Turn-off energy at the reference point in J.
+    /// Turn-off energy at the reference point in J. Range: finite, ≥ 0.
     pub e_off_ref: f64,
-    /// Reference current of the switching energies in A.
+    /// Reference current of the switching energies in A. Range: finite, > 0.
     pub i_ref: f64,
-    /// Reference voltage of the switching energies in V.
+    /// Reference voltage of the switching energies in V. Range: finite, > 0.
     pub v_ref: f64,
 }
 
@@ -62,6 +66,26 @@ impl std::ops::Add for Losses {
 }
 
 impl MosfetParams {
+    /// Checks the parameter ranges given in the field docs: `r_ds_on_25` (Ω), `e_on_ref` and
+    /// `e_off_ref` (J) finite and ≥ 0, `r_ds_on_tc` (1/K) finite, `i_ref` (A) and `v_ref` (V)
+    /// finite and > 0. Returns [`crate::Error::InvalidParameter`] naming the first bad field.
+    pub fn validate(&self) -> Result<()> {
+        check_non_negative("r_ds_on_25 (Ω)", self.r_ds_on_25)?;
+        check_finite("r_ds_on_tc (1/K)", self.r_ds_on_tc)?;
+        check_non_negative("e_on_ref (J)", self.e_on_ref)?;
+        check_non_negative("e_off_ref (J)", self.e_off_ref)?;
+        check_positive("i_ref (A)", self.i_ref)?;
+        check_positive("v_ref (V)", self.v_ref)
+    }
+
+    /// R_DS(on) in Ω at junction temperature `t_j` in °C, like [`MosfetParams::r_ds_on`] but
+    /// checked: `t_j` must be finite and above −273.15 °C, and the linear model
+    /// `R_25·(1 + TC·(T_j − 25 °C))` must not be negative there (a temperature coefficient
+    /// extrapolated too far). Errors are [`crate::Error::InvalidParameter`].
+    pub fn r_ds_on_checked(&self, t_j: f64) -> Result<f64> {
+        slope_resistance("R_DS(on)", self.r_ds_on_25, self.r_ds_on_tc, 25.0, t_j)
+    }
+
     /// R_DS(on) in Ω at junction temperature `t_j` in °C.
     pub fn r_ds_on(&self, t_j: f64) -> f64 {
         self.r_ds_on_25 * (1.0 + self.r_ds_on_tc * (t_j - 25.0))
@@ -106,5 +130,62 @@ mod tests {
         assert!((f.switching_loss(20.0, 400.0, 10e3) - 1.5).abs() < 1e-12);
         // Half current, half voltage → a quarter.
         assert!((f.switching_loss(10.0, 200.0, 10e3) - 0.375).abs() < 1e-12);
+    }
+
+    #[test]
+    fn validate_ranges() {
+        assert!(fet().validate().is_ok());
+        let ideal = MosfetParams {
+            r_ds_on_25: 0.0,
+            r_ds_on_tc: -0.001,
+            e_on_ref: 0.0,
+            e_off_ref: 0.0,
+            ..fet()
+        };
+        assert!(ideal.validate().is_ok());
+        let bad = [
+            MosfetParams {
+                r_ds_on_25: -1e-3,
+                ..fet()
+            },
+            MosfetParams {
+                r_ds_on_25: f64::NAN,
+                ..fet()
+            },
+            MosfetParams {
+                r_ds_on_tc: f64::INFINITY,
+                ..fet()
+            },
+            MosfetParams {
+                e_on_ref: -1e-6,
+                ..fet()
+            },
+            MosfetParams {
+                e_off_ref: f64::INFINITY,
+                ..fet()
+            },
+            MosfetParams {
+                i_ref: 0.0,
+                ..fet()
+            },
+            MosfetParams {
+                v_ref: f64::NAN,
+                ..fet()
+            },
+        ];
+        for b in bad {
+            assert!(b.validate().is_err(), "{b:?}");
+        }
+    }
+
+    #[test]
+    fn r_ds_on_checked_range() {
+        // 10 mΩ · (1 + 0.005 · 100) = 15 mΩ, same as the unchecked model.
+        assert!((fet().r_ds_on_checked(125.0).unwrap() - 0.015).abs() < 1e-12);
+        // 1 + 0.005 · (−225 − 25) = −0.25 < 0: extrapolated too far.
+        assert!(fet().r_ds_on_checked(-225.0).is_err());
+        for t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -273.15, -300.0] {
+            assert!(fet().r_ds_on_checked(t).is_err(), "{t}");
+        }
     }
 }
