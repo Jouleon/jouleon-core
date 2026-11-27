@@ -266,7 +266,10 @@ impl HalfBridgeOperatingPoint {
     /// # Errors
     ///
     /// [`Error::InvalidParameter`] for the input errors of [`Self::losses`], an invalid thermal
-    /// resistance or ambient temperature; [`Error::NoConvergence`] for thermal runaway.
+    /// resistance or ambient temperature; [`Error::NoConvergence`] for thermal runaway. An
+    /// error of [`Self::losses`] inside the iteration (e.g. R_DS(on) turning negative at an
+    /// iterate) becomes a NaN loss there and is therefore also reported as
+    /// [`Error::NoConvergence`].
     pub fn losses_coupled(
         &self,
         hs: &MosfetParams,
@@ -279,6 +282,10 @@ impl HalfBridgeOperatingPoint {
         check_thermal_inputs(r_th_ja.0, t_ambient)?;
         check_thermal_inputs(r_th_ja.1, t_ambient)?;
         check_switches(hs, ls, (t_ambient, t_ambient))?;
+        // The losses are separable per switch: the HS loss depends only on the HS junction
+        // temperature and vice versa (no shared thermal path, switching loss independent of
+        // T_j). Holding the other switch at 25 °C while solving one is therefore exact; it
+        // would not be with a shared heat sink or a temperature-dependent cross term.
         let hs_res = solve_junction_temperature(
             |t| {
                 self.losses(hs, ls, (t, 25.0))
@@ -455,8 +462,8 @@ mod tests {
     #[test]
     fn mirror_at_half_duty_swaps_losses() {
         // At D = 0.5, i_l_avg → −i_l_avg with HS ↔ LS swapped maps the circuit onto itself
-        // (module docs), so every per-switch quantity swaps; the average currents also change
-        // sign by the drain-to-source convention (|·| swaps).
+        // (module docs), so every per-switch quantity swaps, the signed average currents
+        // (drain-to-source) included: D·I of the HS equals −(1 − D)·(−I) of the mirrored LS.
         for (i, di) in [(20.0, 8.0), (3.0, 10.0), (-7.0, 2.0), (0.0, 4.0)] {
             let a = op(400.0, 200.0, i, di, 50e3)
                 .losses(&si(), &other(), (60.0, 90.0))
@@ -501,6 +508,13 @@ mod tests {
             b.high_side.losses.conduction,
             1e-12,
         );
+        // Currents: RMS swaps (D·i² ↔ (1 − D')·i² with D' = 1 − D), and the signed averages
+        // swap: HS D·I = 0.25 · 15 = 3.75 A equals LS −(1 − 0.75)·(−15) = 3.75 A.
+        close(a.high_side.i_rms, b.low_side.i_rms, 1e-12);
+        close(a.low_side.i_rms, b.high_side.i_rms, 1e-12);
+        close(a.high_side.i_avg, 3.75, 1e-15);
+        close(a.high_side.i_avg, b.low_side.i_avg, 1e-12);
+        close(a.low_side.i_avg, b.high_side.i_avg, 1e-12);
     }
 
     #[test]
@@ -575,8 +589,7 @@ mod tests {
 
     #[test]
     fn runaway_is_no_convergence() {
-        // Loop gain R·P_c0·α = 100 · 1.204 · 0.007 ≈ 0.84 for the LS at R_ds,25 = 4 mΩ; with
-        // R_th = 1000 K/W it is ≫ 1.
+        // LS loop gain R·P_c0·α = 1000 · 1.204 · 0.007 = 8.4 > 1 (P_c0 = 301 A² · 4 mΩ).
         let r = op(48.0, 12.0, -20.0, 4.0, 200e3).losses_coupled(&si(), &si(), (1.0, 1000.0), 40.0);
         assert!(matches!(r, Err(Error::NoConvergence { .. })), "{r:?}");
     }
