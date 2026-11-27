@@ -210,7 +210,7 @@ impl SharedHeatsink {
             )));
         }
         for (k, d) in self.devices.iter().enumerate() {
-            Foster::new(d.junction_case.elements.clone())?;
+            d.junction_case.validate()?;
             if !pos(d.junction_case.r_th()) || !pos(d.r_case_sink) {
                 return Err(Error::InvalidParameter(format!(
                     "device {k}: R_th,jc = {} K/W and r_case_sink = {} K/W must be finite and > 0",

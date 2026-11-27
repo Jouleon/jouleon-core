@@ -28,19 +28,31 @@ pub struct FosterElement {
 /// A Foster thermal network (e.g. junction to case from a datasheet).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Foster {
-    /// RC elements; each needs `r ≥ 0` (K/W) and `tau > 0` (s).
+    /// RC elements; each needs finite `r ≥ 0` (K/W) and finite `tau > 0` (s).
     pub elements: Vec<FosterElement>,
 }
 
 impl Foster {
-    /// Creates a Foster network; every element needs `r ≥ 0` in K/W and `tau > 0` in s.
+    /// Creates a Foster network; every element needs finite `r ≥ 0` in K/W and finite
+    /// `tau > 0` in s.
     pub fn new(elements: Vec<FosterElement>) -> Result<Self> {
-        for e in &elements {
-            if !(e.r >= 0.0 && e.tau > 0.0) {
-                return Err(Error::InvalidParameter(format!("Foster element {e:?}")));
+        let foster = Self { elements };
+        foster.validate()?;
+        Ok(foster)
+    }
+
+    /// Checks that every element has finite `r ≥ 0` (K/W) and finite `tau > 0` (s). An
+    /// infinite `r` or `tau` has no physical meaning (and makes `Z_th(t)` NaN for `r = ∞`).
+    pub fn validate(&self) -> Result<()> {
+        for (k, e) in self.elements.iter().enumerate() {
+            if !(e.r.is_finite() && e.r >= 0.0 && e.tau.is_finite() && e.tau > 0.0) {
+                return Err(Error::InvalidParameter(format!(
+                    "Foster element {k}: r = {} K/W must be finite and >= 0, tau = {} s finite and > 0",
+                    e.r, e.tau
+                )));
             }
         }
-        Ok(Self { elements })
+        Ok(())
     }
 
     /// Steady-state thermal resistance R_th = Σ R_i in K/W.
@@ -104,6 +116,29 @@ mod tests {
     fn z_th_single_time_constant() {
         let f = Foster::new(vec![FosterElement { r: 1.0, tau: 1.0 }]).unwrap();
         assert!((f.z_th(1.0) - (1.0 - (-1.0f64).exp())).abs() < 1e-12);
+    }
+
+    #[test]
+    fn foster_rejects_non_finite_elements() {
+        for e in [
+            FosterElement {
+                r: f64::INFINITY,
+                tau: 1.0,
+            },
+            FosterElement {
+                r: 1.0,
+                tau: f64::INFINITY,
+            },
+            FosterElement {
+                r: f64::NAN,
+                tau: 1.0,
+            },
+            FosterElement { r: -1.0, tau: 1.0 },
+            FosterElement { r: 1.0, tau: 0.0 },
+        ] {
+            assert!(Foster::new(vec![e]).is_err(), "{e:?}");
+        }
+        assert!(Foster::new(vec![FosterElement { r: 0.0, tau: 1.0 }]).is_ok());
     }
 
     #[test]
