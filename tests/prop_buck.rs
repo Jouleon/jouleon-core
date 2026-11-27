@@ -310,7 +310,7 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "bug: P1-VER-03 B1 – buck operating point accepts ±inf fields and returns inf/NaN losses"]
+    #[ignore = "bug: #37 P1-CORE-08 B1 – buck operating point accepts ±inf fields and returns inf/NaN losses"]
     fn infinite_field_is_rejected(
         op in op_strategy(), fet in fet_strategy(), field in 0usize..5, neg in any::<bool>()
     ) {
@@ -328,7 +328,7 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "bug: P1-VER-03 B2 – BuckOperatingPoint::losses does not validate MosfetParams and returns NaN/inf/negative losses"]
+    #[ignore = "bug: #37 P1-CORE-08 B2 – BuckOperatingPoint::losses does not validate MosfetParams and returns NaN/inf/negative losses"]
     fn invalid_mosfet_params_are_rejected(
         op in op_strategy(), fet in fet_strategy(), field in 0usize..6, which in 0usize..3
     ) {
@@ -351,7 +351,7 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "bug: P1-VER-03 B3 – BuckOperatingPoint::losses accepts a non-finite junction temperature and returns NaN/inf"]
+    #[ignore = "bug: #37 P1-CORE-08 B3 – BuckOperatingPoint::losses accepts a non-finite junction temperature and returns NaN/inf"]
     fn non_finite_junction_temperature_is_rejected(
         op in op_strategy(), fet in fet_strategy(), which in 0usize..3, side in any::<bool>()
     ) {

@@ -139,7 +139,7 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "bug: P1-VER-03 B5 – Foster::new accepts infinite R or τ"]
+    #[ignore = "bug: #37 P1-CORE-08 B5 – Foster::new accepts infinite R or τ"]
     fn foster_rejects_infinite_elements(r in 0.0f64..2.0, tau in 1e-6f64..10.0, which in 0usize..2) {
         let e = if which == 0 {
             FosterElement { r: f64::INFINITY, tau }
@@ -273,7 +273,7 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "bug: P1-VER-03 B6 – Network::solve accepts a non-finite current source and returns NaN/inf potentials"]
+    #[ignore = "bug: #37 P1-CORE-08 B6 – Network::solve accepts a non-finite current source and returns NaN/inf potentials"]
     fn non_finite_source_is_rejected(case in net_strategy(), which in 0usize..3) {
         let mut net = case.build(&case.sources);
         net.add_current_source(Some(0), [f64::NAN, f64::INFINITY, f64::NEG_INFINITY][which]);
@@ -282,7 +282,7 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "bug: P1-VER-03 B7 – Network::solve panics (index out of bounds) for a node index ≥ node_count"]
+    #[ignore = "bug: #37 P1-CORE-08 B7 – Network::solve panics (index out of bounds) for a node index ≥ node_count"]
     fn out_of_range_node_is_an_error_not_a_panic(case in net_strategy(), extra in 0usize..3) {
         let mut net = case.build(&case.sources);
         net.add_resistance(Some(case.n + extra), None, 1.0);
