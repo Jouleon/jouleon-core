@@ -6,5 +6,7 @@
 //! the same way.
 
 pub mod buck;
+pub mod commutation;
 
 pub use buck::{BuckLosses, BuckOperatingPoint, BuckThermalResult};
+pub use commutation::HardSwitchedCurrents;
