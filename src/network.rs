@@ -54,15 +54,44 @@ impl Network {
         self
     }
 
+    /// Checks that node `n` is the reference node or an index below [`Network::node_count`].
+    fn check_node(&self, n: Node) -> Result<()> {
+        match n {
+            Some(k) if k >= self.nodes => Err(Error::InvalidParameter(format!(
+                "node {k} out of range (network has {} nodes)",
+                self.nodes
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// Solves `G · v = i` and returns the node potentials.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for a node index ≥ [`Network::node_count`], a non-finite
+    /// conductance or a non-finite source; [`Error::SingularMatrix`] for a singular system
+    /// (e.g. a floating node) or a non-finite solution. Never NaN, never a panic.
     pub fn solve(&self) -> Result<Vec<f64>> {
         let n = self.nodes;
-        let mut g = vec![vec![0.0; n]; n];
-        let mut rhs = vec![0.0; n];
         for &(a, b, cond) in &self.conductances {
+            self.check_node(a)?;
+            self.check_node(b)?;
             if !cond.is_finite() {
                 return Err(Error::InvalidParameter(format!("conductance {cond}")));
             }
+        }
+        for &(node, i) in &self.sources {
+            self.check_node(node)?;
+            if !i.is_finite() {
+                return Err(Error::InvalidParameter(format!(
+                    "current source {i} must be finite"
+                )));
+            }
+        }
+        let mut g = vec![vec![0.0; n]; n];
+        let mut rhs = vec![0.0; n];
+        for &(a, b, cond) in &self.conductances {
             if let Some(a) = a {
                 g[a][a] += cond;
             }
@@ -84,8 +113,16 @@ impl Network {
 }
 
 /// Solves a dense linear system with Gaussian elimination and partial pivoting.
+///
+/// `a` must be square with `b.len()` rows and columns, otherwise [`Error::InvalidParameter`].
+/// A (numerically) singular matrix or a non-finite solution gives [`Error::SingularMatrix`].
 pub fn solve_dense(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Result<Vec<f64>> {
     let n = b.len();
+    if a.len() != n || a.iter().any(|row| row.len() != n) {
+        return Err(Error::InvalidParameter(format!(
+            "dense system: matrix is not {n} × {n} for a right-hand side of length {n}"
+        )));
+    }
     for col in 0..n {
         let pivot = (col..n)
             .max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))
@@ -111,7 +148,11 @@ pub fn solve_dense(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Result<Vec<f64>> {
         let s: f64 = (row + 1..n).map(|k| a[row][k] * x[k]).sum();
         x[row] = (b[row] - s) / a[row][row];
     }
-    Ok(x)
+    if x.iter().all(|v| v.is_finite()) {
+        Ok(x)
+    } else {
+        Err(Error::SingularMatrix)
+    }
 }
 
 #[cfg(test)]
@@ -135,5 +176,35 @@ mod tests {
         let mut net = Network::new(2);
         net.add_resistance(Some(0), None, 1.0);
         assert_eq!(net.solve(), Err(Error::SingularMatrix));
+    }
+
+    #[test]
+    fn invalid_nodes_and_sources_are_errors() {
+        let mut net = Network::new(1);
+        net.add_resistance(Some(0), None, 1.0)
+            .add_resistance(Some(1), None, 1.0);
+        assert!(matches!(net.solve(), Err(Error::InvalidParameter(_))));
+        let mut net = Network::new(1);
+        net.add_resistance(Some(0), None, 1.0)
+            .add_current_source(Some(3), 1.0);
+        assert!(matches!(net.solve(), Err(Error::InvalidParameter(_))));
+        for i in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut net = Network::new(1);
+            net.add_resistance(Some(0), None, 1.0)
+                .add_current_source(Some(0), i);
+            assert!(matches!(net.solve(), Err(Error::InvalidParameter(_))));
+        }
+        // A current source into the reference node is valid and has no effect.
+        let mut net = Network::new(1);
+        net.add_resistance(Some(0), None, 2.0)
+            .add_current_source(None, f64::MAX)
+            .add_current_source(Some(0), 1.0);
+        assert_eq!(net.solve(), Ok(vec![2.0]));
+    }
+
+    #[test]
+    fn solve_dense_rejects_mismatched_dimensions() {
+        assert!(solve_dense(vec![vec![1.0]], vec![1.0, 2.0]).is_err());
+        assert!(solve_dense(vec![vec![1.0, 0.0], vec![0.0]], vec![1.0, 2.0]).is_err());
     }
 }

@@ -24,7 +24,10 @@ pub struct CoupledResult {
 
 /// Iterates `T_j = T_a + R_th · P(T_j)` until the temperature changes less than `tol` K.
 ///
-/// `loss_at` returns the loss in W for a junction temperature in °C. Thermal runaway shows up
+/// `loss_at` returns the loss in W for a junction temperature in °C. `r_th_ja` in K/W must be
+/// finite and `≥ 0` (a negative resistance would let the junction run colder than ambient
+/// while dissipating), `t_ambient` in °C finite and above −273.15 °C and `tol` in K finite and
+/// `> 0`; otherwise [`Error::InvalidParameter`]. Thermal runaway and a non-finite loss show up
 /// as [`Error::NoConvergence`].
 pub fn solve_junction_temperature(
     loss_at: impl Fn(f64) -> f64,
@@ -33,6 +36,12 @@ pub fn solve_junction_temperature(
     tol: f64,
     max_iter: usize,
 ) -> Result<CoupledResult> {
+    check_thermal_inputs(r_th_ja, t_ambient)?;
+    if !(tol.is_finite() && tol > 0.0) {
+        return Err(Error::InvalidParameter(format!(
+            "tolerance tol = {tol} K must be finite and > 0"
+        )));
+    }
     let mut t_j = t_ambient;
     for iterations in 1..=max_iter {
         let loss = loss_at(t_j);
@@ -41,9 +50,13 @@ pub fn solve_junction_temperature(
             break;
         }
         if (next - t_j).abs() < tol {
+            let loss = loss_at(next);
+            if !loss.is_finite() {
+                break;
+            }
             return Ok(CoupledResult {
                 t_j: next,
-                loss: loss_at(next),
+                loss,
                 iterations,
             });
         }
@@ -52,6 +65,17 @@ pub fn solve_junction_temperature(
     Err(Error::NoConvergence {
         iterations: max_iter,
     })
+}
+
+/// Checks a single-device thermal path: `r_th_ja` in K/W finite and `≥ 0`, `t_ambient` in °C
+/// finite and above −273.15 °C.
+pub(crate) fn check_thermal_inputs(r_th_ja: f64, t_ambient: f64) -> Result<()> {
+    if !(r_th_ja.is_finite() && r_th_ja >= 0.0) {
+        return Err(Error::InvalidParameter(format!(
+            "thermal resistance r_th_ja = {r_th_ja} K/W must be finite and >= 0"
+        )));
+    }
+    check_t_ambient(t_ambient)
 }
 
 /// Options of the multi-device fixed-point iteration [`solve_network_coupled`].
@@ -308,5 +332,28 @@ mod tests {
         let res =
             solve_junction_temperature(|t| 10.0 * (1.0 + 0.1 * (t - 25.0)), 2.0, 25.0, 1e-6, 100);
         assert!(matches!(res, Err(Error::NoConvergence { .. })));
+    }
+
+    #[test]
+    fn invalid_thermal_inputs_are_rejected() {
+        let p = |_t: f64| 1.0;
+        for (r, ta, tol) in [
+            (-1.0, 25.0, 1e-6),
+            (f64::NAN, 25.0, 1e-6),
+            (f64::INFINITY, 25.0, 1e-6),
+            (1.0, f64::NAN, 1e-6),
+            (1.0, -300.0, 1e-6),
+            (1.0, 25.0, 0.0),
+            (1.0, 25.0, f64::NAN),
+        ] {
+            let res = solve_junction_temperature(p, r, ta, tol, 10);
+            assert!(
+                matches!(res, Err(Error::InvalidParameter(_))),
+                "{r} {ta} {tol}"
+            );
+        }
+        // R_th = 0 (ideal cooling): T_j = T_a.
+        let res = solve_junction_temperature(p, 0.0, 25.0, 1e-6, 10).unwrap();
+        assert_eq!(res.t_j, 25.0);
     }
 }

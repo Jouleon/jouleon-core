@@ -296,7 +296,6 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "bug: #37 P1-CORE-08 B4 – losses_coupled accepts a negative thermal resistance"]
     fn coupled_rejects_negative_r_th(
         (op, fet) in coupled_case(), r in 0.1f64..5.0, t_a in t_a_strategy()
     ) {
