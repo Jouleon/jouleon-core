@@ -6,10 +6,12 @@
 //! Phase 0 contents:
 //! - [`network`]: a small linear network solver based on nodal analysis. It is used for
 //!   thermal networks today and is the seed of the MNA solver for electrical circuits.
-//! - [`thermal`]: Foster thermal models (Z_th) and steady-state junction temperature.
+//! - [`thermal`]: Foster and Cauer thermal models (Z_th, Foster ↔ Cauer conversion) and
+//!   steady-state thermal networks (several devices on a shared heat sink).
 //! - [`losses`]: conduction and switching loss models for MOSFETs.
 //! - [`topology`]: analytic operating-point calculations (buck converter).
-//! - [`coupling`]: electro-thermal fixed-point iteration (losses ↔ junction temperature).
+//! - [`coupling`]: electro-thermal fixed-point iteration (losses ↔ junction temperature),
+//!   for one device or several devices in one thermal network.
 //!
 //! All values are SI units (V, A, W, Ω, J, s, K/W) and temperatures are in °C.
 
@@ -28,6 +30,9 @@ pub enum Error {
     InvalidParameter(String),
     /// An iteration did not converge.
     NoConvergence { iterations: usize },
+    /// Electro-thermal thermal runaway: the junction temperature of `device` (index in the
+    /// caller's device list) rose above the runaway limit; `t_j` is that iterate in °C.
+    ThermalRunaway { device: usize, t_j: f64 },
 }
 
 impl std::fmt::Display for Error {
@@ -38,6 +43,10 @@ impl std::fmt::Display for Error {
             Error::NoConvergence { iterations } => {
                 write!(f, "no convergence after {iterations} iterations")
             }
+            Error::ThermalRunaway { device, t_j } => write!(
+                f,
+                "thermal runaway: junction temperature of device {device} reached {t_j} °C"
+            ),
         }
     }
 }

@@ -2,10 +2,19 @@
 //!
 //! A Foster network is the usual datasheet form of the transient thermal impedance:
 //! `Z_th(t) = Σ R_i · (1 − exp(−t / τ_i))`.
+//!
+//! - [`cauer`]: Cauer ladder networks, Foster ↔ Cauer conversion and transient Z_th.
+//! - [`network`]: steady-state thermal networks on the nodal solver (shared heat sink).
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
+
+pub mod cauer;
+pub mod network;
+
+pub use cauer::{Cauer, CauerElement};
+pub use network::{HeatsinkDevice, SharedHeatsink, SharedHeatsinkTemperatures, ThermalNetwork};
 
 /// One RC element of a Foster network.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -19,10 +28,12 @@ pub struct FosterElement {
 /// A Foster thermal network (e.g. junction to case from a datasheet).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Foster {
+    /// RC elements; each needs `r ≥ 0` (K/W) and `tau > 0` (s).
     pub elements: Vec<FosterElement>,
 }
 
 impl Foster {
+    /// Creates a Foster network; every element needs `r ≥ 0` in K/W and `tau > 0` in s.
     pub fn new(elements: Vec<FosterElement>) -> Result<Self> {
         for e in &elements {
             if !(e.r >= 0.0 && e.tau > 0.0) {
