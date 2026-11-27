@@ -19,14 +19,24 @@
 //! P_cond = V_0(T_j) · I_avg + r(T_j) · I_rms²
 //! ```
 //!
-//! Temperature dependence is linear around a reference temperature T_ref (Wintrich et al.,
-//! section 3.3): the threshold voltage with an absolute coefficient in V/K, the slope resistance
-//! with a relative coefficient in 1/K (same convention as [`super::MosfetParams::r_ds_on_tc`]):
+//! Temperature dependence is linear around a reference temperature T_ref. The linear form follows
+//! Wintrich et al., section 3.3. The split of units below is this crate's own convention, not
+//! taken from that source: the threshold voltage has an absolute coefficient TC_V in V/K, the
+//! slope resistance a relative coefficient TC_r in 1/K (as [`super::MosfetParams::r_ds_on_tc`]):
 //!
 //! ```text
 //! V_0(T_j) = V_0,ref + TC_V · (T_j − T_ref)
 //! r(T_j)   = r_ref · (1 + TC_r · (T_j − T_ref))
 //! ```
+//!
+//! A relative coefficient TC_V,rel in 1/K, `V_0(T) = V_0,ref·(1 + TC_V,rel·(T − T_ref))`, converts
+//! exactly to this form with `TC_V = TC_V,rel · V_0,ref` (V/K). A coefficient fitted from two
+//! datasheet curves at T_1 and T_2 is `TC_V = (V_0(T_2) − V_0(T_1)) / (T_2 − T_1)`.
+//!
+//! **Validity range of the temperature model:** the linear coefficients are fitted between the
+//! datasheet temperatures (typically 25 °C and 125 … 175 °C). Outside that range the result is
+//! an extrapolation without a warning; it is rejected with an error only where V_0, r or the
+//! switching-energy factor would become negative. The same holds for `TC_E` below.
 //!
 //! # Switching
 //!
@@ -41,6 +51,24 @@
 //! Typical exponents from that source: IGBT K_i ≈ 1, K_v ≈ 1.3 … 1.4, TC_E ≈ 0.003 1/K;
 //! diode K_i ≈ 0.6, K_v ≈ 0.6, TC_E ≈ 0.006 1/K. With K_i = K_v = 1 and TC_E = 0 the law reduces
 //! to the linear scaling of Graovac/Pürschel (section 3).
+//!
+//! **Sine output (inverter):** the energy law is applied per switching event, so the
+//! period-average switching loss over one fundamental period with i = Î·sin θ, where the device
+//! switches only in its own half-wave, is
+//!
+//! ```text
+//! P_sw = f_sw · E_ref · (Î / I_ref)^K_i · k(K_i) · (V/V_ref)^K_v · (1 + TC_E·ΔT)
+//! k(K_i) = (1/2π) · ∫₀^π sin^K_i θ dθ = Γ((K_i + 1)/2) / (2·√π · Γ(K_i/2 + 1))
+//! ```
+//!
+//! k(1) = 1/π ≈ 0.318310 (the familiar Î/π), k(0.6) ≈ 0.365943. The equivalent switched
+//! current to pass as [`SwitchOperatingPoint::i_sw`] is therefore `Î · k(K_i)^(1/K_i)`, which
+//! equals Î/π only for K_i = 1. (The Γ form is the Wallis/beta integral, e.g. Abramowitz &
+//! Stegun 6.2.1 and 6.2.2.)
+//!
+//! **Zero current:** for K_i > 0 the energy is 0 at I = 0. For K_i = 0 the energy is independent
+//! of current by definition, `(I/I_ref)^0 = 1` also at I = 0 (IEEE `powf(0, 0) = 1`), so E = E_ref
+//! there; this is intended.
 //!
 //! Validity: hard switching, inductive load, gate resistance as in the datasheet test. For
 //! measured energies over current, voltage and temperature use
@@ -135,7 +163,8 @@ pub struct EnergyScaling {
     pub v_ref: f64,
     /// Test junction temperature of the datasheet energies in °C.
     pub t_j_ref: f64,
-    /// Current exponent K_i, dimensionless. Range: ≥ 0 (typ. 1 IGBT, 0.6 diode).
+    /// Current exponent K_i, dimensionless. Range: ≥ 0 (typ. 1 IGBT, 0.6 diode). K_i = 0 makes
+    /// the energy independent of current, including E = E_ref at I = 0.
     pub k_i: f64,
     /// Voltage exponent K_v, dimensionless. Range: ≥ 0 (typ. 1.3–1.4 IGBT, 0.6 diode).
     pub k_v: f64,
@@ -201,8 +230,10 @@ pub struct SwitchOperatingPoint {
     pub i_avg: f64,
     /// RMS device current in A. Range: ≥ `i_avg`.
     pub i_rms: f64,
-    /// Current at the switching instants in A (for a sine output, the equivalent value that
-    /// gives the period-average energy). Range: ≥ 0.
+    /// Current at the switching instants in A. Range: ≥ 0. For a sine output with amplitude Î
+    /// use the equivalent value `Î · k(K_i)^(1/K_i)` with the half-wave factor
+    /// k(K_i) = (1/2π)·∫₀^π sin^K_i θ dθ (k = 1/π for K_i = 1, 0.365943 for K_i = 0.6), see the
+    /// module documentation.
     pub i_sw: f64,
     /// Blocking (DC-link) voltage at the switching instants in V. Range: ≥ 0.
     pub v_sw: f64,
@@ -218,26 +249,38 @@ impl SwitchOperatingPoint {
         check_non_negative("i_sw", self.i_sw)?;
         check_non_negative("v_sw", self.v_sw)?;
         check_non_negative("f_sw", self.f_sw)?;
-        // RMS ≥ mean for any waveform (Cauchy–Schwarz); allow rounding in the caller's math.
-        if self.i_rms < self.i_avg * (1.0 - 1e-12) {
-            return Err(Error::InvalidParameter(format!(
-                "i_rms ({} A) must be ≥ i_avg ({} A)",
-                self.i_rms, self.i_avg
-            )));
-        }
-        Ok(())
+        // RMS ≥ mean (Cauchy–Schwarz): checked by the shared conduction-loss helper.
+        conduction(0.0, 0.0, self.i_avg, self.i_rms).map(|_| ())
     }
 }
 
 fn conduction(v0: f64, r: f64, i_avg: f64, i_rms: f64) -> Result<f64> {
     check_non_negative("i_avg", i_avg)?;
     check_non_negative("i_rms", i_rms)?;
+    // RMS ≥ mean for any waveform (Cauchy–Schwarz); allow rounding in the caller's math.
+    if i_rms < i_avg * (1.0 - 1e-12) {
+        return Err(Error::InvalidParameter(format!(
+            "i_rms ({i_rms} A) must be ≥ i_avg ({i_avg} A)"
+        )));
+    }
     let p = v0 * i_avg + r * i_rms * i_rms;
     if p.is_finite() {
         Ok(p)
     } else {
         Err(Error::InvalidParameter(format!(
             "conduction loss overflowed at i_avg = {i_avg} A, i_rms = {i_rms} A"
+        )))
+    }
+}
+
+/// `v0 + r·i` in V, error instead of inf.
+fn on_state_voltage(name: &str, v0: f64, r: f64, i: f64) -> Result<f64> {
+    let v = v0 + r * i;
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(Error::InvalidParameter(format!(
+            "{name} overflowed at i = {i} A"
         )))
     }
 }
@@ -305,7 +348,7 @@ impl IgbtParams {
     /// junction temperature `t_j` in °C.
     pub fn v_ce(&self, i: f64, t_j: f64) -> Result<f64> {
         check_non_negative("i", i)?;
-        Ok(self.v_ce0(t_j)? + self.r_ce(t_j)? * i)
+        on_state_voltage("v_ce", self.v_ce0(t_j)?, self.r_ce(t_j)?, i)
     }
 
     /// Conduction loss in W: `V_CE0(T_j)·I_avg + r_CE(T_j)·I_rms²` with average and RMS
@@ -390,7 +433,7 @@ impl DiodeParams {
     /// Forward voltage v_F = V_F0 + r_F·i in V for forward current `i` in A (≥ 0) at `t_j` in °C.
     pub fn v_f(&self, i: f64, t_j: f64) -> Result<f64> {
         check_non_negative("i", i)?;
-        Ok(self.v_f0(t_j)? + self.r_f(t_j)? * i)
+        on_state_voltage("v_f", self.v_f0(t_j)?, self.r_f(t_j)?, i)
     }
 
     /// Conduction loss in W: `V_F0(T_j)·I_avg + r_F(T_j)·I_rms²` with average and RMS forward
@@ -537,5 +580,12 @@ mod tests {
             f_sw: 1e3,
         };
         assert!(t.losses(&op, 25.0).is_err());
+        // The RMS ≥ mean check also applies to direct calls.
+        assert!(t.conduction_loss(10.0, 5.0, 25.0).is_err());
+        assert!(diode().conduction_loss(10.0, 5.0, 25.0).is_err());
+        // r_CE = 10 Ω at 1e308 A overflows to inf → error, not inf.
+        let mut big_r = igbt();
+        big_r.r_ce_ref = 10.0;
+        assert!(big_r.v_ce(1e308, 25.0).is_err());
     }
 }

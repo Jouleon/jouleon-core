@@ -179,3 +179,60 @@ fn combined_losses_operating_point() {
     assert_rel(l.switching, 40.0, 1e-12);
     assert_rel(l.total(), 40.0 + 17.5 + 53.2 / 3.0, 1e-12);
 }
+
+/// Limits: zero current gives zero conduction loss and (for K_i > 0) zero switching energy;
+/// f_sw = 0 gives zero switching loss; K_i = 0 keeps E = E_ref at zero current (documented).
+#[test]
+fn zero_current_and_zero_frequency_limits() {
+    let t = igbt();
+    let d = diode();
+    assert_eq!(t.conduction_loss(0.0, 0.0, 125.0).unwrap(), 0.0);
+    assert_eq!(d.conduction_loss(0.0, 0.0, 125.0).unwrap(), 0.0);
+    assert_eq!(t.e_on(0.0, 600.0, 125.0).unwrap(), 0.0);
+    assert_eq!(d.e_rec(0.0, 600.0, 125.0).unwrap(), 0.0);
+    assert_eq!(t.switching_loss(100.0, 600.0, 0.0, 125.0).unwrap(), 0.0);
+    assert_eq!(d.recovery_loss(100.0, 600.0, 0.0, 125.0).unwrap(), 0.0);
+    // K_i = 0: current-independent energy, 0^0 = 1 → E_on = E_on,ref = 2 mJ at I = 0.
+    let mut k0 = igbt();
+    k0.e_scaling.k_i = 0.0;
+    assert_rel(k0.e_on(0.0, 600.0, 125.0).unwrap(), 2e-3, 1e-12);
+    // RMS < mean is rejected on the direct conduction call too.
+    assert!(t.conduction_loss(10.0, 5.0, 125.0).is_err());
+}
+
+/// Sine output: period-average switching loss over one fundamental period equals the loss at
+/// the equivalent current Î·k(K_i)^(1/K_i), k(K_i) = (1/2π)∫₀^π sin^K_i θ dθ.
+/// Hand/oracle values: k(1) = 1/π; k(0.6) = Γ(0.8)/(2√π·Γ(1.3)) = 0.3659430218969746 (Python).
+/// The period average is computed here by midpoint quadrature of E(Î·sin θ) over the half wave.
+#[test]
+fn sine_output_equivalent_switching_current() {
+    let (i_hat, v, f_sw, t_j) = (150.0_f64, 600.0, 10e3, 125.0);
+    let n = 200_000;
+    let h = PI / n as f64;
+    let (mut e_t, mut e_d) = (0.0, 0.0);
+    for k in 0..n {
+        let i = i_hat * ((k as f64 + 0.5) * h).sin();
+        e_t += igbt().e_on(i, v, t_j).unwrap() + igbt().e_off(i, v, t_j).unwrap();
+        e_d += diode().e_rec(i, v, t_j).unwrap();
+    }
+    let p_t_avg = f_sw * e_t * h / (2.0 * PI);
+    let p_d_avg = f_sw * e_d * h / (2.0 * PI);
+
+    let k_d: f64 = 0.365_943_021_896_974_6;
+    let i_eq_t = i_hat / PI; // K_i = 1
+    let i_eq_d = i_hat * k_d.powf(1.0 / 0.6);
+    // Tolerance: midpoint quadrature of sin^0.6 (derivative singular at the ends) converges
+    // slower than h²; at n = 2e5 the error is below 1e-7 relative.
+    assert_rel(
+        igbt().switching_loss(i_eq_t, v, f_sw, t_j).unwrap(),
+        p_t_avg,
+        1e-9,
+    );
+    assert_rel(
+        diode().recovery_loss(i_eq_d, v, f_sw, t_j).unwrap(),
+        p_d_avg,
+        1e-7,
+    );
+    // Closed form for K_i = 1: (E_on + E_off)·f_sw·(Î/I_ref)/π = 5 mJ·10 kHz·1.5/π.
+    assert_rel(p_t_avg, 50.0 * 1.5 / PI, 1e-9);
+}
