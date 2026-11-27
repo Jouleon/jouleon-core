@@ -8,6 +8,11 @@ use jouleon_core::thermal::{
 };
 use jouleon_core::Error;
 
+// Tolerances: closed-form checks use rel/abs 1e-12 (1e-14 where only a few flops are involved).
+// The reason is floating point only: the expected values are exact closed forms, and the
+// Lanczos/Jacobi/nodal solves have a backward error of about 1e-15 (measured deviations in the
+// review of PR #39: <= 7e-15). The fixed-point tests state their own tolerance.
+
 fn rel(got: f64, want: f64) -> f64 {
     (got - want).abs() / want.abs()
 }
@@ -139,12 +144,24 @@ fn check_identity(f: &Foster) {
 /// (example values, not a real part).
 #[test]
 fn foster_cauer_identity_example_to247() {
-    check_identity(&foster(&[
-        (0.02, 5e-5),
-        (0.08, 6e-4),
-        (0.15, 4e-3),
-        (0.10, 3e-2),
-    ]));
+    let f = foster(&[(0.02, 5e-5), (0.08, 6e-4), (0.15, 4e-3), (0.10, 3e-2)]);
+    check_identity(&f);
+    // Exact Cauer values from the physics-verifier's independent oracle (review of PR #39,
+    // continued fraction of Z(s) in exact rational arithmetic with Python `fractions`,
+    // rounded to f64). Rel 1e-12: floating point only (measured 7e-15).
+    let want = [
+        (0.040048474479612205, 0.0017416545718432512),
+        (0.11456637205996, 0.004852714153562013),
+        (0.12462898876123502, 0.02740388288215289),
+        (0.07075616469919278, 0.3841644469886454),
+    ];
+    let c = f.to_cauer().unwrap();
+    assert_eq!(c.elements.len(), want.len());
+    for (e, (r, cap)) in c.elements.iter().zip(want) {
+        assert!(rel(e.r, r) < 1e-12, "R {} vs {r}", e.r);
+        assert!(rel(e.c, cap) < 1e-12, "C {} vs {cap}", e.c);
+    }
+    assert!(rel(c.r_th(), 0.35) < 1e-12);
 }
 
 /// Wide spread of time constants (1 µs … 10 s, seven decades), six elements.
@@ -184,7 +201,7 @@ fn shared_heatsink_three_devices_by_hand() {
     let t = hs.temperatures(&[10.0, 20.0, 6.0], 30.0).unwrap();
     assert!((t.t_sink - 39.0).abs() < 1e-12);
     for (got, want) in t.t_case.iter().zip([41.0, 41.0, 40.2]) {
-        assert!((got - want).abs() < 1e-12, "{got} vs {want}");
+        assert!((got - want).abs() < 1e-12, "{got} vs {want}"); // floating point only
     }
     for (got, want) in t.t_j.iter().zip([46.0, 49.0, 45.0]) {
         assert!((got - want).abs() < 1e-12, "{got} vs {want}");
@@ -291,7 +308,11 @@ fn damping_converges_where_plain_iteration_oscillates() {
     let want = (ta + r * p0 * (1.0 - 25.0 * alpha)) / (1.0 - r * p0 * alpha);
     let loss = |t: &[f64]| Ok(vec![p0 * (1.0 + alpha * (t[0] - 25.0))]);
     let plain = solve_network_coupled(&net, &[0], loss, ta, &FixedPointOptions::default());
-    assert!(plain.is_err());
+    // Oscillating divergence is not thermal runaway.
+    assert!(
+        matches!(plain, Err(Error::NoConvergence { .. })),
+        "{plain:?}"
+    );
     let res = solve_network_coupled(
         &net,
         &[0],
@@ -308,14 +329,16 @@ fn damping_converges_where_plain_iteration_oscillates() {
 }
 
 /// Runaway: device 1 has R·P0·α > 1 on its own (0.9·20·0.1 ≥ 1), so no stable steady state
-/// exists. The solver must return a ThermalRunaway error, never NaN, also with damping.
+/// exists. The solver must return a ThermalRunaway error, never NaN, also with damping:
+/// at λ = 0.001 the iterate needs far more than max_iter = 500 iterations to reach t_j_max,
+/// so the growth test (Collatz–Wielandt bound) must catch it.
 #[test]
 fn shared_heatsink_runaway_is_an_error() {
     let hs = SharedHeatsink {
         devices: vec![device(0.5, 0.2), device(0.4, 0.1)],
         r_sink_ambient: 0.5,
     };
-    for damping in [1.0, 0.5] {
+    for damping in [1.0, 0.5, 0.01, 0.001] {
         let res = hs.solve_coupled(
             |t| {
                 Ok(vec![
@@ -349,4 +372,94 @@ fn bad_loss_model_is_an_error() {
         ..Default::default()
     };
     assert!(solve_network_coupled(&net, &[0], |_| Ok(vec![1.0]), 25.0, &bad).is_err());
+}
+
+/// Review case of PR #39: single device, loop gain R·P0·α = 2·10·0.0525 = 1.05 (just
+/// unstable) with damping 0.01. Must be ThermalRunaway, not NoConvergence.
+#[test]
+fn weak_runaway_with_strong_damping_is_detected() {
+    let mut net = ThermalNetwork::new(1);
+    net.add_resistance(Some(0), None, 2.0).unwrap();
+    let res = solve_network_coupled(
+        &net,
+        &[0],
+        |t| Ok(vec![10.0 * (1.0 + 0.0525 * (t[0] - 25.0))]),
+        25.0,
+        &FixedPointOptions {
+            damping: 0.01,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(res, Err(Error::ThermalRunaway { .. })), "{res:?}");
+}
+
+/// A stable problem with strong damping must not be mistaken for runaway: the two-device
+/// case of `two_devices_coupled_closed_form` (loop gain 0.10) with λ = 0.01 converges to the
+/// same Cramer solution. Iteration gain 1 − 0.01·(1 − 0.10) ≈ 0.991, so about 3000
+/// iterations reach the 1e-10 K stop criterion; max_iter = 20000.
+/// Tolerance 1e-8 K: the stop test uses the undamped residual r = (B − I)·(T − T*), so the
+/// error is at most tol/(1 − ρ) ≈ 1.1e-10 K independent of λ; 1e-8 K is about 100 × that.
+#[test]
+fn stable_problem_with_strong_damping_converges() {
+    let hs = SharedHeatsink {
+        devices: vec![device(0.5, 0.2), device(0.4, 0.1)],
+        r_sink_ambient: 0.5,
+    };
+    let (p0, alpha, ta) = ([10.0, 20.0], [0.005, 0.004], 40.0);
+    // Cramer solution of (I − Z·A)·T = T_a + Z·b, see two_devices_coupled_closed_form.
+    let z = [[1.2, 0.5], [0.5, 1.0]];
+    let a = [p0[0] * alpha[0], p0[1] * alpha[1]];
+    let b = [
+        p0[0] * (1.0 - 25.0 * alpha[0]),
+        p0[1] * (1.0 - 25.0 * alpha[1]),
+    ];
+    let m = [
+        [1.0 - z[0][0] * a[0], -z[0][1] * a[1]],
+        [-z[1][0] * a[0], 1.0 - z[1][1] * a[1]],
+    ];
+    let rhs = [
+        ta + z[0][0] * b[0] + z[0][1] * b[1],
+        ta + z[1][0] * b[0] + z[1][1] * b[1],
+    ];
+    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let want = [
+        (rhs[0] * m[1][1] - m[0][1] * rhs[1]) / det,
+        (m[0][0] * rhs[1] - m[1][0] * rhs[0]) / det,
+    ];
+    let (temps, _) = hs
+        .solve_coupled(
+            |t| {
+                Ok((0..2)
+                    .map(|k| p0[k] * (1.0 + alpha[k] * (t[k] - 25.0)))
+                    .collect())
+            },
+            ta,
+            &FixedPointOptions {
+                damping: 0.01,
+                tol: 1e-10,
+                max_iter: 20_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for (got, want) in temps.t_j.iter().zip(want) {
+        assert!((got - want).abs() < 1e-8, "{got} vs {want}");
+    }
+}
+
+/// Stable (loop gain 0.99) but the steady state T = 25 + 2·10/(1 − 0.99) = 2025 °C lies above
+/// t_j_max = 1000 °C: reported as ThermalRunaway (documented: runaway or a steady state above
+/// the limit). An iterate below −273.15 °C is never accepted either (oscillation case above).
+#[test]
+fn steady_state_above_limit_is_runaway() {
+    let mut net = ThermalNetwork::new(1);
+    net.add_resistance(Some(0), None, 2.0).unwrap();
+    let res = solve_network_coupled(
+        &net,
+        &[0],
+        |t| Ok(vec![10.0 * (1.0 + 0.0495 * (t[0] - 25.0))]),
+        25.0,
+        &FixedPointOptions::default(),
+    );
+    assert!(matches!(res, Err(Error::ThermalRunaway { .. })), "{res:?}");
 }
