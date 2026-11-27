@@ -8,12 +8,15 @@
 //! Further models:
 //! - [`igbt`]: IGBT and freewheeling diode (threshold voltage + slope resistance, scaled
 //!   E_on/E_off/E_rec),
+//! - [`table`]: switching-energy lookup tables E(I, V, T_j) with trilinear interpolation.
 
 use serde::{Deserialize, Serialize};
 
 pub mod igbt;
+pub mod table;
 
 pub use igbt::{DiodeParams, EnergyScaling, IgbtParams, SwitchOperatingPoint};
+pub use table::{Extrapolation, SwitchingEnergyTable, TableValue};
 
 /// MOSFET parameters taken from a datasheet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
