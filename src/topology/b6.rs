@@ -45,7 +45,9 @@
 //! (module documentation of [`crate::losses::igbt`]; Wallis/beta integral, Abramowitz & Stegun
 //! 6.2.1, 6.2.2). For K_i = 1 this is the familiar mean switched current Î/π of Graovac/Pürschel,
 //! section 4. For K_i = 0 it gives E_ref·f_sw/2 (current-independent energy, half the switching
-//! events). The turn-on loss of the diode is neglected (Graovac/Pürschel, section 3).
+//! events). K_i = 0 is a degenerate fit: the switching loss then does not vanish as Î → 0
+//! (it stays f_sw·E(V_dc, T_j)/2, e.g. f_sw·(E_on + E_off)/2 for the IGBT), so use it only
+//! where the energy really is current-independent. The turn-on loss of the diode is neglected (Graovac/Pürschel, section 3).
 //!
 //! # Assumptions and validity
 //!
@@ -122,8 +124,10 @@ pub fn sine_half_wave_factor(k_i: f64) -> Result<f64> {
     }
 }
 
-/// ln Γ(x) for x ≥ 0.5 (Lanczos approximation, g = 7, n = 9; coefficients from
-/// W. H. Press et al., *Numerical Recipes*, 3rd ed., 2007, section 6.1 / P. Godfrey).
+/// ln Γ(x) for x ≥ 0.5 (Lanczos approximation, C. Lanczos, "A precision approximation of the
+/// gamma function", SIAM J. Numer. Anal. Ser. B 1 (1964) 86–96; coefficient set g = 7, n = 9
+/// by P. Godfrey, "A note on the computation of the convergent Lanczos complex Gamma
+/// approximation", 2001).
 fn ln_gamma(x: f64) -> f64 {
     const G: f64 = 7.0;
     const P: [f64; 9] = [

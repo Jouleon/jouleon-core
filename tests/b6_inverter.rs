@@ -7,7 +7,8 @@
 //!   nonlinear energy scaling (K_i ≠ 1, K_v ≠ 1) and temperature coefficients.
 //! - Hand-derived closed forms of the shared heat-sink network for the coupled variant.
 //!
-//! All device parameters are generic example values (`example-igbt-1200v`), not a real part.
+//! All device parameters are generic example values, not a real part; the case devices are
+//! `example-igbt-1200v`.
 
 mod common;
 
@@ -227,6 +228,52 @@ fn coupled_with_temperature_dependence_is_consistent() {
         };
         assert_eq!(r.devices[k], fixed);
     }
+
+    // Independent expected value. With linear temperature coefficients each loss is affine in
+    // its own junction temperature, P_X(T) = a_X + b_X·T, written out from the parameters above
+    // and the application-note currents (m·cos φ = 0.765, Î = 100 A):
+    let mc = 0.9 * 0.85;
+    let i_avg_t = 100.0 * (1.0 / (2.0 * PI) + mc / 8.0);
+    let i_sq_t = 1e4 * (1.0 / 8.0 + mc / (3.0 * PI));
+    let i_avg_d = 100.0 * (1.0 / (2.0 * PI) - mc / 8.0);
+    let i_sq_d = 1e4 * (1.0 / 8.0 - mc / (3.0 * PI));
+    // Switching at 125 °C from the case: P_T,sw = 29.708922710487133 W, P_D,sw = 8.488263631567753 W.
+    let p_t = |tj: f64| {
+        (0.8 - 1e-3 * (tj - 25.0)) * i_avg_t
+            + 0.008 * (1.0 + 0.004 * (tj - 25.0)) * i_sq_t
+            + 29.708922710487133 * (1.0 + 0.003 * (tj - 125.0))
+    };
+    let p_d = |tj: f64| {
+        (0.9 - 2e-3 * (tj - 25.0)) * i_avg_d
+            + 0.006 * (1.0 + 0.002 * (tj - 25.0)) * i_sq_d
+            + 8.488263631567753 * (1.0 + 0.006 * (tj - 125.0))
+    };
+    let (a_t, a_d) = (p_t(0.0), p_d(0.0));
+    let (b_t, b_d) = (p_t(1.0) - a_t, p_d(1.0) - a_d);
+    // By symmetry the steady state is (R_sa·6 = 0.3 K/W, R_jc + R_cs = 0.4 K/W):
+    //   T_s = T_a + 0.3·(P_T(T_T) + P_D(T_D)),  T_X = T_s + 0.4·P_X(T_X).
+    // Eliminate T_X = (T_s + 0.4·a_X)/c_X with c_X = 1 − 0.4·b_X, then solve for T_s.
+    let (c_t, c_d) = (1.0 - 0.4 * b_t, 1.0 - 0.4 * b_d);
+    let t_s_exp =
+        (40.0 + 0.3 * (a_t + a_d) + 0.3 * b_t * 0.4 * a_t / c_t + 0.3 * b_d * 0.4 * a_d / c_d)
+            / (1.0 - 0.3 * b_t / c_t - 0.3 * b_d / c_d);
+    let t_t_exp = (t_s_exp + 0.4 * a_t) / c_t;
+    let t_d_exp = (t_s_exp + 0.4 * a_d) / c_d;
+    // Tolerance: fixed-point tol 1e-10 K with a loop gain ≪ 1, far below rel 1e-9.
+    assert_close(r.temperatures.t_sink, t_s_exp, 1e-9, 0.0);
+    for k in 0..6 {
+        assert_close(r.temperatures.t_j[k], t_t_exp, 1e-9, 0.0);
+        assert_close(r.temperatures.t_j[6 + k], t_d_exp, 1e-9, 0.0);
+        assert_close(r.devices[k].total(), p_t(t_t_exp), 1e-9, 0.0);
+        assert_close(r.devices[6 + k].total(), p_d(t_d_exp), 1e-9, 0.0);
+    }
+    // Physics reviewer's independent numpy solution of the same 3×3 system.
+    assert_close(r.temperatures.t_sink, 63.94742458085625, 1e-9, 0.0);
+    assert_close(r.temperatures.t_j[0], 90.4076188525709, 1e-9, 0.0);
+    assert_close(r.temperatures.t_j[6], 69.41712975028328, 1e-9, 0.0);
+    assert_close(r.devices[0].total(), 66.15048567928662, 1e-9, 0.0);
+    assert_close(r.devices[6].total(), 13.674262923567547, 1e-9, 0.0);
+
     // Wrong device count is rejected.
     let mut bad = hs.clone();
     bad.devices.pop();
