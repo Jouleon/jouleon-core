@@ -208,6 +208,14 @@ impl Foster {
     /// remaining element. Time constants so close that the Lanczos process breaks down give
     /// [`Error::InvalidParameter`]; a non-positive or non-finite stage gives
     /// [`Error::SingularMatrix`]. See the module docs for the algorithm and sources.
+    ///
+    /// Accuracy: for well separated time constants the stages are exact to a few ε
+    /// (≤ 1.2e-13 relative against an exact rational continued fraction over 12 decades of τ,
+    /// physics review of PR #39). Two time constants with a small relative gap `Δτ/τ` make the
+    /// conversion ill conditioned: the error grows like `ε·τ/Δτ` (about 2.6e-9 at
+    /// `Δτ/τ = 1e-7`) and the extra stage becomes physically meaningless (tiny R, huge C).
+    /// The breakdown guard only catches nearly exact equality. Merge Foster elements with
+    /// `Δτ/τ < 1e-6` before converting when the Cauer stages are used as physical values.
     pub fn to_cauer(&self) -> Result<Cauer> {
         // Validate (the fields are public, so the struct may bypass `Foster::new`).
         for e in &self.elements {
