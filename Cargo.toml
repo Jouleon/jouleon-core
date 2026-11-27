@@ -9,3 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 serde = { workspace = true }
+
+[dev-dependencies]
+# Property tests (P1-VER-03). MIT OR Apache-2.0. Default features (fork, timeout) are off
+# because they pull in process forking and temp files that the tests do not need.
+proptest = { version = "1.8", default-features = false, features = ["std"] }
