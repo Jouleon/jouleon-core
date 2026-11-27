@@ -91,8 +91,9 @@ impl HardSwitchedCurrents {
     /// - `v_dc`: commutated DC-rail voltage in V (the buck input voltage V_in), ≥ 0.
     /// - `f_sw`: switching frequency in Hz, ≥ 0.
     ///
-    /// Returns `Error::InvalidParameter` if `v_dc` or `f_sw` is negative or not finite, or if a
-    /// result is not finite (e.g. `i_ref` or `v_ref` of a part is 0).
+    /// Both parts are checked with [`MosfetParams::validate`] first. Returns
+    /// `Error::InvalidParameter` if a part is invalid, if `v_dc` or `f_sw` is negative or not
+    /// finite, or if a result is not finite.
     pub fn mosfet_switching_losses(
         &self,
         hs: &MosfetParams,
@@ -100,6 +101,8 @@ impl HardSwitchedCurrents {
         v_dc: f64,
         f_sw: f64,
     ) -> Result<(f64, f64)> {
+        hs.validate()?;
+        ls.validate()?;
         for (name, x) in [("v_dc", v_dc), ("f_sw", f_sw)] {
             if !(x.is_finite() && x >= 0.0) {
                 return Err(Error::InvalidParameter(format!(
@@ -253,5 +256,12 @@ mod tests {
             .is_err());
         let bad = MosfetParams { i_ref: 0.0, ..si() };
         assert!(c.mosfet_switching_losses(&bad, &si(), 48.0, 1e3).is_err());
+        // A negative energy would give a finite negative loss; validation must reject it.
+        let neg = MosfetParams {
+            e_off_ref: -1e-6,
+            ..si()
+        };
+        assert!(c.mosfet_switching_losses(&si(), &neg, 48.0, 1e3).is_err());
+        assert!(c.mosfet_switching_losses(&neg, &si(), 48.0, 1e3).is_err());
     }
 }
