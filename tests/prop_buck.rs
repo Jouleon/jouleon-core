@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::{assert_close, CASES};
+use common::assert_close;
 use jouleon_core::losses::{Losses, MosfetParams};
 use jouleon_core::topology::{BuckLosses, BuckOperatingPoint};
 use proptest::prelude::*;
@@ -83,7 +83,7 @@ fn total(op: &BuckOperatingPoint, hs: &MosfetParams, ls: &MosfetParams, t_j: (f6
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(CASES))]
+    #![proptest_config(common::proptest_config())]
 
     // ---- RMS split -------------------------------------------------------------------------
 
