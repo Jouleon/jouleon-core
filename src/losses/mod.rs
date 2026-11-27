@@ -5,9 +5,15 @@
 //! - switching loss `P_sw = f_sw · (E_on + E_off) · (I / I_ref) · (V / V_ref)`, i.e. the
 //!   datasheet energies scaled linearly from their test conditions.
 //!
-//! Lookup tables E(I, V, T_j) follow in phase 1.
+//! Further models:
+//! - [`igbt`]: IGBT and freewheeling diode (threshold voltage + slope resistance, scaled
+//!   E_on/E_off/E_rec),
 
 use serde::{Deserialize, Serialize};
+
+pub mod igbt;
+
+pub use igbt::{DiodeParams, EnergyScaling, IgbtParams, SwitchOperatingPoint};
 
 /// MOSFET parameters taken from a datasheet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,11 +35,14 @@ pub struct MosfetParams {
 /// Loss breakdown in W.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Losses {
+    /// Conduction loss in W.
     pub conduction: f64,
+    /// Switching loss in W (for a diode: reverse-recovery loss).
     pub switching: f64,
 }
 
 impl Losses {
+    /// Sum of conduction and switching loss in W.
     pub fn total(&self) -> f64 {
         self.conduction + self.switching
     }
