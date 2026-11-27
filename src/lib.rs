@@ -1,0 +1,47 @@
+//! # jouleon-core
+//!
+//! The physics core of Jouleon. It has no I/O and no UI dependencies, so it compiles
+//! for every target (desktop, Android, iOS, WebAssembly).
+//!
+//! Phase 0 contents:
+//! - [`network`]: a small linear network solver based on nodal analysis. It is used for
+//!   thermal networks today and is the seed of the MNA solver for electrical circuits.
+//! - [`thermal`]: Foster thermal models (Z_th) and steady-state junction temperature.
+//! - [`losses`]: conduction and switching loss models for MOSFETs.
+//! - [`topology`]: analytic operating-point calculations (buck converter).
+//! - [`coupling`]: electro-thermal fixed-point iteration (losses ↔ junction temperature).
+//!
+//! All values are SI units (V, A, W, Ω, J, s, K/W) and temperatures are in °C.
+
+pub mod coupling;
+pub mod losses;
+pub mod network;
+pub mod thermal;
+pub mod topology;
+
+/// Errors from the core.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Error {
+    /// The system matrix is singular (e.g. a floating node without a path to ground).
+    SingularMatrix,
+    /// A parameter is outside its valid range.
+    InvalidParameter(String),
+    /// An iteration did not converge.
+    NoConvergence { iterations: usize },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::SingularMatrix => write!(f, "singular system matrix (floating node?)"),
+            Error::InvalidParameter(p) => write!(f, "invalid parameter: {p}"),
+            Error::NoConvergence { iterations } => {
+                write!(f, "no convergence after {iterations} iterations")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;

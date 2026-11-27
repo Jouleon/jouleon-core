@@ -1,0 +1,11 @@
+[package]
+name = "jouleon-core"
+description = "Jouleon core: network solver, loss models and electro-thermal coupling (no I/O)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { workspace = true }

@@ -1,0 +1,107 @@
+//! Thermal models.
+//!
+//! A Foster network is the usual datasheet form of the transient thermal impedance:
+//! `Z_th(t) = Σ R_i · (1 − exp(−t / τ_i))`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Error, Result};
+
+/// One RC element of a Foster network.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FosterElement {
+    /// Thermal resistance in K/W.
+    pub r: f64,
+    /// Time constant in s.
+    pub tau: f64,
+}
+
+/// A Foster thermal network (e.g. junction to case from a datasheet).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Foster {
+    pub elements: Vec<FosterElement>,
+}
+
+impl Foster {
+    pub fn new(elements: Vec<FosterElement>) -> Result<Self> {
+        for e in &elements {
+            if !(e.r >= 0.0 && e.tau > 0.0) {
+                return Err(Error::InvalidParameter(format!("Foster element {e:?}")));
+            }
+        }
+        Ok(Self { elements })
+    }
+
+    /// Steady-state thermal resistance R_th = Σ R_i in K/W.
+    pub fn r_th(&self) -> f64 {
+        self.elements.iter().map(|e| e.r).sum()
+    }
+
+    /// Transient thermal impedance Z_th(t) in K/W.
+    pub fn z_th(&self, t: f64) -> f64 {
+        self.elements
+            .iter()
+            .map(|e| e.r * (1.0 - (-t / e.tau).exp()))
+            .sum()
+    }
+}
+
+/// A thermal path from junction to ambient: device (junction→case), interface and heatsink.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThermalPath {
+    /// Junction to case model.
+    pub junction_case: Foster,
+    /// Case to heatsink (thermal interface material) in K/W.
+    pub r_case_sink: f64,
+    /// Heatsink to ambient in K/W.
+    pub r_sink_ambient: f64,
+}
+
+impl ThermalPath {
+    /// Total steady-state resistance junction to ambient in K/W.
+    pub fn r_th_ja(&self) -> f64 {
+        self.junction_case.r_th() + self.r_case_sink + self.r_sink_ambient
+    }
+
+    /// Steady-state junction temperature in °C for a loss `p` in W.
+    pub fn junction_temperature(&self, p: f64, t_ambient: f64) -> f64 {
+        t_ambient + p * self.r_th_ja()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn foster() -> Foster {
+        Foster::new(vec![
+            FosterElement { r: 0.1, tau: 1e-3 },
+            FosterElement { r: 0.3, tau: 1e-1 },
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn z_th_limits() {
+        let f = foster();
+        assert_eq!(f.z_th(0.0), 0.0);
+        assert!((f.z_th(1e3) - 0.4).abs() < 1e-12);
+        assert!((f.r_th() - 0.4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn z_th_single_time_constant() {
+        let f = Foster::new(vec![FosterElement { r: 1.0, tau: 1.0 }]).unwrap();
+        assert!((f.z_th(1.0) - (1.0 - (-1.0f64).exp())).abs() < 1e-12);
+    }
+
+    #[test]
+    fn junction_temperature() {
+        let path = ThermalPath {
+            junction_case: foster(),
+            r_case_sink: 0.2,
+            r_sink_ambient: 0.4,
+        };
+        assert!((path.junction_temperature(10.0, 25.0) - 35.0).abs() < 1e-12);
+    }
+}
