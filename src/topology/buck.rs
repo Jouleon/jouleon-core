@@ -1,4 +1,4 @@
-//! Analytic operating-point loss calculation for converter topologies (simulation mode 1).
+//! Synchronous buck converter in continuous conduction mode (simulation mode 1).
 
 use serde::{Deserialize, Serialize};
 
