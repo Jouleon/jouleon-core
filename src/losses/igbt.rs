@@ -82,7 +82,7 @@ use crate::{Error, Result};
 /// Absolute zero in °C; junction temperatures must be above it.
 const T_ABS_ZERO: f64 = -273.15;
 
-fn check_finite(name: &str, x: f64) -> Result<()> {
+pub(super) fn check_finite(name: &str, x: f64) -> Result<()> {
     if x.is_finite() {
         Ok(())
     } else {
@@ -92,7 +92,7 @@ fn check_finite(name: &str, x: f64) -> Result<()> {
     }
 }
 
-fn check_non_negative(name: &str, x: f64) -> Result<()> {
+pub(super) fn check_non_negative(name: &str, x: f64) -> Result<()> {
     if x.is_finite() && x >= 0.0 {
         Ok(())
     } else {
@@ -102,7 +102,7 @@ fn check_non_negative(name: &str, x: f64) -> Result<()> {
     }
 }
 
-fn check_positive(name: &str, x: f64) -> Result<()> {
+pub(super) fn check_positive(name: &str, x: f64) -> Result<()> {
     if x.is_finite() && x > 0.0 {
         Ok(())
     } else {
@@ -112,7 +112,7 @@ fn check_positive(name: &str, x: f64) -> Result<()> {
     }
 }
 
-fn check_t_j(t_j: f64) -> Result<()> {
+pub(super) fn check_t_j(t_j: f64) -> Result<()> {
     if t_j.is_finite() && t_j > T_ABS_ZERO {
         Ok(())
     } else {
@@ -138,7 +138,13 @@ fn threshold_voltage(name: &str, v_ref: f64, tc: f64, t_ref: f64, t_j: f64) -> R
 
 /// Slope resistance with relative linear temperature coefficient, `r_ref·(1 + TC_r·(T_j − T_ref))`
 /// in Ω. Errors when the result is negative.
-fn slope_resistance(name: &str, r_ref: f64, tc: f64, t_ref: f64, t_j: f64) -> Result<f64> {
+pub(super) fn slope_resistance(
+    name: &str,
+    r_ref: f64,
+    tc: f64,
+    t_ref: f64,
+    t_j: f64,
+) -> Result<f64> {
     check_t_j(t_j)?;
     let r = r_ref * (1.0 + tc * (t_j - t_ref));
     if r.is_finite() && r >= 0.0 {
