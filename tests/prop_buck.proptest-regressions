@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9cc69e4dd144970e6aa3691ed1b2b22e968fc1038348b714a593e55bd2696430 # shrinks to op = BuckOperatingPoint { v_in: 1.0, v_out: 0.01, i_out: 0.0, i_ripple: 0.0, f_sw: 1000.0 }, fet = MosfetParams { r_ds_on_25: 0.0001, r_ds_on_tc: 0.0, e_on_ref: 0.0, e_off_ref: 0.0, i_ref: 1.0, v_ref: 10.0 }, field = 0, which = 0
