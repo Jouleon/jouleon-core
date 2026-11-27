@@ -1,6 +1,14 @@
 //! Electro-thermal coupling: losses depend on the junction temperature and the junction
 //! temperature depends on the losses. Solved by fixed-point iteration.
+//!
+//! - [`solve_junction_temperature`]: one device with its own thermal path `R_th,ja`.
+//! - [`solve_network_coupled`]: several devices in one [`ThermalNetwork`] (e.g. a shared heat
+//!   sink, [`crate::thermal::SharedHeatsink`]), with damping and runaway detection.
 
+use serde::{Deserialize, Serialize};
+
+use crate::thermal::network::check_t_ambient;
+use crate::thermal::ThermalNetwork;
 use crate::{Error, Result};
 
 /// Result of an electro-thermal fixed-point iteration.
@@ -10,6 +18,7 @@ pub struct CoupledResult {
     pub t_j: f64,
     /// Loss at that temperature in W.
     pub loss: f64,
+    /// Number of fixed-point iterations.
     pub iterations: usize,
 }
 
@@ -43,6 +52,241 @@ pub fn solve_junction_temperature(
     Err(Error::NoConvergence {
         iterations: max_iter,
     })
+}
+
+/// Options of the multi-device fixed-point iteration [`solve_network_coupled`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FixedPointOptions {
+    /// Stop when the undamped residual `max_k |T_a + (Z·P(T_j))_k − T_j,k| < tol`, in K
+    /// (finite, `> 0`). Default 1e-6 K. This is not the error of the solution: for a loop gain
+    /// ρ < 1 (see [`solve_network_coupled`]) the distance to the exact fixed point can be up to
+    /// `ρ/(1 − ρ)·tol` (contraction estimate), e.g. about 1000·tol at ρ = 0.999.
+    pub tol: f64,
+    /// Maximum number of iterations (`≥ 1`). Default 500. Strong damping needs more
+    /// iterations (the convergence rate is `1 − λ·(1 − μ)` per iteration).
+    pub max_iter: usize,
+    /// Relaxation factor λ in (0, 1]: `T_j ← T_j + λ·(T_a + Z·P(T_j) − T_j)`. 1 is the plain
+    /// fixed point. Damping multiplies an eigenvalue μ of the loop gain `Z·∂P/∂T_j` into
+    /// `1 − λ + λ·μ` for the iteration. It therefore helps only for `μ < −1` (negative
+    /// temperature coefficient, oscillating iteration). For positive temperature coefficients
+    /// (`∂P_k/∂T_j ≥ 0`) the matrix `Z·∂P/∂T_j` is entrywise `≥ 0`, because `Z` is a principal
+    /// block of the inverse of the M-matrix `G`, so its dominant eigenvalue is real and equal
+    /// to the spectral radius ρ (Perron–Frobenius). Then `1 − λ + λ·ρ ≥ 1` for ρ ≥ 1, and no
+    /// damping makes a runaway converge. Default 1.
+    pub damping: f64,
+    /// Upper temperature limit in °C (finite, above ambient). Default 1000 °C, far above any
+    /// rated T_j, so that hot but stable results are still returned and judged by the caller.
+    /// See [`solve_network_coupled`] for the error an iterate above it gives.
+    pub t_j_max: f64,
+}
+
+impl Default for FixedPointOptions {
+    fn default() -> Self {
+        Self {
+            tol: 1e-6,
+            max_iter: 500,
+            damping: 1.0,
+            t_j_max: 1000.0,
+        }
+    }
+}
+
+/// Result of [`solve_network_coupled`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkCoupledResult {
+    /// Junction temperature per device in °C (same order as `device_nodes`).
+    pub t_j: Vec<f64>,
+    /// Loss per device in W, evaluated at the final iterate (within `tol` of `t_j`).
+    pub losses: Vec<f64>,
+    /// Temperature of every network node in °C for these losses.
+    pub node_temperatures: Vec<f64>,
+    /// Number of fixed-point iterations.
+    pub iterations: usize,
+}
+
+/// Number of consecutive iterations with a Collatz–Wielandt lower bound ≥ 1 that
+/// [`solve_network_coupled`] needs before it reports runaway (guards against a single
+/// iteration of a strongly curved loss model).
+const RUNAWAY_GROWTH_ITERATIONS: usize = 5;
+
+/// Electro-thermal steady state of several devices in one thermal network.
+///
+/// Device `k` dissipates `P_k` in W at node `device_nodes[k]`; `loss_at(T_j)` returns all
+/// device losses in W for all junction temperatures in °C (so a loss may depend on another
+/// device's temperature). With the transfer resistances `Z` (K/W, see
+/// [`ThermalNetwork::transfer_resistances`]) the steady state satisfies
+/// `T_j = T_a + Z · P(T_j)` (superposition in the linear network), solved by the damped
+/// fixed-point iteration `T_j ← T_j + λ·(T_a + Z·P(T_j) − T_j)` from `T_j = T_a`.
+/// It converges when the loop gain `ρ(Z · ∂P/∂T_j) < 1` (Banach fixed-point theorem); for a
+/// single device with `P = P_0·(1 + α·(T − 25 °C))` that is the classic stability condition
+/// `R_th·P_0·α < 1`.
+///
+/// # Runaway detection
+///
+/// For losses that rise with temperature the iteration map is order preserving, so the
+/// iterates rise monotonically from `T_a` and either converge or grow without bound. Two
+/// tests report [`Error::ThermalRunaway`] for such a rising device:
+///
+/// 1. **Growth test.** Let `d = T_j,n − T_j,n−1` be the last step and
+///    `e = F(T_j,n) − F(T_j,n−1)` the change of the undamped target `F(T) = T_a + Z·P(T)`.
+///    Then `e = B·d` with the secant (mean-value) loop-gain matrix `B`, which is entrywise
+///    `≥ 0` for positive temperature coefficients. If `e ≥ d` componentwise with `d ≥ 0`,
+///    `d ≠ 0`, then `ρ(B) ≥ 1` (Collatz–Wielandt bound for non-negative matrices: `B·x ≥ x`,
+///    `x ≥ 0`, `x ≠ 0` ⇒ `ρ(B) ≥ 1`; R. A. Horn, C. R. Johnson, "Matrix Analysis", 2nd ed.,
+///    Cambridge 2013, §8.1). When this holds for five consecutive iterations
+///    (`RUNAWAY_GROWTH_ITERATIONS`) the iteration cannot converge at any damping. For a
+///    linear or convex loss model a stable problem (ρ < 1 at the fixed point) never passes
+///    this test, because the secant gain below the fixed point is at most the gain there.
+/// 2. **Limit test.** The target of a device that has risen in every iteration so far
+///    exceeds `options.t_j_max`: runaway, or a steady state above the limit.
+///
+/// A target above `t_j_max` for a device that has fallen in some iteration (oscillating
+/// divergence, e.g. a negative temperature coefficient with `μ < −1` and too little damping)
+/// and a target below −273.15 °C give [`Error::NoConvergence`], not `ThermalRunaway`.
+///
+/// # Errors
+///
+/// [`Error::ThermalRunaway`] (above), [`Error::NoConvergence`] for oscillating divergence or
+/// after `options.max_iter` iterations, [`Error::InvalidParameter`] for bad options or a loss
+/// vector of the wrong length or with non-finite entries, and errors of `loss_at` are passed
+/// through. Never NaN.
+pub fn solve_network_coupled(
+    network: &ThermalNetwork,
+    device_nodes: &[usize],
+    mut loss_at: impl FnMut(&[f64]) -> Result<Vec<f64>>,
+    t_ambient: f64,
+    options: &FixedPointOptions,
+) -> Result<NetworkCoupledResult> {
+    check_t_ambient(t_ambient)?;
+    let o = options;
+    if !(o.tol.is_finite() && o.tol > 0.0)
+        || o.max_iter == 0
+        || !(o.damping > 0.0 && o.damping <= 1.0)
+        || !(o.t_j_max.is_finite() && o.t_j_max > t_ambient)
+    {
+        return Err(Error::InvalidParameter(format!(
+            "fixed-point options {o:?}: need tol > 0 K, max_iter >= 1, 0 < damping <= 1, \
+             finite t_j_max above t_ambient = {t_ambient} °C"
+        )));
+    }
+    let nd = device_nodes.len();
+    // z[i][k]: rise at node i per watt in device k.
+    let z = network.transfer_resistances(device_nodes)?;
+    let node_t = |p: &[f64]| -> Vec<f64> {
+        z.iter()
+            .map(|row| t_ambient + row.iter().zip(p).map(|(a, b)| a * b).sum::<f64>())
+            .collect()
+    };
+    let mut eval = |t: &[f64]| -> Result<Vec<f64>> {
+        let p = loss_at(t)?;
+        if p.len() != nd {
+            return Err(Error::InvalidParameter(format!(
+                "loss function returned {} values for {nd} devices",
+                p.len()
+            )));
+        }
+        if let Some(k) = p.iter().position(|x| !x.is_finite()) {
+            return Err(Error::InvalidParameter(format!(
+                "loss of device {k} is {} W at T_j = {} °C",
+                p[k], t[k]
+            )));
+        }
+        Ok(p)
+    };
+    // rising[k]: device k has never moved down (target ≥ iterate in every iteration so far).
+    let mut rising = vec![true; nd];
+    let bounds = |t: &[f64], rising: &[bool], iterations: usize| -> Result<()> {
+        for (k, &x) in t.iter().enumerate() {
+            if x.is_nan() || x < -273.15 {
+                return Err(Error::NoConvergence { iterations });
+            }
+            if x > o.t_j_max {
+                return Err(if rising[k] {
+                    Error::ThermalRunaway { device: k, t_j: x }
+                } else {
+                    Error::NoConvergence { iterations }
+                });
+            }
+        }
+        Ok(())
+    };
+
+    let mut t_j = vec![t_ambient; nd];
+    let mut prev: Option<(Vec<f64>, Vec<f64>)> = None; // (iterate, target) of the last iteration
+    let mut growth = 0usize;
+    for iterations in 1..=o.max_iter {
+        let p = eval(&t_j)?;
+        let all = node_t(&p);
+        let target: Vec<f64> = device_nodes.iter().map(|&n| all[n]).collect();
+        for (r, (tg, t)) in rising.iter_mut().zip(target.iter().zip(&t_j)) {
+            *r &= tg >= t;
+        }
+        bounds(&target, &rising, iterations)?;
+        let residual = target
+            .iter()
+            .zip(&t_j)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        if residual < o.tol {
+            let losses = eval(&target)?;
+            let node_temperatures = node_t(&losses);
+            let t_j: Vec<f64> = device_nodes.iter().map(|&n| node_temperatures[n]).collect();
+            bounds(&t_j, &rising, iterations)?;
+            return Ok(NetworkCoupledResult {
+                t_j,
+                losses,
+                node_temperatures,
+                iterations,
+            });
+        }
+        // Growth test (Collatz–Wielandt lower bound of the loop gain ≥ 1).
+        if let Some((t_prev, f_prev)) = &prev {
+            if collatz_wielandt_at_least_one(&t_j, t_prev, &target, f_prev) {
+                growth += 1;
+            } else {
+                growth = 0;
+            }
+            if growth >= RUNAWAY_GROWTH_ITERATIONS {
+                let (device, t) = target
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .unwrap_or((0, t_ambient));
+                return Err(Error::ThermalRunaway { device, t_j: t });
+            }
+        }
+        let t_next: Vec<f64> = t_j
+            .iter()
+            .zip(&target)
+            .map(|(t, tg)| t + o.damping * (tg - t))
+            .collect();
+        prev = Some((std::mem::replace(&mut t_j, t_next), target));
+    }
+    Err(Error::NoConvergence {
+        iterations: o.max_iter,
+    })
+}
+
+/// True when the step `d = t − t_prev` is non-negative and non-zero and every component with
+/// `d_k > 0` has `f_k − f_prev_k ≥ d_k` (Collatz–Wielandt lower bound of the secant loop
+/// gain ≥ 1); a component with `d_k = 0` must not have a falling target.
+fn collatz_wielandt_at_least_one(t: &[f64], t_prev: &[f64], f: &[f64], f_prev: &[f64]) -> bool {
+    let mut any = false;
+    for k in 0..t.len() {
+        let d = t[k] - t_prev[k];
+        let e = f[k] - f_prev[k];
+        if d < 0.0 || e < 0.0 {
+            return false;
+        }
+        if d > 0.0 {
+            any = true;
+            if e < d {
+                return false;
+            }
+        }
+    }
+    any
 }
 
 #[cfg(test)]
