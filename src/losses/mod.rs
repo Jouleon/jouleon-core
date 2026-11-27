@@ -62,7 +62,7 @@ impl std::ops::Add for Losses {
 }
 
 impl MosfetParams {
-    /// R_DS(on) at junction temperature `t_j` in °C.
+    /// R_DS(on) in Ω at junction temperature `t_j` in °C.
     pub fn r_ds_on(&self, t_j: f64) -> f64 {
         self.r_ds_on_25 * (1.0 + self.r_ds_on_tc * (t_j - 25.0))
     }
