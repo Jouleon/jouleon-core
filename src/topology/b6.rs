@@ -176,6 +176,33 @@ impl B6OperatingPoint {
         Ok(())
     }
 
+    /// Signed AC output power of the three phases in W:
+    ///
+    /// ```text
+    /// P_out = 3/2 · V̂_ph · Î · cos φ,   V̂_ph = m · V_dc / 2
+    /// ```
+    ///
+    /// V̂_ph is the amplitude of the fundamental phase voltage (to the DC-link midpoint) of
+    /// sine PWM in the linear range (Mohan, Undeland, Robbins, *Power Electronics*, 3rd ed.,
+    /// ch. 8, sinusoidal PWM: fundamental of one leg `m_a · V_d / 2` for m_a ≤ 1; the same
+    /// relation is the `d(θ)` of the module docs); the power of a balanced three-phase system is
+    /// `3 · (V̂/√2) · (Î/√2) · cos φ`. Only the fundamental carries active power because the
+    /// phase current is assumed sinusoidal.
+    ///
+    /// Sign: `P_out > 0` for motor operation (cos φ > 0, power flows from the DC link to the
+    /// AC side), `P_out < 0` for generator operation (cos φ < 0, the AC side is the input).
+    /// [`super::efficiency`] takes this signed value.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point ([`Self::validate`]) or a
+    /// non-finite product (overflow).
+    pub fn p_out(&self) -> Result<f64> {
+        self.validate()?;
+        let v_ph = self.m * self.v_dc / 2.0;
+        super::finite_power("B6 p_out", 1.5 * v_ph * self.i_peak * self.cos_phi)
+    }
+
     /// Average and RMS current of one IGBT in A, `(I_avg,T, I_rms,T)`:
     /// `I_avg = Î·(1/(2π) + m·cos φ/8)`, `I_rms² = Î²·(1/8 + m·cos φ/(3π))` (module docs).
     pub fn igbt_currents(&self) -> Result<(f64, f64)> {

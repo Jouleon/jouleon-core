@@ -66,7 +66,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::commutation::HardSwitchedCurrents;
+use crate::coupling::FixedPointOptions;
 use crate::losses::{Losses, MosfetParams};
+use crate::thermal::{SharedHeatsink, SharedHeatsinkTemperatures};
 use crate::{Error, Result};
 
 /// Operating point of a synchronous DC-DC half bridge in CCM (see the module documentation
@@ -313,6 +315,89 @@ impl HalfBridgeOperatingPoint {
             losses,
             t_j_high_side: hs_res.t_j,
             t_j_low_side: ls_res.t_j,
+        })
+    }
+}
+
+/// Result of [`HalfBridgeOperatingPoint::losses_coupled_shared_heatsink`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HalfBridgeSharedHeatsinkResult {
+    /// Losses in W, evaluated at the junction temperatures of the final iterate (within the
+    /// iteration tolerance of `temperatures.t_j`).
+    pub losses: HalfBridgeLosses,
+    /// Junction, case and heat-sink temperatures in °C at the steady state; device 0 is the
+    /// high side, device 1 the low side.
+    pub temperatures: SharedHeatsinkTemperatures,
+    /// Number of fixed-point iterations.
+    pub iterations: usize,
+}
+
+impl HalfBridgeOperatingPoint {
+    /// Signed power at the output-side port `P_out = V_out · I` in W, with the sign convention
+    /// of `i_l_avg` (module docs):
+    ///
+    /// - `P_out > 0` (buck mode): power flows from V_dc to the output; P_out is the delivered
+    ///   power and the DC rail supplies `P_out + P_loss`;
+    /// - `P_out < 0` (boost mode): power flows from the output port into V_dc; `|P_out|` is
+    ///   the input power and the DC rail receives `|P_out| − P_loss`.
+    ///
+    /// The inductor is ideal and the duty is the lossless D = V_out/V_dc (module docs, step 1),
+    /// so the port power is the mean of `v_out · i_L` = V_out · I (the ripple averages out).
+    /// [`super::efficiency`] takes this signed value.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point ([`Self::validate`]) or a
+    /// non-finite product (overflow).
+    pub fn p_out(&self) -> Result<f64> {
+        self.validate()?;
+        super::finite_power("half-bridge p_out", self.v_out * self.i_l_avg)
+    }
+
+    /// Losses and junction temperatures of both switches on one shared heat sink.
+    ///
+    /// `heatsink` holds exactly two devices: index 0 is the high side, index 1 the low side.
+    /// Steady state of the [`SharedHeatsink`] network (series/parallel reduction):
+    ///
+    /// ```text
+    /// T_s   = T_a + R_th,sa · (P_HS + P_LS)
+    /// T_j,k = T_s + (R_th,jc,k + R_th,cs,k) · P_k(T_j,k)
+    /// ```
+    ///
+    /// Each switch's loss is evaluated at its own junction temperature with [`Self::losses`];
+    /// the coupled fixed point is solved by [`SharedHeatsink::solve_coupled`] with `options`
+    /// from ambient `t_ambient` in °C. Unlike [`Self::losses_coupled`], the switches are
+    /// coupled through the sink temperature, so both are iterated together.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for the input errors of [`Self::losses`], an invalid heat
+    /// sink ([`SharedHeatsink::validate`]), an invalid ambient temperature or a device count
+    /// other than 2; [`Error::ThermalRunaway`] or [`Error::NoConvergence`] from the fixed point.
+    pub fn losses_coupled_shared_heatsink(
+        &self,
+        hs: &MosfetParams,
+        ls: &MosfetParams,
+        heatsink: &SharedHeatsink,
+        t_ambient: f64,
+        options: &FixedPointOptions,
+    ) -> Result<HalfBridgeSharedHeatsinkResult> {
+        self.validate()?;
+        check_switches(hs, ls, (t_ambient, t_ambient))?;
+        super::check_two_devices("half bridge", heatsink)?;
+        let (temperatures, res) = heatsink.solve_coupled(
+            |t_j| {
+                let l = self.losses(hs, ls, (t_j[0], t_j[1]))?;
+                Ok(vec![l.high_side.losses.total(), l.low_side.losses.total()])
+            },
+            t_ambient,
+            options,
+        )?;
+        let losses = self.losses(hs, ls, (res.t_j[0], res.t_j[1]))?;
+        Ok(HalfBridgeSharedHeatsinkResult {
+            losses,
+            temperatures,
+            iterations: res.iterations,
         })
     }
 }

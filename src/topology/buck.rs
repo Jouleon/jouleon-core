@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::commutation::HardSwitchedCurrents;
+use crate::coupling::FixedPointOptions;
 use crate::losses::{Losses, MosfetParams};
+use crate::thermal::{SharedHeatsink, SharedHeatsinkTemperatures};
 use crate::{Error, Result};
 
 /// Synchronous buck converter operating point (continuous conduction mode).
@@ -385,6 +387,84 @@ impl BuckOperatingPoint {
             losses,
             t_j_high_side: hs_res.t_j,
             t_j_low_side: ls_res.t_j,
+        })
+    }
+}
+
+/// Result of [`BuckOperatingPoint::losses_coupled_shared_heatsink`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuckSharedHeatsinkResult {
+    /// Losses in W, evaluated at the junction temperatures of the final iterate (within the
+    /// iteration tolerance of `temperatures.t_j`).
+    pub losses: BuckLosses,
+    /// Junction, case and heat-sink temperatures in °C at the steady state; device 0 is the
+    /// high side, device 1 the low side.
+    pub temperatures: SharedHeatsinkTemperatures,
+    /// Number of fixed-point iterations.
+    pub iterations: usize,
+}
+
+impl BuckOperatingPoint {
+    /// Output power `P_out = V_out · I_out` in W (≥ 0 for a valid operating point): the power
+    /// delivered to the load by the ideal buck (lossless duty D = V_out/V_in, Erickson &
+    /// Maksimović, *Fundamentals of Power Electronics*, 3rd ed., ch. 2). Use it with
+    /// [`super::efficiency`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point ([`Self::validate`]) or a
+    /// non-finite product (overflow).
+    pub fn p_out(&self) -> Result<f64> {
+        self.validate()?;
+        super::finite_power("buck p_out", self.v_out * self.i_out)
+    }
+
+    /// Losses and junction temperatures of both switches on one shared heat sink.
+    ///
+    /// `heatsink` holds exactly two devices: index 0 is the high side, index 1 the low side.
+    /// Network of [`SharedHeatsink`]: junction k ─R_th,jc,k─ case k ─R_th,cs,k─ sink ─R_th,sa─
+    /// ambient. Both branches carry only their own device loss and meet at the sink node, so
+    /// the steady state is (series/parallel reduction)
+    ///
+    /// ```text
+    /// T_s   = T_a + R_th,sa · (P_HS + P_LS)
+    /// T_j,k = T_s + (R_th,jc,k + R_th,cs,k) · P_k(T_j,k)
+    /// ```
+    ///
+    /// Each switch's loss is evaluated at its own junction temperature with [`Self::losses`];
+    /// the coupled fixed point is solved by [`SharedHeatsink::solve_coupled`] with `options`
+    /// from ambient `t_ambient` in °C. Reference case
+    /// `tests/reference/topology/buck-shared-heatsink`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for the input errors of [`Self::losses`], an invalid heat
+    /// sink ([`SharedHeatsink::validate`]), an invalid ambient temperature or a device count
+    /// other than 2; [`Error::ThermalRunaway`] or [`Error::NoConvergence`] from the fixed point.
+    pub fn losses_coupled_shared_heatsink(
+        &self,
+        hs: &MosfetParams,
+        ls: &MosfetParams,
+        heatsink: &SharedHeatsink,
+        t_ambient: f64,
+        options: &FixedPointOptions,
+    ) -> Result<BuckSharedHeatsinkResult> {
+        self.validate()?;
+        check_switches(hs, ls, (t_ambient, t_ambient))?;
+        super::check_two_devices("buck", heatsink)?;
+        let (temperatures, res) = heatsink.solve_coupled(
+            |t_j| {
+                let l = self.losses(hs, ls, (t_j[0], t_j[1]))?;
+                Ok(vec![l.high_side.total(), l.low_side.total()])
+            },
+            t_ambient,
+            options,
+        )?;
+        let losses = self.losses(hs, ls, (res.t_j[0], res.t_j[1]))?;
+        Ok(BuckSharedHeatsinkResult {
+            losses,
+            temperatures,
+            iterations: res.iterations,
         })
     }
 }
