@@ -26,6 +26,10 @@
 //!   period integration or Newton shooting (module `shooting`); [`templates`] builds buck,
 //!   half-bridge and B6 circuits and [`templates::simulate_periodic`] returns their losses
 //!   with optional electro-thermal coupling.
+//! - Long mode-3 runs take a progress observer (`*_observed` variants, [`Progress`],
+//!   [`Control::Stop`] → [`Error::Cancelled`]); [`Circuit::switching_dc_state`] gives the DC
+//!   operating point as start state; [`waveform`] holds the pure post-processing (ringdown
+//!   measure, min/max decimation) that every interface uses.
 //!
 //! **Extending the element set.** [`ElementKind`] is a `#[non_exhaustive]` enum: a new element
 //! kind (ideal switch, diode with state changes) is a new variant plus its arms in the three
@@ -54,11 +58,12 @@ pub use analysis::{
     InitialCondition, IntegrationMethod, OperatingPoint, TransientOptions, TransientResult,
 };
 pub use shooting::{
-    periodic_steady_state, PeriodicMode, PeriodicOptions, PeriodicSolution, MAX_LINE_SEARCH,
+    periodic_steady_state, periodic_steady_state_observed, PeriodicMode, PeriodicOptions,
+    PeriodicSolution, MAX_LINE_SEARCH,
 };
 pub use switching::{
-    Pwm, SineModulation, SwitchingEvent, SwitchingOptions, SwitchingResult, MAX_EVENT_REFINEMENTS,
-    MAX_SWITCHING_STEPS,
+    Control, Progress, Pwm, SineModulation, SwitchingEvent, SwitchingOptions, SwitchingResult,
+    MAX_EVENT_REFINEMENTS, MAX_SWITCHING_STEPS,
 };
 pub use waveform::Waveform;
 

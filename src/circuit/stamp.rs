@@ -287,3 +287,31 @@ impl Element {
         }
     }
 }
+
+impl Element {
+    /// DC operating-point stamp of a switched circuit at time `t` (s): a capacitor is open
+    /// (its branch `br` carries i = 0), an inductor a short (v_a − v_b = 0), switches and
+    /// diodes in state `on`, other kinds as in [`Element::stamp_dc`].
+    pub(crate) fn stamp_dc_switched(
+        &self,
+        sys: &mut MnaSystem,
+        br: Option<usize>,
+        t: f64,
+        on: bool,
+    ) {
+        let (a, b) = (self.a, self.b);
+        match (&self.kind, br) {
+            (ElementKind::Capacitor { .. }, Some(br)) => {
+                let k = sys.branch_row(br);
+                sys.branch_kcl(br, a, b);
+                sys.a[k * sys.dim + k] = 1.0;
+            }
+            (ElementKind::Inductor { .. }, Some(br)) => sys.branch(br, a, b),
+            (
+                ElementKind::Switch { .. } | ElementKind::Diode { .. } | ElementKind::Igbt { .. },
+                Some(br),
+            ) => self.stamp_switched(sys, br, on),
+            _ => self.stamp_dc(sys, br, t, DcMode::OperatingPoint),
+        }
+    }
+}
