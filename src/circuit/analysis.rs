@@ -27,7 +27,8 @@ pub enum InitialCondition {
     /// Capacitor voltages `v0` and inductor currents `i0` from the elements. The t = 0 point
     /// solves the circuit with capacitors as voltage sources and inductors as current sources;
     /// a capacitor in a loop with voltage sources (or other such capacitors) then gives
-    /// [`Error::SingularMatrix`].
+    /// [`Error::SingularMatrix`]. So does a node connected only to inductors and current
+    /// sources (at t = 0 all its branch currents are fixed and its voltage is undetermined).
     Elements,
     /// The DC operating point at t = 0 (s), see [`Circuit::dc_operating_point`].
     OperatingPoint,
