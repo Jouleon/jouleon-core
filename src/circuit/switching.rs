@@ -14,11 +14,11 @@
 //! current off, else the largest forward voltage on) until no diode violates its condition.
 //! At a gate edge all diodes start from off, so that a commutation such as "high side on while
 //! the low-side body diode conducts" never assembles a short loop. Both limits are stored at
-//! t_e (two points with the same time). Integration restarts with one backward-Euler step of
-//! [`BE_RESTART_FRACTION`]·h after every state change (and at the start), then continues with
-//! the trapezoidal rule. The end of the BE step is re-solved consistently, because the BE
-//! companion current (a secant slope) would otherwise start an undamped trapezoidal
-//! alternation of capacitor currents and inductor voltages.
+//! t_e (two points with the same time). Integration restarts from that right limit with the
+//! trapezoidal rule. No backward-Euler step is needed: trapezoidal ringing comes from an
+//! inconsistent derivative at a discontinuity, and the right limit carries the consistent
+//! capacitor currents and inductor voltages (Vlach & Singhal ch. 13); a BE start step would
+//! instead leave its first-order secant derivative as an undamped trapezoidal alternation.
 //!
 //! **Ideal elements.** r_on = 0 is exact: the on-state is the branch equation v_a − v_b = V_F0
 //! (no 1/r_on conductance), so "r_on = 0 means ideal switch" needs no tiny substitute value.
@@ -28,9 +28,11 @@
 //!
 //! **Step control.** The local truncation error (LTE) of each state x (capacitor voltage,
 //! inductor current) is estimated from divided differences of the accepted points since the
-//! last event: backward Euler LTE = |x₁ − x₀ − h·x′₀| (= h²/2·|x″|, x′₀ exact from the
-//! consistent solution), trapezoidal LTE = h³/12·|x‴| with x‴ = 6·f[t₀,…,t₃] (third divided
-//! difference; Hermite form f[t₀,t₀,t₁,t₂] with x′₀ on the second step after an event). A
+//! last event: trapezoidal LTE = h³/12·|x‴| with x‴ = 6·f[t₀,…,t₃] (third divided
+//! difference; Hermite form f[t₀,t₀,t₁,t₂] with the exact x′₀ of the right limit on the second
+//! step after an event). The first step after an event has no x‴ estimate yet; its LTE is
+//! estimated by step doubling, 4/3·|x(two h/2 steps) − x(one h step)| (Richardson
+//! extrapolation for order 2; Hairer, Nørsett & Wanner I, §II.4). A
 //! step is accepted when LTE ≤ `abs_tol + rel_tol·max|x|` (max over the run) for every state;
 //! the next step is h·min(2, max(0.2, 0.9·r^(−1/(p+1)))) with r the worst ratio and p the order.
 //! A rejected step that would need h < `h_min` returns [`Error::StepTooSmall`]. Steps cut short
@@ -47,10 +49,6 @@ use crate::{Error, Result};
 
 /// Upper limit of accepted plus rejected steps per [`Circuit::switching_transient`] run.
 pub const MAX_SWITCHING_STEPS: usize = 20_000_000;
-
-/// Length of the backward-Euler step after a state change, as a fraction of the current step
-/// (dimensionless). BE has a local error h²/2·|x″|: at 1e-3·h it is 1e-6 of that of a full step.
-pub const BE_RESTART_FRACTION: f64 = 1e-3;
 
 /// Maximum number of retakes to locate one diode sign change inside a step.
 pub const MAX_EVENT_REFINEMENTS: usize = 6;
@@ -268,6 +266,13 @@ pub struct SwitchingResult {
     pub steps_accepted: usize,
     /// Number of rejected steps (LTE or event location).
     pub steps_rejected: usize,
+    /// Number of diode events applied after [`MAX_EVENT_REFINEMENTS`] retakes without the
+    /// sign change being located (the state changed at the end of the last retaken step, up
+    /// to that step late). 0 in a well-resolved run.
+    pub late_events: usize,
+    /// The `abs_tol` of the run (V or A): switching hysteresis, also the threshold below
+    /// which an event current or voltage counts as zero in [`super::losses`].
+    pub abs_tol: f64,
 }
 
 impl SwitchingResult {
@@ -608,6 +613,8 @@ impl Circuit {
             final_state: Vec::new(),
             steps_accepted: 0,
             steps_rejected: 0,
+            late_events: 0,
+            abs_tol: opts.abs_tol,
         };
         let record = |res: &mut SwitchingResult, t: f64, sol: &Sol, on: &[bool]| {
             if t < opts.record_from {
@@ -658,6 +665,8 @@ impl Circuit {
         let mut h = opts.h_max;
         // Located diode event: (time, refinements so far).
         let mut pending: Option<(f64, usize)> = None;
+        // Consecutive state flips at the step start without a step (guard against a loop).
+        let mut zero_flips = 0;
         let mut sys = MnaSystem::new(eng.n_nodes, eng.nb);
         while t < opts.t_stop {
             if res.steps_accepted + res.steps_rejected >= MAX_SWITCHING_STEPS {
@@ -671,95 +680,43 @@ impl Circuit {
                 bp = bp.min(te);
             }
             let first = seg.first().is_none_or(|s| s.len() == 1);
-            // The backward-Euler restart step is first order: keep it short (BE_RESTART_FRACTION
-            // of the step) so that its error is negligible; the trapezoidal steps after it grow
-            // back by up to 2× per step.
-            let h_step = if first {
-                (BE_RESTART_FRACTION * h).max(opts.h_min)
-            } else {
-                h
-            };
-            let mut t1 = t + h_step.min(opts.h_max);
+            let mut t1 = t + h.min(opts.h_max);
             if t1 >= bp - 0.01 * (t1 - t) {
                 t1 = bp;
             }
             let ht = t1 - t;
-            let method = if first {
-                StepMethod::BackwardEuler
-            } else {
-                StepMethod::Trapezoidal
-            };
 
-            // Solve the step.
-            let key: LuKey = (method, ht.to_bits(), on.clone());
-            if lu_cache.as_ref().map(|(k, _)| k) != Some(&key) {
-                sys.a.iter_mut().for_each(|v| *v = 0.0);
-                for (j, e) in self.elements.iter().enumerate() {
-                    e.stamp_transient(&mut sys, eng.map[j], ht, method);
-                    if let Some(br) = eng.map[j].filter(|_| e.is_switched()) {
-                        e.stamp_switched(&mut sys, br, on[j]);
-                    }
-                }
-                lu_cache = Some((key, Lu::factor(sys.a.clone(), sys.dim)?));
-            }
-            sys.b.iter_mut().for_each(|v| *v = 0.0);
-            let none = History::default();
-            for (j, e) in self.elements.iter().enumerate() {
-                let hs = eng.state_of[j].map_or(&none, |k| &hist[k]);
-                e.stamp_rhs(&mut sys, eng.map[j], t1, ht, method, hs);
-                // Right-hand side of an on-diode: v_f0 (stamp_switched, matrix done above).
-                if let (Some(br), ElementKind::Diode { v_f0, .. }) = (eng.map[j], &e.kind) {
-                    if on[j] {
-                        let k = sys.branch_row(br);
-                        sys.b[k] += v_f0;
-                    }
-                }
-            }
-            let xs = lu_cache
-                .as_ref()
-                .map(|(_, f)| f.solve(&sys.b))
-                .expect("factorised")?;
-            let mut new = Sol {
-                v: xs[..eng.n_nodes].to_vec(),
-                i: vec![0.0; ne],
+            let (new, x1, y1) = eng.step(&mut sys, &mut lu_cache, t1, ht, &hist, &on)?;
+            // First step after an event: no x‴ estimate from the segment yet; estimate the
+            // LTE by step doubling (two half steps, Richardson: LTE ≈ 4/3·|x_h/2 − x_h| for a
+            // second-order method).
+            let x_half = if first && ns > 0 {
+                let tm = t + 0.5 * ht;
+                let (_, xm, ym) = eng.step(&mut sys, &mut lu_cache, tm, tm - t, &hist, &on)?;
+                let hm: Vec<History> = xm
+                    .iter()
+                    .zip(&ym)
+                    .zip(&hist)
+                    .map(|((&x, &y), h0)| History { x, x_prev: h0.x, y })
+                    .collect();
+                Some(eng.step(&mut sys, &mut lu_cache, t1, t1 - tm, &hm, &on)?.1)
+            } else {
+                None
             };
-            let mut x1 = vec![0.0; ns];
-            let mut y1 = vec![0.0; ns];
-            for (j, e) in self.elements.iter().enumerate() {
-                let v = new.volt(e.a) - new.volt(e.b);
-                new.i[j] = match (&e.kind, eng.map[j]) {
-                    (ElementKind::Resistor { r }, _) => v / r,
-                    (ElementKind::CurrentSource(w), _) => w.value(t1),
-                    (ElementKind::Capacitor { c, .. }, _) => {
-                        let k = eng.state_of[j].expect("state");
-                        x1[k] = v;
-                        y1[k] = alpha(method, *c, ht) * v - beta(method, *c, ht, &hist[k]);
-                        y1[k]
-                    }
-                    (ElementKind::Inductor { .. }, Some(br)) => {
-                        let k = eng.state_of[j].expect("state");
-                        x1[k] = xs[sys.branch_row(br)];
-                        y1[k] = v;
-                        x1[k]
-                    }
-                    (_, Some(br)) => xs[sys.branch_row(br)],
-                    _ => 0.0,
-                };
-            }
 
             // Local truncation error.
             let mut r: f64 = 0.0;
             for k in 0..ns {
                 let s = &seg[k];
-                let lte = if first {
-                    (x1[k] - s[0].1 - ht * d0[k]).abs()
+                let lte = if let Some(xh) = &x_half {
+                    (xh[k] - x1[k]).abs() * 4.0 / 3.0
                 } else {
                     ht.powi(3) / 12.0 * (6.0 * dd3(s, (t1, x1[k]), d0[k])).abs()
                 };
                 let sc = scale[k].max(x1[k].abs());
                 r = r.max(lte / (opts.abs_tol + opts.rel_tol * sc));
             }
-            let p = if first { 1.0 } else { 2.0 };
+            let p = 2.0;
             let fac = if r > 0.0 {
                 (0.9 * r.powf(-1.0 / (p + 1.0))).clamp(0.2, 2.0)
             } else {
@@ -783,6 +740,12 @@ impl Circuit {
                 if frac * ht <= 1e-9 * ht.max(opts.h_min) {
                     // Crossing at the step start: flip now, without a step.
                     res.steps_rejected += 1;
+                    zero_flips += 1;
+                    if zero_flips > 4 * ne + 4 {
+                        return Err(Error::NoConvergence {
+                            iterations: zero_flips,
+                        });
+                    }
                     pending = None;
                     let before = sol.clone();
                     let before_on = on.clone();
@@ -807,16 +770,10 @@ impl Circuit {
                 let d = eng.diode_nearest_zero(&new, &on);
                 flips.extend(d);
             }
-            pending = None;
-            if first {
-                // The backward-Euler companion current is the secant slope, first-order wrong
-                // at t1; the trapezoidal rule would carry that error on as an undamped
-                // alternation. Re-solve t1 consistently for the BE states instead.
-                new = eng.consistent(t1, &x1, &on)?;
-                for (k, &j) in state_elements.iter().enumerate() {
-                    y1[k] = eng.y_of(&new, j);
-                }
+            if !flips.is_empty() && refinements >= MAX_EVENT_REFINEMENTS {
+                res.late_events += 1;
             }
+            pending = None;
 
             // Accept.
             res.steps_accepted += 1;
@@ -834,16 +791,8 @@ impl Circuit {
                 };
             }
             let shortened = t1 == bp;
-            // After the short BE restart step keep h: the next (trapezoidal) step's LTE
-            // estimate decides whether it is too long.
-            h = if first {
-                h
-            } else if shortened {
-                h.max(ht * fac)
-            } else {
-                ht * fac
-            }
-            .min(opts.h_max);
+            h = if shortened { h.max(ht * fac) } else { ht * fac }.min(opts.h_max);
+            zero_flips = 0;
             t = t1;
             x = x1;
             sol = new;
@@ -878,6 +827,79 @@ impl Circuit {
 }
 
 impl Engine<'_> {
+    /// One trapezoidal step to `t1` (s) of length `ht` (s) from the histories `hist` with
+    /// switch states `on`. Returns the solution and the new states x and y = k·dx/dt. The LU
+    /// factors are cached per (step, states).
+    fn step(
+        &self,
+        sys: &mut MnaSystem,
+        lu_cache: &mut Option<(LuKey, Lu)>,
+        t1: f64,
+        ht: f64,
+        hist: &[History],
+        on: &[bool],
+    ) -> Result<(Sol, Vec<f64>, Vec<f64>)> {
+        let method = StepMethod::Trapezoidal;
+        let (ne, ns) = (self.c.elements.len(), hist.len());
+        let key: LuKey = (method, ht.to_bits(), on.to_vec());
+        if lu_cache.as_ref().map(|(k, _)| k) != Some(&key) {
+            sys.a.iter_mut().for_each(|v| *v = 0.0);
+            for (j, e) in self.c.elements.iter().enumerate() {
+                e.stamp_transient(sys, self.map[j], ht, method);
+                if let Some(br) = self.map[j].filter(|_| e.is_switched()) {
+                    e.stamp_switched(sys, br, on[j]);
+                }
+            }
+            *lu_cache = Some((key, Lu::factor(sys.a.clone(), sys.dim)?));
+        }
+        sys.b.iter_mut().for_each(|v| *v = 0.0);
+        let none = History::default();
+        for (j, e) in self.c.elements.iter().enumerate() {
+            let hs = self.state_of[j].map_or(&none, |k| &hist[k]);
+            e.stamp_rhs(sys, self.map[j], t1, ht, method, hs);
+            // Right-hand side of an on-diode: v_f0 (stamp_switched, matrix done above).
+            if let (Some(br), ElementKind::Diode { v_f0, .. }) = (self.map[j], &e.kind) {
+                if on[j] {
+                    let k = sys.branch_row(br);
+                    sys.b[k] += v_f0;
+                }
+            }
+        }
+        let xs = lu_cache
+            .as_ref()
+            .map(|(_, f)| f.solve(&sys.b))
+            .expect("factorised")?;
+        let mut new = Sol {
+            v: xs[..self.n_nodes].to_vec(),
+            i: vec![0.0; ne],
+        };
+        let mut x1 = vec![0.0; ns];
+        let mut y1 = vec![0.0; ns];
+        for (j, e) in self.c.elements.iter().enumerate() {
+            let v = new.volt(e.a) - new.volt(e.b);
+            new.i[j] = match (&e.kind, self.map[j]) {
+                (ElementKind::Resistor { r }, _) => v / r,
+                (ElementKind::CurrentSource(w), _) => w.value(t1),
+                (ElementKind::Capacitor { c, .. }, _) => {
+                    let k = self.state_of[j].expect("state");
+                    x1[k] = v;
+                    y1[k] = alpha(method, *c, ht) * v - beta(method, *c, ht, &hist[k]);
+                    y1[k]
+                }
+                (ElementKind::Inductor { .. }, Some(br)) => {
+                    let k = self.state_of[j].expect("state");
+                    x1[k] = xs[sys.branch_row(br)];
+                    y1[k] = v;
+                    x1[k]
+                }
+                (_, Some(br)) => xs[sys.branch_row(br)],
+                _ => 0.0,
+            };
+        }
+
+        Ok((new, x1, y1))
+    }
+
     /// The diode whose indicator is closest to zero (used when a located event instant is
     /// reached without a sign change).
     fn diode_nearest_zero(&self, sol: &Sol, on: &[bool]) -> Option<usize> {

@@ -47,8 +47,8 @@ pub use analysis::{
     InitialCondition, IntegrationMethod, OperatingPoint, TransientOptions, TransientResult,
 };
 pub use switching::{
-    Pwm, SwitchingEvent, SwitchingOptions, SwitchingResult, BE_RESTART_FRACTION,
-    MAX_EVENT_REFINEMENTS, MAX_SWITCHING_STEPS,
+    Pwm, SwitchingEvent, SwitchingOptions, SwitchingResult, MAX_EVENT_REFINEMENTS,
+    MAX_SWITCHING_STEPS,
 };
 pub use waveform::Waveform;
 

@@ -10,9 +10,10 @@ use jouleon_core::circuit::losses::{
 };
 use jouleon_core::circuit::{Circuit, NodeId, Pwm, SwitchingOptions, SwitchingResult, Waveform};
 use jouleon_core::coupling::FixedPointOptions;
-use jouleon_core::losses::{DiodeParams, EnergyScaling, MosfetParams};
+use jouleon_core::losses::{DiodeParams, EnergyScaling, IgbtParams, MosfetParams};
 use jouleon_core::thermal::ThermalNetwork;
 use jouleon_core::topology::BuckOperatingPoint;
+use jouleon_core::Error;
 
 const R_OFF: f64 = 1e6;
 
@@ -100,6 +101,16 @@ fn mosfet_spec(name: &str, m: &MosfetParams, diode: Option<DiodeParams>) -> Devi
 /// (README `transient/energy-balance`). Buck 48 V → 12 V with R_on = 10 mΩ, R_L = 20 mΩ,
 /// ESR = 5 mΩ. The balance does not need exact steady state: the stored-energy change is
 /// part of it.
+///
+/// Why 1e-6 holds: by Tellegen's theorem the PWL power quadrature sums to zero over all
+/// elements, so the residual is only the mismatch of the reactive elements' quadrature and
+/// their exact energy change. For one trapezoidal step the integrator gives
+/// ΔE = (h/4)·(v₀ + v₁)·(i₀ + i₁) exactly (from i₀ + i₁ = 2C·(v₁ − v₀)/h, likewise for L),
+/// the PWL quadrature (h/6)·(2v₀i₀ + v₀i₁ + v₁i₀ + 2v₁i₁): they differ by (h/12)·Δv·Δi.
+/// Inductor: |Δi| ≤ (36 V/L)·h = 0.32 A at h = T/50 = 100 ns, Σ|Δv_L| over a period ≈ 2·ΔV_out
+/// ≈ 2·(ΔI·ESR + ΔI/(8fC)) = 0.09 V, so ≤ (100 ns/12)·0.09·0.32 = 2.4e-10 J per period,
+/// 4.8e-5 W; the capacitor term is of the same order. Bound ≈ 1e-4 W = 4e-7·P_in; measured
+/// 9.7e-5 W.
 #[test]
 fn energy_balance_per_period() {
     let (f, d) = (200e3, 0.25);
@@ -259,4 +270,45 @@ fn half_bridge_m0_has_equal_device_losses() {
     assert!(hs.conduction > 0.0 && hs.switching > 0.0, "{hs:?}");
     assert_close(ls.conduction, hs.conduction, 1e-9, 0.0);
     assert_close(ls.switching, hs.switching, 1e-9, 0.0);
+}
+
+/// An IGBT carrying reverse current on its on-segments is rejected: V_CE0·∫i would count it as
+/// a negative loss. Circuit: 10 V through the switch into 1 Ω while a 20 A source feeds the
+/// same node, so the switch current is 10 A − 20 A = −10 A while on.
+#[test]
+fn igbt_reverse_current_is_an_error() {
+    let f = 100e3;
+    let mut ck = Circuit::new();
+    let (p, x) = (ck.add_node("p"), ck.add_node("x"));
+    let g = NodeId::GROUND;
+    ck.voltage_source("V", p, g, Waveform::Dc { value: 10.0 })
+        .switch("S", p, x, 0.0, R_OFF, Pwm::new(f, 0.5))
+        .resistor("R", x, g, 1.0)
+        .current_source("I", g, x, Waveform::Dc { value: 20.0 });
+    let t = 1.0 / f;
+    let res = ck
+        .switching_transient(&SwitchingOptions::new(t, t / 20.0), None)
+        .unwrap();
+    // Generic example IGBT (not a real part).
+    let igbt = IgbtParams {
+        t_j_ref: 25.0,
+        v_ce0_ref: 0.8,
+        v_ce0_tc: -1e-3,
+        r_ce_ref: 10e-3,
+        r_ce_tc: 0.004,
+        e_on_ref: 1e-3,
+        e_off_ref: 1e-3,
+        e_scaling: EnergyScaling::linear(100.0, 600.0, 25.0),
+    };
+    let spec = DeviceSpec {
+        name: "S".into(),
+        switch: Some(("S".into(), SwitchModel::Igbt(igbt))),
+        diode: None,
+    };
+    let w = (0.0, *res.times.last().unwrap());
+    let e = circuit_losses(&ck, &res, w, &[spec], &[25.0]).unwrap_err();
+    assert!(
+        matches!(e, Error::InvalidParameter(ref m) if m.contains("reverse current")),
+        "{e:?}"
+    );
 }

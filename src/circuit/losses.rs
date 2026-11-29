@@ -12,8 +12,8 @@
 //!   exact for a current linear between the accepted points ([`SwitchingResult::integrate`]).
 //! - **Switching** at each [`super::SwitchingEvent`] in [t_a, t_b): E_on (switch turn-on) and E_off
 //!   (turn-off) at the event current and voltage, E_rec at a diode turn-off at its forward
-//!   current and the reverse voltage after it. An event counts only with current > 0 and
-//!   blocking voltage > 0 in the device's forward direction; a turn-on into a conducting
+//!   current and the reverse voltage after it. An event counts only with current and
+//!   blocking voltage above the run's `abs_tol` in the device's forward direction; a turn-on into a conducting
 //!   antiparallel diode (v ≤ 0) or a turn-off of a reverse (third-quadrant) current is
 //!   zero-voltage switched. This reproduces the mode-1 hard/soft rule of
 //!   [`crate::topology::HardSwitchedCurrents`] (issue #42). MOSFET energies scale linearly,
@@ -109,6 +109,8 @@ struct Part {
     q: f64,
     /// ∫ i² dt over the on-segments (A²·s).
     i2t: f64,
+    /// Most negative current on an on-segment in the window (A, ≤ 0).
+    i_min: f64,
 }
 
 /// Hard-switched (current A, voltage V) pairs of one element: (turn-on, turn-off).
@@ -119,6 +121,7 @@ type PreparedDevice = (DeviceSpec, Part, HardEvents, Part, Vec<(f64, f64)>);
 
 struct Prepared {
     period: f64,
+    abs_tol: f64,
     devices: Vec<PreparedDevice>,
     power: PowerBalance,
 }
@@ -161,16 +164,23 @@ fn prepare(
     let part = |j: usize| {
         let i = &res.element_currents[j];
         let on = &res.on_states[j];
+        let in_window = |k: usize| on[k] && res.times[k] > t_a && res.times[k - 1] < t_b;
+        let i_min = (1..i.len())
+            .filter(|&k| in_window(k))
+            .map(|k| i[k].min(i[k - 1]))
+            .fold(0.0, f64::min);
         Part {
             q: res.integrate_where(i, None, t_a, t_b, |k| on[k]),
             i2t: res.integrate_where(i, Some(i), t_a, t_b, |k| on[k]),
+            i_min,
         }
     };
     let events = |j: usize, sign_v: f64| {
         let mut hard: HardEvents = (Vec::new(), Vec::new());
         for e in res.events.iter().filter(|e| e.element == j) {
             let v = sign_v * e.voltage;
-            if e.t >= t_a && e.t < t_b && e.current > 0.0 && v > 0.0 {
+            let tol = res.abs_tol;
+            if e.t >= t_a && e.t < t_b && e.current > tol && v > tol {
                 if e.on { &mut hard.0 } else { &mut hard.1 }.push((e.current, v));
             }
         }
@@ -226,6 +236,7 @@ fn prepare(
     };
     Ok(Prepared {
         period,
+        abs_tol: res.abs_tol,
         devices: out,
         power,
     })
@@ -253,7 +264,16 @@ impl Prepared {
                         + se.1.iter().map(|x| lin(m.e_off_ref, x)).sum::<f64>();
                     l.switching += e / tp;
                 }
-                Some((_, SwitchModel::Igbt(g))) => {
+                Some((n, SwitchModel::Igbt(g))) => {
+                    // V_CE0·∫i would count reverse current as a negative loss; an IGBT does
+                    // not conduct in reverse, its antiparallel diode must be its own element.
+                    if sp.i_min < -self.abs_tol {
+                        return Err(Error::InvalidParameter(format!(
+                            "IGBT {n} conducts reverse current {} A; add the antiparallel \
+                             diode as a separate Diode element",
+                            sp.i_min
+                        )));
+                    }
                     l.conduction += (g.v_ce0(t)? * sp.q + g.r_ce(t)? * sp.i2t) / tp;
                     let mut e = 0.0;
                     for (i, v) in &se.0 {

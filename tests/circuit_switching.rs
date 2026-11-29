@@ -181,8 +181,8 @@ fn unresolvable_time_constant_returns_step_too_small() {
     }
 }
 
-/// RC charging v(t) = 1 − e^(−t/τ) (closed form): halving the LTE tolerance reduces the
-/// largest error over the accepted points.
+/// RC charging v(t) = 1 − e^(−t/τ) (closed form): each halving of the LTE tolerance reduces
+/// the largest error over the accepted points, with the order-2 slope.
 #[test]
 fn halving_lte_tolerance_reduces_error() {
     let tau = 1e-3;
@@ -201,10 +201,103 @@ fn halving_lte_tolerance_reduces_error() {
             .map(|(t, v)| (v - (1.0 - (-t / tau).exp())).abs())
             .fold(0.0, f64::max)
     };
-    let (e1, e2) = (err(1e-3), err(5e-4));
-    // Measured 1.07e-3 and 7.1e-4. The global error of a second-order method with LTE control
-    // scales as tol^(2/3) (h ∝ tol^(1/3)), i.e. by 2^(2/3) = 1.59 here.
-    assert!(e2 < e1, "error {e2:e} at tol/2 not below {e1:e}");
-    assert!((1.2..2.2).contains(&(e1 / e2)), "ratio {}", e1 / e2);
-    assert!(e1 < 1e-2, "error {e1:e}");
+    let tols = [1e-4, 5e-5, 2.5e-5, 1.25e-5, 6.25e-6];
+    let errs: Vec<f64> = tols.iter().map(|&t| err(t)).collect();
+    for w in errs.windows(2) {
+        assert!(
+            w[1] < w[0],
+            "error does not fall with the tolerance: {errs:?}"
+        );
+    }
+    // Least-squares slope of ln(error) over ln(tol). The global error of a second-order method
+    // under LTE control scales as tol^(2/3) (local error h³ ∝ tol, so h ∝ tol^(1/3), global
+    // error ∝ h² ∝ tol^(2/3)); a first-order method would give 1/2. Measured 0.63 (errors
+    // 2.7e-4 … 4.7e-5); the safety factor and the growth limit of the step control pull the
+    // slope slightly below 2/3.
+    let (xs, ys): (Vec<f64>, Vec<f64>) = tols
+        .iter()
+        .zip(&errs)
+        .map(|(t, e)| (t.ln(), e.ln()))
+        .unzip();
+    let n = xs.len() as f64;
+    let (mx, my) = (xs.iter().sum::<f64>() / n, ys.iter().sum::<f64>() / n);
+    let slope = xs
+        .iter()
+        .zip(&ys)
+        .map(|(x, y)| (x - mx) * (y - my))
+        .sum::<f64>()
+        / xs.iter().map(|x| (x - mx).powi(2)).sum::<f64>();
+    assert!(
+        (slope - 2.0 / 3.0).abs() < 0.1,
+        "slope {slope}, errors {errs:?}"
+    );
+}
+
+/// Switched RC (τ = 10 ns ≪ h_max = 1 µs) starting with a switch turn-on at t = 0: the error
+/// control must resolve it with steps ≈ (12·rel_tol)^(1/3)·τ ≈ 1e-9 s, far above h_min =
+/// 1e-10 s (regression: a shortened restart step once triggered a spurious StepTooSmall).
+#[test]
+fn fast_switched_rc_needs_no_step_below_h_min() {
+    let f = 100e3;
+    let t = 1.0 / f;
+    let mut ck = Circuit::new();
+    let (i, a, b) = (ck.add_node("i"), ck.add_node("a"), ck.add_node("b"));
+    let g = NodeId::GROUND;
+    ck.voltage_source("V", i, g, Waveform::Dc { value: 1.0 })
+        .switch("S", i, a, 0.0, R_OFF, Pwm::new(f, 0.5))
+        .resistor("R", a, b, 10.0)
+        .capacitor("C", b, g, 1e-9, 0.0)
+        .resistor("Rl", b, g, 1e3);
+    let opts = SwitchingOptions {
+        h_min: 1e-10,
+        ..SwitchingOptions::new(2.0 * t, 1e-6)
+    };
+    let res = ck.switching_transient(&opts, None).unwrap();
+    // v_C at the end of the on-time: settled to the divider 1 V·1000/1010 (≫ 10 τ' later).
+    let v = res.voltage(b);
+    let k = res.times.iter().position(|&x| x == 1.5 * t).unwrap();
+    assert_close(v[k], 1000.0 / 1010.0, 1e-6, 0.0);
+}
+
+/// Diode turn-off inside a step (DCM): buck 48 V into a 12 V source, D = 0.2, 100 kHz,
+/// L = 10 µH, i_L(0) = 0. i_L rises (48 − 12)/L for DT = 2 µs to 7.2 A and falls
+/// (12 + V_F0)/L, reaching 0 at t_off = DT + 36·DT/(12 + V_F0): 8 µs for V_F0 = 0 and
+/// 7.66929 µs for V_F0 = 0.7 V. Leakage correction: while the diode conducts, the open switch
+/// passes (48 + V_F0)/R_off into the switch node, so the diode current reaches 0 when
+/// i_L = (48 + V_F0)/R_off, earlier by that current·L/(12 + V_F0) (4.0e-11 s for V_F0 = 0).
+/// h_max = T/7 puts no grid point near t_off.
+#[test]
+fn dcm_diode_turn_off_is_located_inside_the_step() {
+    let (f, l, v_in, v_o, dt) = (100e3, 10e-6, 48.0, 12.0, 2e-6);
+    let t = 1.0 / f;
+    for v_f0 in [0.0, 0.7] {
+        let mut ck = Circuit::new();
+        let (i, sw, o) = (ck.add_node("i"), ck.add_node("sw"), ck.add_node("o"));
+        let g = NodeId::GROUND;
+        ck.voltage_source("Vin", i, g, Waveform::Dc { value: v_in })
+            .switch("S", i, sw, 0.0, R_OFF, Pwm::new(f, 0.2))
+            .diode("D", g, sw, 0.0, R_OFF, v_f0)
+            .inductor("L", sw, o, l, 0.0)
+            .voltage_source("Vo", o, g, Waveform::Dc { value: v_o });
+        let res = ck
+            .switching_transient(&SwitchingOptions::new(3.0 * t, t / 7.0), None)
+            .unwrap();
+        let leak = (v_in + v_f0) / R_OFF * l / (v_o + v_f0);
+        let want = dt + (v_in - v_o) * dt / (v_o + v_f0) - leak;
+        let off: Vec<f64> = res
+            .events
+            .iter()
+            .filter(|e| e.element == 2 && !e.on)
+            .map(|e| e.t % t)
+            .collect();
+        assert_eq!(off.len(), 3);
+        // First period starts at exactly i_L = 0: linear current, the interpolation is exact.
+        assert_close(off[0], want, 1e-9, 0.0);
+        // Later periods start from the off-state equilibrium i_L ≈ (48 − 2·12)/R_off = 24 µA
+        // (divider of the two R_off), shifting t_off by ≈ 24 µA·L/36 V ≈ 7e-12 s (rel 1e-6).
+        for t_off in &off[1..] {
+            assert_close(*t_off, want, 1e-6, 0.0);
+        }
+        assert_eq!(res.late_events, 0);
+    }
 }
