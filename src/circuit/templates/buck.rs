@@ -171,8 +171,8 @@ impl BuckTemplate {
         let n_c = c.add_node("c");
         let (hs_gate, ls_gate) = leg_gates(self.f_sw, self.duty, self.t_dead);
         c.voltage_source("V_in", n_in, g, Waveform::Dc { value: self.v_in });
-        let hs = self.high_side.add(&mut c, "HS", (n_in, sw), &hs_gate, t_j[0])?;
-        let ls = self.low_side.add(&mut c, "LS", (sw, g), &ls_gate, t_j[1])?;
+        let hs = self.high_side.add(&mut c, "HS", (n_in, sw), &hs_gate, t_j[0], self.v_in)?;
+        let ls = self.low_side.add(&mut c, "LS", (sw, g), &ls_gate, t_j[1], self.v_in)?;
         // Averaged ideal circuit for the initial guess: V = D·V_in − I·R_L.
         let (v, i) = match self.load {
             BuckLoad::Resistor { r } => {

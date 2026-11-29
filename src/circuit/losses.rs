@@ -15,7 +15,8 @@
 //!   current and the reverse voltage after it. An event counts only with current and
 //!   blocking voltage above the run's `abs_tol` in the device's forward direction; a turn-on into a conducting
 //!   antiparallel diode (v ≤ 0) or a turn-off of a reverse (third-quadrant) current is
-//!   zero-voltage switched. This reproduces the mode-1 hard/soft rule of
+//!   zero-voltage switched. The energies scale with the event's blocking voltage, or with
+//!   [`DeviceSpec::v_commutation`] (e.g. the DC-link voltage) when it is set. This reproduces the mode-1 hard/soft rule of
 //!   [`crate::topology::HardSwitchedCurrents`] (issue #42). MOSFET energies scale linearly,
 //!   E = E_ref·(I/I_ref)·(V/V_ref) like [`MosfetParams::switching_loss`]; IGBT and diode
 //!   energies use their [`crate::losses::EnergyScaling`].
@@ -49,6 +50,14 @@ pub struct DeviceSpec {
     pub switch: Option<(String, SwitchModel)>,
     /// Diode element name (body or freewheeling diode) and its model.
     pub diode: Option<(String, DiodeParams)>,
+    /// Commutation voltage in V (finite, > 0) at which the switching and recovery energies
+    /// of the hard-switched events are scaled, e.g. the DC-link voltage: the convention of
+    /// the datasheet double-pulse test, where the energies are given at the supply voltage
+    /// and the freewheeling path's drop is part of the measurement. `None` scales with the
+    /// simulated blocking voltage of each event (which includes the conduction drop of the
+    /// complementary device). The hard/soft decision always uses the simulated voltage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v_commutation: Option<f64>,
 }
 
 /// Losses of one device, period averages in W.
@@ -175,12 +184,13 @@ fn prepare(
             i_min,
         }
     };
-    let events = |j: usize, sign_v: f64| {
+    let events = |j: usize, sign_v: f64, v_com: Option<f64>| {
         let mut hard: HardEvents = (Vec::new(), Vec::new());
         for e in res.events.iter().filter(|e| e.element == j) {
             let v = sign_v * e.voltage;
             let tol = res.abs_tol;
             if e.t >= t_a && e.t < t_b && e.current > tol && v > tol {
+                let v = v_com.unwrap_or(v);
                 if e.on { &mut hard.0 } else { &mut hard.1 }.push((e.current, v));
             }
         }
@@ -188,10 +198,18 @@ fn prepare(
     };
     let mut out = Vec::new();
     for d in devices {
+        if let Some(v) = d.v_commutation {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(Error::InvalidParameter(format!(
+                    "{}.v_commutation = {v} V must be finite and > 0",
+                    d.name
+                )));
+            }
+        }
         let (sp, se) = match &d.switch {
             Some((n, _)) => {
                 let j = element(c, n, false)?;
-                (part(j), events(j, 1.0))
+                (part(j), events(j, 1.0, d.v_commutation))
             }
             None => Default::default(),
         };
@@ -199,7 +217,7 @@ fn prepare(
             Some((n, _)) => {
                 let j = element(c, n, true)?;
                 // Reverse recovery at turn-off: blocking voltage is −v_ak.
-                (part(j), events(j, -1.0).1)
+                (part(j), events(j, -1.0, d.v_commutation).1)
             }
             None => Default::default(),
         };

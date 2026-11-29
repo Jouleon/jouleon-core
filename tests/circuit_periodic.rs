@@ -480,3 +480,16 @@ fn invalid_inputs_are_errors() {
     assert!(B6Template::from_operating_point(&gen, 50.0, &igbt, &diode).is_err());
 }
 
+
+#[test]
+fn zz_debug() {
+    let op = BuckOperatingPoint { v_in: 48.0, v_out: 12.0, i_out: 20.0, i_ripple: 4.0, f_sw: 200e3 };
+    let m = example_si_100v();
+    let b = BuckTemplate::from_operating_point(&op, 100e-6, &m, &m).unwrap();
+    let r = simulate_periodic(&PeriodicTemplate::Buck(b), &coupled(2.5, 40.0), &opts(PeriodicMode::Shooting, 5e-8)).unwrap();
+    println!("{:?}", r.solution.waveforms.events);
+    println!("{:?} {:?} {:?}", r.losses, r.current_stats("L"), r.t_j);
+    let (_, r) = b6_result(PeriodicMode::Shooting);
+    println!("{:?}", r.losses.devices);
+    println!("n={} ints={}", r.solution.newton_iterations, r.solution.period_integrations);
+}

@@ -92,8 +92,8 @@ impl HalfBridgeTemplate {
         let (hs_gate, ls_gate) = leg_gates(self.f_sw, self.duty, self.t_dead);
         c.voltage_source("V_p", p, g, half.clone());
         c.voltage_source("V_n", g, n, half);
-        let hs = self.high_side.add(&mut c, "HS", (p, sw), &hs_gate, t_j[0])?;
-        let ls = self.low_side.add(&mut c, "LS", (sw, n), &ls_gate, t_j[1])?;
+        let hs = self.high_side.add(&mut c, "HS", (p, sw), &hs_gate, t_j[0], self.v_dc)?;
+        let ls = self.low_side.add(&mut c, "LS", (sw, n), &ls_gate, t_j[1], self.v_dc)?;
         // Averaged circuit: I = ((D − ½)·V_dc − v_emf)/R, ripple V_dc·D·(1 − D)/(L·f_sw).
         let i = ((self.duty - 0.5) * self.v_dc - self.v_emf) / self.r;
         let ripple = self.v_dc * self.duty * (1.0 - self.duty) / (self.l * self.f_sw);

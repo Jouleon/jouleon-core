@@ -15,7 +15,9 @@
 //! position. The circuit's on-state parameters follow the device model at the junction
 //! temperature (R_DS(on)(T_j); V_CE0(T_j) + r_CE(T_j)·i; V_F0(T_j) + r_F(T_j)·i), so with
 //! electro-thermal coupling the waveforms are re-simulated at every T_j iterate. Every switch
-//! and diode has the off-state resistance [`TEMPLATE_R_OFF`].
+//! and diode has the off-state resistance [`TEMPLATE_R_OFF`]. Switching energies are scaled
+//! at the DC-link voltage ([`DeviceSpec::v_commutation`]), the convention of the datasheet
+//! values and of mode 1.
 
 mod b6;
 mod buck;
@@ -39,7 +41,7 @@ use crate::{Error, Result};
 
 /// Off-state resistance in Ω of every template switch and diode. The leakage V/R_off is
 /// 4.8 µA at 48 V (5e-7 of a 10 A load current).
-pub const TEMPLATE_R_OFF: f64 = 1e7;
+pub const TEMPLATE_R_OFF: f64 = 1e9;
 
 /// The semiconductor in one switch position of a template.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -93,7 +95,8 @@ impl TemplateDevice {
 
     /// Adds the elements of the device `name` between `a` (drain / collector / cathode) and
     /// `b` (source / emitter / anode) at junction temperature `t_j` (°C) and returns its loss
-    /// specification.
+    /// specification, with the switching energies scaled at `v_commutation` (V, the DC-link
+    /// voltage, [`DeviceSpec::v_commutation`]).
     fn add(
         &self,
         c: &mut Circuit,
@@ -101,7 +104,9 @@ impl TemplateDevice {
         (a, b): (NodeId, NodeId),
         gate: &Pwm,
         t_j: f64,
+        v_commutation: f64,
     ) -> Result<DeviceSpec> {
+        let v_commutation = Some(v_commutation);
         let r_off = TEMPLATE_R_OFF;
         let body = |c: &mut Circuit, d: &DiodeParams, n: &str| -> Result<(String, DiodeParams)> {
             c.diode(n, b, a, d.r_f(t_j)?, r_off, d.v_f0(t_j)?);
@@ -122,6 +127,7 @@ impl TemplateDevice {
                     name: name.into(),
                     switch: Some((name.into(), SwitchModel::Mosfet(m))),
                     diode: None,
+                    v_commutation,
                 }
             }
             TemplateDevice::Mosfet { params, body_diode } => {
@@ -141,6 +147,7 @@ impl TemplateDevice {
                     name: name.into(),
                     switch: Some((name.into(), SwitchModel::Mosfet(params.clone()))),
                     diode,
+                    v_commutation,
                 }
             }
             TemplateDevice::Igbt { igbt, diode } => {
@@ -156,12 +163,14 @@ impl TemplateDevice {
                     name: name.into(),
                     switch: Some((name.into(), SwitchModel::Igbt(igbt.clone()))),
                     diode,
+                    v_commutation,
                 }
             }
             TemplateDevice::Diode(d) => DeviceSpec {
                 name: name.into(),
                 switch: None,
                 diode: Some(body(c, d, name)?),
+                v_commutation,
             },
         })
     }

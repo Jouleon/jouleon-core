@@ -191,11 +191,13 @@ impl B6Template {
                     name: name.clone(),
                     switch: Some((name, SwitchModel::Igbt(self.igbt.clone()))),
                     diode: None,
+                    v_commutation: Some(self.v_dc),
                 });
                 diodes.push(DeviceSpec {
                     name: dn.clone(),
                     switch: None,
                     diode: Some((dn, self.diode.clone())),
+                    v_commutation: Some(self.v_dc),
                 });
             }
             let i0 = i_hat * (self.angle - k as f64 * TAU / 3.0 - phi).sin();
