@@ -4,6 +4,8 @@
 //! for every target (desktop, Android, iOS, WebAssembly).
 //!
 //! Phase 0 contents:
+//! - [`circuit`]: electrical netlists with modified nodal analysis (MNA), DC operating point
+//!   and fixed-step transient analysis (trapezoidal / BDF2).
 //! - [`network`]: a small linear network solver based on nodal analysis. It is used for
 //!   thermal networks today and is the seed of the MNA solver for electrical circuits.
 //! - [`thermal`]: Foster and Cauer thermal models (Z_th, Foster ↔ Cauer conversion) and
@@ -15,6 +17,7 @@
 //!
 //! All values are SI units (V, A, W, Ω, J, s, K/W) and temperatures are in °C.
 
+pub mod circuit;
 pub mod coupling;
 pub mod losses;
 pub mod network;
@@ -33,6 +36,8 @@ pub enum Error {
     /// Electro-thermal thermal runaway: the junction temperature of `device` (index in the
     /// caller's device list) rose above the runaway limit; `t_j` is that iterate in °C.
     ThermalRunaway { device: usize, t_j: f64 },
+    /// A computed or assembled value is NaN or infinite; the string names the quantity.
+    NonFinite(String),
 }
 
 impl std::fmt::Display for Error {
@@ -47,6 +52,7 @@ impl std::fmt::Display for Error {
                 f,
                 "thermal runaway: junction temperature of device {device} reached {t_j} °C"
             ),
+            Error::NonFinite(q) => write!(f, "non-finite value: {q}"),
         }
     }
 }

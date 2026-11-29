@@ -1,0 +1,226 @@
+//! MNA assembly: the system container and the element stamps.
+//!
+//! Stamps follow Ho, Ruehli, Brennan (1975) and Vlach & Singhal, 2nd ed., ch. 13.
+
+use super::{Element, ElementKind, NodeId};
+
+/// Integration rule of one transient step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepMethod {
+    BackwardEuler,
+    Trapezoidal,
+    Bdf2,
+}
+
+/// What a DC-type solve stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DcMode {
+    /// Operating point: capacitors open, inductors shorted.
+    OperatingPoint,
+    /// t = 0 of a transient with element initial values: capacitors are voltage sources `v0`
+    /// (with their own branch row), inductors current sources `i0`.
+    InitialCondition,
+}
+
+/// Integration history of a reactive element, written as y = k·dx/dt:
+/// capacitor x = v (V), y = i (A), k = C (F); inductor x = i (A), y = v (V), k = L (H).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct History {
+    /// x at t_n.
+    pub x: f64,
+    /// x at t_(n−1) (BDF2 only).
+    pub x_prev: f64,
+    /// y at t_n (trapezoidal only).
+    pub y: f64,
+}
+
+/// Companion model y_(n+1) = alpha·x_(n+1) − beta of y = k·dx/dt with constant step h (s):
+/// - backward Euler: alpha = k/h, beta = (k/h)·x_n
+/// - trapezoidal: alpha = 2k/h, beta = (2k/h)·x_n + y_n
+/// - BDF2 (Gear 1971, constant h): alpha = 3k/(2h), beta = k/(2h)·(4x_n − x_(n−1))
+///
+/// Returns `alpha` (S for a capacitor, Ω for an inductor).
+pub(crate) fn alpha(method: StepMethod, k: f64, h: f64) -> f64 {
+    match method {
+        StepMethod::BackwardEuler => k / h,
+        StepMethod::Trapezoidal => 2.0 * k / h,
+        StepMethod::Bdf2 => 1.5 * k / h,
+    }
+}
+
+/// `beta` of the companion model (A for a capacitor, V for an inductor), see [`alpha`].
+pub(crate) fn beta(method: StepMethod, k: f64, h: f64, s: &History) -> f64 {
+    match method {
+        StepMethod::BackwardEuler => k / h * s.x,
+        StepMethod::Trapezoidal => 2.0 * k / h * s.x + s.y,
+        StepMethod::Bdf2 => k / (2.0 * h) * (4.0 * s.x - s.x_prev),
+    }
+}
+
+/// Dense MNA system A·x = b: rows/columns 0..n_nodes are node voltages of `NodeId(1..)`,
+/// then branch currents.
+#[derive(Debug, Clone)]
+pub(crate) struct MnaSystem {
+    pub n_nodes: usize,
+    pub dim: usize,
+    pub a: Vec<f64>,
+    pub b: Vec<f64>,
+}
+
+fn row(n: NodeId) -> Option<usize> {
+    n.0.checked_sub(1)
+}
+
+impl MnaSystem {
+    pub fn new(n_nodes: usize, n_branches: usize) -> Self {
+        let dim = n_nodes + n_branches;
+        Self {
+            n_nodes,
+            dim,
+            a: vec![0.0; dim * dim],
+            b: vec![0.0; dim],
+        }
+    }
+
+    fn add_a(&mut self, r: Option<usize>, c: Option<usize>, v: f64) {
+        if let (Some(r), Some(c)) = (r, c) {
+            self.a[r * self.dim + c] += v;
+        }
+    }
+
+    fn add_b(&mut self, r: Option<usize>, v: f64) {
+        if let Some(r) = r {
+            self.b[r] += v;
+        }
+    }
+
+    /// Conductance g (S) between nodes a and b.
+    fn conductance(&mut self, a: NodeId, b: NodeId, g: f64) {
+        let (ra, rb) = (row(a), row(b));
+        self.add_a(ra, ra, g);
+        self.add_a(rb, rb, g);
+        self.add_a(ra, rb, -g);
+        self.add_a(rb, ra, -g);
+    }
+
+    /// Current i (A) flowing from `from` through an element into `to`.
+    fn current(&mut self, from: NodeId, to: NodeId, i: f64) {
+        self.add_b(row(from), -i);
+        self.add_b(row(to), i);
+    }
+
+    /// Branch current unknown `br` flows a → b (KCL columns) and its constraint row starts with
+    /// v_a − v_b.
+    fn branch(&mut self, br: usize, a: NodeId, b: NodeId) {
+        let k = Some(self.n_nodes + br);
+        self.add_a(row(a), k, 1.0);
+        self.add_a(row(b), k, -1.0);
+        self.add_a(k, row(a), 1.0);
+        self.add_a(k, row(b), -1.0);
+    }
+
+    /// KCL columns only (branch current a → b), for a branch whose row is not a voltage law.
+    fn branch_kcl(&mut self, br: usize, a: NodeId, b: NodeId) {
+        let k = Some(self.n_nodes + br);
+        self.add_a(row(a), k, 1.0);
+        self.add_a(row(b), k, -1.0);
+    }
+
+    /// Adds v to the right-hand side of branch row `br` (V or A).
+    fn branch_rhs(&mut self, br: usize, v: f64) {
+        let k = self.n_nodes + br;
+        self.b[k] += v;
+    }
+
+    pub fn branch_row(&self, br: usize) -> usize {
+        self.n_nodes + br
+    }
+
+    /// Voltage v_a − v_b (V) from a solution vector.
+    pub fn voltage(&self, x: &[f64], a: NodeId, b: NodeId) -> f64 {
+        let v = |n: NodeId| row(n).map_or(0.0, |r| x[r]);
+        v(a) - v(b)
+    }
+}
+
+impl Element {
+    /// DC-type stamp (matrix and right-hand side) at time `t` (s); `br` is the element's branch
+    /// index, if it has one in this solve.
+    pub(crate) fn stamp_dc(&self, sys: &mut MnaSystem, br: Option<usize>, t: f64, mode: DcMode) {
+        let (a, b) = (self.a, self.b);
+        match (&self.kind, br) {
+            (ElementKind::Resistor { r }, _) => sys.conductance(a, b, 1.0 / r),
+            (ElementKind::Capacitor { v0, .. }, Some(br)) => {
+                // InitialCondition only: voltage source v0.
+                sys.branch(br, a, b);
+                sys.branch_rhs(br, *v0);
+            }
+            (ElementKind::Capacitor { .. }, None) => {} // open circuit
+            (ElementKind::Inductor { i0, .. }, Some(br)) => {
+                if mode == DcMode::InitialCondition {
+                    // Branch row: i = i0.
+                    let k = sys.branch_row(br);
+                    sys.branch_kcl(br, a, b);
+                    sys.a[k * sys.dim + k] = 1.0;
+                    sys.b[k] = *i0;
+                } else {
+                    sys.branch(br, a, b); // short: v_a − v_b = 0
+                }
+            }
+            (ElementKind::VoltageSource(w), Some(br)) => {
+                sys.branch(br, a, b);
+                sys.branch_rhs(br, w.value(t));
+            }
+            (ElementKind::CurrentSource(w), _) => sys.current(a, b, w.value(t)),
+            _ => {} // no branch where the layout gives one: cannot happen
+        }
+    }
+
+    /// Matrix part of the transient stamp for step `h` (s) and `method`. It does not depend on
+    /// time or history, which is what makes the LU factors reusable.
+    pub(crate) fn stamp_transient(
+        &self,
+        sys: &mut MnaSystem,
+        br: Option<usize>,
+        h: f64,
+        method: StepMethod,
+    ) {
+        let (a, b) = (self.a, self.b);
+        match (&self.kind, br) {
+            (ElementKind::Resistor { r }, _) => sys.conductance(a, b, 1.0 / r),
+            (ElementKind::Capacitor { c, .. }, _) => sys.conductance(a, b, alpha(method, *c, h)),
+            (ElementKind::Inductor { l, .. }, Some(br)) => {
+                // v_a − v_b − alpha·i = −beta
+                sys.branch(br, a, b);
+                let k = sys.branch_row(br);
+                sys.a[k * sys.dim + k] -= alpha(method, *l, h);
+            }
+            (ElementKind::VoltageSource(_), Some(br)) => sys.branch(br, a, b),
+            _ => {}
+        }
+    }
+
+    /// Right-hand-side part of the transient stamp at the new time `t` (s), from the element's
+    /// integration history `hist`.
+    pub(crate) fn stamp_rhs(
+        &self,
+        sys: &mut MnaSystem,
+        br: Option<usize>,
+        t: f64,
+        h: f64,
+        method: StepMethod,
+        hist: &History,
+    ) {
+        let (a, b) = (self.a, self.b);
+        match (&self.kind, br) {
+            // i = alpha·v − beta: beta is a current b → a, i.e. into node a.
+            (ElementKind::Capacitor { c, .. }, _) => sys.current(b, a, beta(method, *c, h, hist)),
+            (ElementKind::Inductor { l, .. }, Some(br)) => {
+                sys.branch_rhs(br, -beta(method, *l, h, hist))
+            }
+            (ElementKind::VoltageSource(w), Some(br)) => sys.branch_rhs(br, w.value(t)),
+            (ElementKind::CurrentSource(w), _) => sys.current(a, b, w.value(t)),
+            _ => {}
+        }
+    }
+}

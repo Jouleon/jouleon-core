@@ -1,0 +1,216 @@
+//! Electrical circuits: netlist, modified nodal analysis (MNA), DC operating point and
+//! fixed-step transient analysis.
+//!
+//! - [`Circuit`]: named nodes plus ground and a list of [`Element`]s.
+//! - [`Circuit::dc_operating_point`]: capacitors open, inductors shorted.
+//! - [`Circuit::transient`]: backward Euler for the first step, then trapezoidal or BDF2
+//!   ([`IntegrationMethod`]) with a fixed step h.
+//!
+//! **MNA formulation** (Ho, Ruehli, Brennan, "The modified nodal approach to network analysis",
+//! IEEE Trans. Circuits Syst. 22(6), 1975): the unknowns are the node voltages (V, ground
+//! excluded) followed by one branch current (A) per voltage source and per inductor, in element
+//! order. Reactive elements become companion models per step (Vlach & Singhal, *Computer Methods
+//! for Circuit Analysis and Design*, 2nd ed., ch. 13).
+//!
+//! **Assembly is separated from solving.** Each element stamps itself (`stamp_dc`,
+//! `stamp_transient(h, method)` for the matrix, `stamp_rhs` for the right-hand side) into an
+//! `MnaSystem`; a dense LU with partial pivoting solves it and its factors are reused for every
+//! step while h, the method and the topology are unchanged.
+//!
+//! **Extending the element set.** [`ElementKind`] is a `#[non_exhaustive]` enum: a new element
+//! kind (ideal switch, diode with state changes) is a new variant plus its arms in the three
+//! stamp functions of `stamp.rs`. Elements whose stamp depends on a discrete state will add that
+//! state to the factorisation key in `analysis.rs`, so a state change triggers a
+//! refactorisation.
+//!
+//! Sign conventions: an element current flows from its first terminal `a` through the element
+//! to its second terminal `b`. A voltage source that delivers power therefore
+//! has a negative branch current (SPICE convention).
+
+mod analysis;
+mod lu;
+mod stamp;
+mod waveform;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Error, Result};
+
+pub use analysis::{
+    InitialCondition, IntegrationMethod, OperatingPoint, TransientOptions, TransientResult,
+};
+pub use waveform::Waveform;
+
+/// A circuit node. `NodeId(0)` is ground (0 V); `NodeId(k)` for k ≥ 1 is the k-th node added
+/// with [`Circuit::add_node`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NodeId(pub usize);
+
+impl NodeId {
+    /// The reference node (ground), 0 V.
+    pub const GROUND: NodeId = NodeId(0);
+}
+
+/// What a two-terminal [`Element`] is, with its parameters.
+///
+/// Non-exhaustive: later tasks add switches and diodes (see the module docs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ElementKind {
+    /// Resistor `r` (Ω, finite, > 0).
+    Resistor { r: f64 },
+    /// Capacitor `c` (F, finite, > 0); `v0` (V) is v_a − v_b at t = 0 for
+    /// [`InitialCondition::Elements`].
+    Capacitor { c: f64, v0: f64 },
+    /// Inductor `l` (H, finite, > 0); `i0` (A) is its current a → b at t = 0 for
+    /// [`InitialCondition::Elements`].
+    Inductor { l: f64, i0: f64 },
+    /// Independent voltage source: v_a − v_b = waveform(t) (V).
+    VoltageSource(Waveform),
+    /// Independent current source: waveform(t) (A) flows from `a` through the source into `b`.
+    CurrentSource(Waveform),
+}
+
+/// A two-terminal circuit element between nodes `a` and `b`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Element {
+    /// Name, unique within the circuit and non-empty.
+    pub name: String,
+    /// First terminal.
+    pub a: NodeId,
+    /// Second terminal (different from `a`).
+    pub b: NodeId,
+    /// Kind and parameters.
+    pub kind: ElementKind,
+}
+
+impl Element {
+    /// True if the element has an MNA branch-current unknown (voltage sources, inductors).
+    pub fn has_branch_current(&self) -> bool {
+        matches!(
+            self.kind,
+            ElementKind::VoltageSource(_) | ElementKind::Inductor { .. }
+        )
+    }
+
+    fn validate(&self) -> Result<()> {
+        let name = &self.name;
+        let check = |p: &str, v: f64, positive: bool, unit: &str| {
+            if v.is_finite() && (!positive || v > 0.0) {
+                return Ok(());
+            }
+            let range = if positive { " and > 0" } else { "" };
+            Err(Error::InvalidParameter(format!(
+                "{name}.{p} must be finite{range} {unit}"
+            )))
+        };
+        match &self.kind {
+            ElementKind::Resistor { r } => check("r", *r, true, "Ω"),
+            ElementKind::Capacitor { c, v0 } => {
+                check("c", *c, true, "F").and(check("v0", *v0, false, "V"))
+            }
+            ElementKind::Inductor { l, i0 } => {
+                check("l", *l, true, "H").and(check("i0", *i0, false, "A"))
+            }
+            ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) => w.validate(name),
+        }
+    }
+}
+
+/// A netlist: named nodes plus ground ([`NodeId::GROUND`]) and elements.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Circuit {
+    /// Node names; `nodes[k]` names `NodeId(k + 1)`. Unique and non-empty.
+    pub nodes: Vec<String>,
+    /// Elements in netlist order (this order fixes the branch-current order of the results).
+    pub elements: Vec<Element>,
+}
+
+impl Circuit {
+    /// An empty circuit (ground only).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a node called `name` and returns its id.
+    pub fn add_node(&mut self, name: &str) -> NodeId {
+        self.nodes.push(name.to_string());
+        NodeId(self.nodes.len())
+    }
+
+    /// The id of the node called `name` (ground is not named).
+    pub fn node(&self, name: &str) -> Option<NodeId> {
+        self.nodes
+            .iter()
+            .position(|n| n == name)
+            .map(|k| NodeId(k + 1))
+    }
+
+    /// Number of non-ground nodes.
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Adds element `name` of `kind` between `a` and `b`.
+    pub fn add(&mut self, name: &str, a: NodeId, b: NodeId, kind: ElementKind) -> &mut Self {
+        let name = name.to_string();
+        self.elements.push(Element { name, a, b, kind });
+        self
+    }
+
+    /// Adds a resistor `r` (Ω) between `a` and `b`.
+    pub fn resistor(&mut self, name: &str, a: NodeId, b: NodeId, r: f64) -> &mut Self {
+        self.add(name, a, b, ElementKind::Resistor { r })
+    }
+
+    /// Adds a capacitor `c` (F) between `a` and `b` with initial voltage `v0` (V).
+    pub fn capacitor(&mut self, name: &str, a: NodeId, b: NodeId, c: f64, v0: f64) -> &mut Self {
+        self.add(name, a, b, ElementKind::Capacitor { c, v0 })
+    }
+
+    /// Adds an inductor `l` (H) from `a` to `b` with initial current `i0` (A).
+    pub fn inductor(&mut self, name: &str, a: NodeId, b: NodeId, l: f64, i0: f64) -> &mut Self {
+        self.add(name, a, b, ElementKind::Inductor { l, i0 })
+    }
+
+    /// Adds a voltage source v_a − v_b = `w(t)` (V).
+    pub fn voltage_source(&mut self, name: &str, a: NodeId, b: NodeId, w: Waveform) -> &mut Self {
+        self.add(name, a, b, ElementKind::VoltageSource(w))
+    }
+
+    /// Adds a current source: `w(t)` (A) flows from `a` through the source into `b`.
+    pub fn current_source(&mut self, name: &str, a: NodeId, b: NodeId, w: Waveform) -> &mut Self {
+        self.add(name, a, b, ElementKind::CurrentSource(w))
+    }
+
+    /// Checks names (unique, non-empty), node references, distinct terminals and element
+    /// parameters. Errors are [`Error::InvalidParameter`] naming the parameter and its range.
+    pub fn validate(&self) -> Result<()> {
+        let invalid = |m: String| Err(Error::InvalidParameter(m));
+        for (k, n) in self.nodes.iter().enumerate() {
+            if n.is_empty() || self.nodes[..k].contains(n) {
+                return invalid(format!("nodes[{k}] must be a non-empty, unique name"));
+            }
+        }
+        for (k, e) in self.elements.iter().enumerate() {
+            let name = &e.name;
+            if name.is_empty() || self.elements[..k].iter().any(|o| &o.name == name) {
+                return invalid(format!("elements[{k}].name must be non-empty and unique"));
+            }
+            for n in [e.a, e.b] {
+                if n.0 > self.nodes.len() {
+                    return invalid(format!(
+                        "{name}: node {} must be in [0, {}]",
+                        n.0,
+                        self.nodes.len()
+                    ));
+                }
+            }
+            if e.a == e.b {
+                return invalid(format!("{name}: terminals must be different nodes"));
+            }
+            e.validate()?;
+        }
+        Ok(())
+    }
+}
