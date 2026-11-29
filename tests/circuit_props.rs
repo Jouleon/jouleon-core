@@ -349,8 +349,9 @@ fn gauss(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
         for i in k + 1..n {
             let f = a[i][k] / a[k][k];
             if f != 0.0 {
-                for j in k..n {
-                    a[i][j] -= f * a[k][j];
+                let pivot_row = a[k].clone();
+                for (x, p) in a[i][k..].iter_mut().zip(&pivot_row[k..]) {
+                    *x -= f * p;
                 }
                 b[i] -= f * b[k];
             }
