@@ -10,13 +10,17 @@
 //!   E_on/E_off/E_rec),
 //! - [`table`]: switching-energy lookup tables E(I, V, T_j) with trilinear interpolation,
 //! - [`magnetics`]: inductor core loss (Steinmetz / iGSE) and winding loss (R_dc(T), F_R(f)
-//!   from a table or Dowell, harmonic copper loss).
+//!   from a table or Dowell, harmonic copper loss),
+//! - [`waveform`]: inductor losses from a simulated periodic current (modes 2/3),
+//! - [`validity`]: Steinmetz fit-range warnings and the summed converter loss [`LossTotal`].
 
 use serde::{Deserialize, Serialize};
 
 pub mod igbt;
 pub mod magnetics;
 pub mod table;
+pub mod validity;
+pub mod waveform;
 
 pub use igbt::{DiodeParams, EnergyScaling, IgbtParams, SwitchOperatingPoint};
 pub use magnetics::{
@@ -29,6 +33,10 @@ pub use magnetics::{
 use crate::Result;
 use igbt::{check_finite, check_non_negative, check_positive, slope_resistance};
 pub use table::{Extrapolation, SwitchingEnergyTable, TableValue};
+pub use validity::{FitQuantity, LossTotal, LossWarning, SteinmetzFitRange};
+pub use waveform::{
+    periodic_current_spectrum, InductorWaveformLosses, InductorWaveformThermalResult,
+};
 
 /// MOSFET parameters taken from a datasheet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
