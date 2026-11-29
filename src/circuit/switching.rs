@@ -460,6 +460,9 @@ struct Engine<'c> {
     /// State index per element (capacitors and inductors).
     state_of: Vec<Option<usize>>,
     abs_tol: f64,
+    /// `consistent` solves the DC operating point (capacitors open, inductors short)
+    /// instead of holding the states.
+    dc: bool,
 }
 
 fn layout(c: &Circuit, with_caps: bool) -> (Vec<Option<usize>>, usize) {
@@ -480,6 +483,44 @@ fn layout(c: &Circuit, with_caps: bool) -> (Vec<Option<usize>>, usize) {
     (map, n)
 }
 
+impl<'c> Engine<'c> {
+    /// Layouts of `c` with switching hysteresis `abs_tol` (V or A); `dc` selects the DC
+    /// operating-point solve. Also returns the state elements (capacitors and inductors in
+    /// element order).
+    fn new(c: &'c Circuit, abs_tol: f64, dc: bool) -> (Self, Vec<usize>) {
+        let (map, nb) = layout(c, false);
+        let (map_c, nb_c) = layout(c, true);
+        let mut state_elements = Vec::new();
+        let state_of: Vec<Option<usize>> = c
+            .elements
+            .iter()
+            .enumerate()
+            .map(|(j, e)| {
+                matches!(
+                    e.kind,
+                    ElementKind::Capacitor { .. } | ElementKind::Inductor { .. }
+                )
+                .then(|| {
+                    state_elements.push(j);
+                    state_elements.len() - 1
+                })
+            })
+            .collect();
+        let eng = Engine {
+            c,
+            n_nodes: c.node_count(),
+            map,
+            nb,
+            map_c,
+            nb_c,
+            state_of,
+            abs_tol,
+            dc,
+        };
+        (eng, state_elements)
+    }
+}
+
 impl Engine<'_> {
     fn ev(&self, sol: &Sol, j: usize) -> f64 {
         let e = &self.c.elements[j];
@@ -490,8 +531,12 @@ impl Engine<'_> {
     fn consistent(&self, t: f64, x: &[f64], on: &[bool]) -> Result<Sol> {
         let mut sys = MnaSystem::new(self.n_nodes, self.nb_c);
         for (j, e) in self.c.elements.iter().enumerate() {
-            let s = self.state_of[j].map_or(0.0, |k| x[k]);
-            e.stamp_consistent(&mut sys, self.map_c[j], t, s, on[j]);
+            if self.dc {
+                e.stamp_dc_switched(&mut sys, self.map_c[j], t, on[j]);
+            } else {
+                let s = self.state_of[j].map_or(0.0, |k| x[k]);
+                e.stamp_consistent(&mut sys, self.map_c[j], t, s, on[j]);
+            }
         }
         let x_sol = Lu::factor(sys.a.clone(), sys.dim)?.solve(&sys.b)?;
         let v = x_sol[..self.n_nodes].to_vec();
@@ -639,6 +684,38 @@ impl Engine<'_> {
 /// LU cache key: method, step bits and switch states.
 type LuKey = (StepMethod, u64, Vec<bool>);
 
+/// Progress of a running simulation, passed to the caller's observer after every accepted
+/// time step of [`Circuit::switching_transient_observed`],
+/// [`super::periodic_steady_state_observed`] and
+/// [`super::templates::simulate_periodic_observed`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct Progress {
+    /// Time of the accepted step within the current integration run, in s (absolute time of
+    /// the run, from its `t_start`; a periodic run restarts at 0 s every period).
+    pub t: f64,
+    /// Total simulated time since the call started, in s (≥ 0, non-decreasing over the whole
+    /// call: summed over all period integrations, including finite-difference, line-search
+    /// and check periods).
+    pub t_simulated: f64,
+    /// Index of the current one-period integration (count, from 0; 0 for a plain transient).
+    pub period: usize,
+    /// Newton shooting iterations completed so far (count; 0 for brute force and a plain
+    /// transient).
+    pub shooting_iteration: usize,
+    /// Accepted steps of the current integration run (count).
+    pub steps_accepted: usize,
+}
+
+/// Answer of a progress observer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    /// Keep simulating.
+    Continue,
+    /// Stop now; the call returns [`Error::Cancelled`].
+    Stop,
+}
+
 impl Circuit {
     /// Adaptive-step transient of a circuit that may contain switches and diodes, from
     /// `opts.t_start` to `opts.t_stop` (s); see the module `switching` docs for events and step
@@ -658,37 +735,64 @@ impl Circuit {
         opts: &SwitchingOptions,
         x0: Option<&[f64]>,
     ) -> Result<SwitchingResult> {
+        self.switching_transient_observed(opts, x0, &mut |_| Control::Continue)
+    }
+
+    /// DC operating point of a switched circuit at time `t` (s), as a start state for
+    /// [`Circuit::switching_transient`]: capacitors open, inductors shorted, independent
+    /// sources at their value at `t`, controlled switches in their gate state on the step
+    /// starting at `t`, diodes and IGBTs settled from all-off as at an event (module docs),
+    /// with hysteresis `abs_tol` (V or A, finite, > 0; use the run's
+    /// [`SwitchingOptions::abs_tol`]). Returns x per [`SwitchingResult::state_elements`]:
+    /// capacitor voltages v_a − v_b (V) and inductor currents a → b (A). Passed as `x0`, the
+    /// run starts in equilibrium: with constant sources and gates nothing moves (no start
+    /// transient), unlike the element initial values `v0`/`i0` (SPICE UIC).
+    ///
+    /// Errors: [`Error::InvalidParameter`] for an invalid circuit, `t` or `abs_tol`;
+    /// [`Error::SingularMatrix`] for a node without a DC path (e.g. reached only through
+    /// capacitors) or a loop of voltage sources, inductors and ideal on-switches;
+    /// [`Error::NoConvergence`] if the diode states do not settle; [`Error::NonFinite`].
+    pub fn switching_dc_state(&self, t: f64, abs_tol: f64) -> Result<Vec<f64>> {
+        self.validate()?;
+        if !t.is_finite() || !(abs_tol.is_finite() && abs_tol > 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "switching_dc_state: t = {t} s must be finite, abs_tol = {abs_tol} > 0"
+            )));
+        }
+        let (eng, state_elements) = Engine::new(self, abs_tol, true);
+        let mut on = vec![false; self.elements.len()];
+        eng.set_gates(t, &mut on);
+        let sol = eng.settle(t, &[], &mut on, true)?;
+        let x: Vec<f64> = state_elements
+            .iter()
+            .map(|&j| match self.elements[j].kind {
+                ElementKind::Capacitor { .. } => eng.ev(&sol, j),
+                _ => sol.i[j],
+            })
+            .collect();
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(Error::NonFinite("DC operating point".into()));
+        }
+        Ok(x)
+    }
+
+    /// [`Circuit::switching_transient`] with a progress observer: `observer` is called after
+    /// every accepted step with its [`Progress`] (here `period` = `shooting_iteration` = 0 and
+    /// `t_simulated` = t − `opts.t_start`). Returning [`Control::Stop`] ends the run with
+    /// [`Error::Cancelled`]. The observer runs on the caller's thread; the core keeps no
+    /// state between calls.
+    ///
+    /// Errors: those of [`Circuit::switching_transient`], plus [`Error::Cancelled`].
+    pub fn switching_transient_observed(
+        &self,
+        opts: &SwitchingOptions,
+        x0: Option<&[f64]>,
+        observer: &mut dyn FnMut(Progress) -> Control,
+    ) -> Result<SwitchingResult> {
         self.validate()?;
         opts.validate()?;
         let ne = self.elements.len();
-        let (map, nb) = layout(self, false);
-        let (map_c, nb_c) = layout(self, true);
-        let mut state_elements = Vec::new();
-        let state_of: Vec<Option<usize>> = self
-            .elements
-            .iter()
-            .enumerate()
-            .map(|(j, e)| {
-                matches!(
-                    e.kind,
-                    ElementKind::Capacitor { .. } | ElementKind::Inductor { .. }
-                )
-                .then(|| {
-                    state_elements.push(j);
-                    state_elements.len() - 1
-                })
-            })
-            .collect();
-        let eng = Engine {
-            c: self,
-            n_nodes: self.node_count(),
-            map,
-            nb,
-            map_c,
-            nb_c,
-            state_of,
-            abs_tol: opts.abs_tol,
-        };
+        let (eng, state_elements) = Engine::new(self, opts.abs_tol, false);
         let ns = state_elements.len();
         let mut x: Vec<f64> = match x0 {
             Some(x0) if x0.len() == ns && x0.iter().all(|v| v.is_finite()) => x0.to_vec(),
@@ -770,6 +874,9 @@ impl Circuit {
         let mut scale: Vec<f64> = x.iter().map(|v| v.abs()).collect();
 
         let mut lu_cache: Option<(LuKey, Lu)> = None;
+        // Separate cache of the step-doubling half steps, so that they never overwrite the
+        // factors of the full step (which the next step usually reuses).
+        let mut lu_half: Option<(LuKey, Lu)> = None;
         let mut h = opts.h_max;
         // Located diode event: (time, refinements so far).
         let mut pending: Option<(f64, usize)> = None;
@@ -799,15 +906,17 @@ impl Circuit {
             // LTE by step doubling (two half steps, Richardson: LTE ≈ 4/3·|x_h/2 − x_h| for a
             // second-order method).
             let x_half = if first && ns > 0 {
-                let tm = t + 0.5 * ht;
-                let (_, xm, ym) = eng.step(&mut sys, &mut lu_cache, tm, tm - t, &hist, &on)?;
+                // Both half steps use the same length hh (one factorisation for the pair).
+                let hh = 0.5 * ht;
+                let tm = t + hh;
+                let (_, xm, ym) = eng.step(&mut sys, &mut lu_half, tm, hh, &hist, &on)?;
                 let hm: Vec<History> = xm
                     .iter()
                     .zip(&ym)
                     .zip(&hist)
                     .map(|((&x, &y), h0)| History { x, x_prev: h0.x, y })
                     .collect();
-                Some(eng.step(&mut sys, &mut lu_cache, t1, t1 - tm, &hm, &on)?.1)
+                Some(eng.step(&mut sys, &mut lu_half, t1, hh, &hm, &on)?.1)
             } else {
                 None
             };
@@ -905,6 +1014,16 @@ impl Circuit {
             x = x1;
             sol = new;
             record(&mut res, t, &sol, &on);
+            let progress = Progress {
+                t,
+                t_simulated: t - opts.t_start,
+                period: 0,
+                shooting_iteration: 0,
+                steps_accepted: res.steps_accepted,
+            };
+            if observer(progress) == Control::Stop {
+                return Err(Error::Cancelled);
+            }
             if t >= opts.t_stop {
                 break;
             }

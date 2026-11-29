@@ -43,6 +43,8 @@ pub enum Error {
     /// Adaptive time stepping needed a step below the allowed minimum: at time `t` (s) the
     /// local truncation error asked for a step `h` (s) smaller than `h_min`.
     StepTooSmall { t: f64, h: f64 },
+    /// The caller's progress observer asked to stop (e.g. a cancel button); no result.
+    Cancelled,
 }
 
 impl std::fmt::Display for Error {
@@ -62,6 +64,7 @@ impl std::fmt::Display for Error {
                 f,
                 "time step too small: at t = {t} s the error control asked for h = {h} s, below h_min"
             ),
+            Error::Cancelled => write!(f, "cancelled by the caller"),
         }
     }
 }
