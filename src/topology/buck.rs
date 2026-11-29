@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::commutation::HardSwitchedCurrents;
 use crate::coupling::FixedPointOptions;
+use crate::losses::magnetics::{triangle_current_spectrum, triangle_remainder_bound};
 use crate::losses::{CurrentSpectrum, InductorLosses, InductorParams, Losses, MosfetParams};
 use crate::thermal::{SharedHeatsink, SharedHeatsinkTemperatures};
 use crate::{Error, Result};
@@ -547,33 +548,10 @@ pub struct BuckInductorThermalResult {
 }
 
 impl BuckOperatingPoint {
-    /// RMS value in A of harmonic `k` (≥ 1) of the triangular inductor ripple.
-    ///
-    /// The ripple rises by ΔI during D·T and falls during (1 − D)·T. Its derivative is a
-    /// rectangular wave of height ΔI/(T·D·(1 − D)) and width D·T, whose Fourier coefficients
-    /// divided by j·k·ω give (derivation; e.g. Erickson & Maksimović, *Fundamentals of Power
-    /// Electronics*, 3rd ed., appendix on Fourier series of PWM waveforms)
-    ///
-    /// ```text
-    /// Î_k     = ΔI · |sin(k·π·D)| / (π² · k² · D · (1 − D))     (peak)
-    /// I_k,rms = Î_k / √2
-    /// ```
-    ///
-    /// Check: D = 1/2 gives the symmetric triangle 4·ΔI/(π²·k²) for odd k.
-    fn ripple_harmonic_rms(&self, k: usize) -> f64 {
-        use std::f64::consts::{PI, SQRT_2};
-        let d = self.duty();
-        let k = k as f64;
-        self.i_ripple * (k * PI * d).sin().abs() / (SQRT_2 * PI * PI * k * k * d * (1.0 - d))
-    }
-
     /// Inductor current as DC part (I_out) plus the first `n_harmonics` (≥ 1) harmonics of the
-    /// triangular ripple at k·f_sw, RMS amplitudes in A (see the formula on
-    /// [`Self::inductor_ripple_remainder_bound`]).
-    ///
-    /// `tail_rms_sq` holds the exact mean square of all higher harmonics in A², from
-    /// Parseval: `ΔI²/12 − Σ_{k≤N} I_k,rms²` (the RMS² of a triangle of peak-to-peak ΔI is
-    /// ΔI²/12), limited below by 0 against rounding; it is at most
+    /// triangular ripple at k·f_sw, RMS amplitudes in A, with the Parseval tail in A²:
+    /// [`crate::losses::magnetics::triangle_current_spectrum`] with f_0 = f_sw, I_dc = I_out,
+    /// ΔI = i_ripple and D = V_out/V_in. The tail is at most
     /// [`Self::inductor_ripple_remainder_bound`].
     ///
     /// # Errors
@@ -581,43 +559,25 @@ impl BuckOperatingPoint {
     /// [`Error::InvalidParameter`] for an invalid operating point or `n_harmonics = 0`.
     pub fn inductor_current_spectrum(&self, n_harmonics: usize) -> Result<CurrentSpectrum> {
         self.validate()?;
-        if n_harmonics == 0 {
-            return Err(Error::InvalidParameter("n_harmonics must be ≥ 1".into()));
-        }
-        let i_rms: Vec<f64> = (1..=n_harmonics)
-            .map(|k| self.ripple_harmonic_rms(k))
-            .collect();
-        let ac: f64 = i_rms.iter().map(|i| i * i).sum();
-        let tail = (self.i_ripple * self.i_ripple / 12.0 - ac).max(0.0);
-        Ok(CurrentSpectrum {
-            f_0: self.f_sw,
-            i_dc: self.i_out,
-            i_rms,
-            tail_rms_sq: tail,
-        })
+        triangle_current_spectrum(
+            self.f_sw,
+            self.i_out,
+            self.i_ripple,
+            self.duty(),
+            n_harmonics,
+        )
     }
 
-    /// Upper bound in A² of the ripple mean square above harmonic N = `n_harmonics` (≥ 1):
-    ///
-    /// ```text
-    /// Σ_{k>N} I_k,rms² ≤ ΔI² / (2·π⁴·D²·(1 − D)²) · Σ_{k>N} 1/k⁴
-    ///                  < ΔI² / (6·π⁴·D²·(1 − D)²·N³)
-    /// ```
-    ///
-    /// using |sin| ≤ 1 and `Σ_{k>N} k⁻⁴ < ∫_N^∞ x⁻⁴ dx = 1/(3N³)`.
+    /// Upper bound in A² of the ripple mean square above harmonic N = `n_harmonics` (≥ 1),
+    /// [`crate::losses::magnetics::triangle_remainder_bound`] with ΔI = i_ripple and
+    /// D = V_out/V_in: `ΔI² / (6·π⁴·D²·(1 − D)²·N³)`.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidParameter`] for an invalid operating point or `n_harmonics = 0`.
     pub fn inductor_ripple_remainder_bound(&self, n_harmonics: usize) -> Result<f64> {
         self.validate()?;
-        if n_harmonics == 0 {
-            return Err(Error::InvalidParameter("n_harmonics must be ≥ 1".into()));
-        }
-        let d = self.duty();
-        let pi4 = std::f64::consts::PI.powi(4);
-        let n3 = (n_harmonics as f64).powi(3);
-        Ok(self.i_ripple * self.i_ripple / (6.0 * pi4 * d * d * (1.0 - d) * (1.0 - d) * n3))
+        triangle_remainder_bound(self.i_ripple, self.duty(), n_harmonics)
     }
 
     /// Smallest harmonic count N with `remainder bound ≤ 1e-6 · ΔI²/12`, i.e.
@@ -689,13 +649,10 @@ impl BuckOperatingPoint {
 
     fn inductor_core_loss(&self, inductor: &InductorParams) -> Result<f64> {
         let db = self.inductor_flux_swing(inductor.turns, inductor.a_e)?;
-        let period = 1.0 / self.f_sw;
-        let p_v = inductor.core.p_v_piecewise_linear(
-            period,
-            &[0.0, self.duty() * period],
-            &[-0.5 * db, 0.5 * db],
-        )?;
-        super::finite_power("buck inductor core loss", p_v * inductor.v_e)
+        Ok(inductor
+            .core
+            .core_loss_triangle(self.f_sw, db, self.duty(), inductor.v_e)?
+            .p)
     }
 
     fn inductor_losses_with_core(

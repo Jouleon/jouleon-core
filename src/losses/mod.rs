@@ -20,9 +20,10 @@ pub mod table;
 
 pub use igbt::{DiodeParams, EnergyScaling, IgbtParams, SwitchOperatingPoint};
 pub use magnetics::{
-    dowell_factor, AcFactorTable, AcResistanceFactor, CurrentSpectrum, DowellWinding,
-    InductorLosses, InductorParams, SteinmetzParams, WindingLoss, WindingResistance, COPPER_RHO_20,
-    COPPER_TC,
+    dowell_factor, resistivity, triangle_current_spectrum, triangle_remainder_bound, AcFactorTable,
+    AcResistanceFactor, CoreLoss, CurrentSpectrum, DowellWinding, HarmonicLoss, InductorLosses,
+    InductorParams, SteinmetzParams, WindingLoss, WindingLossBreakdown, WindingResistance,
+    COPPER_RHO_20, COPPER_TC,
 };
 
 use crate::Result;

@@ -197,6 +197,133 @@ impl SteinmetzParams {
             k_i * delta_b.powf(self.beta - self.alpha) * sum / period,
         )
     }
+
+    /// Core-loss density in W/m³ with the iGSE for a triangular flux density of frequency `f`
+    /// in Hz (finite, > 0), peak-to-peak swing `delta_b` in T (finite, ≥ 0) and rise fraction
+    /// `duty` (dimensionless, 0 < D < 1): B rises by ΔB during D·T and falls back during
+    /// (1 − D)·T, T = 1/f (e.g. a buck inductor with D = V_out/V_in).
+    ///
+    /// It is [`Self::p_v_piecewise_linear`] of the corner points (0, −ΔB/2) and (D·T, +ΔB/2),
+    /// i.e. `k_i · ΔB^β · f^α · (D^(1−α) + (1−D)^(1−α))` (Venkatachalam 2002, eq. (13)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for invalid parameters or inputs, [`Error::NonFinite`] on
+    /// overflow.
+    pub fn p_v_triangle(&self, f: f64, delta_b: f64, duty: f64) -> Result<f64> {
+        check_positive("frequency f (Hz)", f)?;
+        check_non_negative("flux swing delta_b (T)", delta_b)?;
+        check_duty(duty)?;
+        let period = 1.0 / f;
+        self.p_v_piecewise_linear(
+            period,
+            &[0.0, duty * period],
+            &[-0.5 * delta_b, 0.5 * delta_b],
+        )
+    }
+
+    /// Core loss of a sinusoidal flux ([`Self::p_v_sine`]) in a core of effective volume
+    /// `v_e` in m³ (finite, ≥ 0): `P = P_v · V_e` in W.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::p_v_sine`], plus [`Error::InvalidParameter`] for an invalid `v_e`.
+    pub fn core_loss_sine(&self, f: f64, b_peak: f64, v_e: f64) -> Result<CoreLoss> {
+        CoreLoss::new(self.p_v_sine(f, b_peak)?, v_e)
+    }
+
+    /// Core loss of a triangular flux ([`Self::p_v_triangle`]) in a core of effective volume
+    /// `v_e` in m³ (finite, ≥ 0): `P = P_v · V_e` in W.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::p_v_triangle`], plus [`Error::InvalidParameter`] for an invalid `v_e`.
+    pub fn core_loss_triangle(
+        &self,
+        f: f64,
+        delta_b: f64,
+        duty: f64,
+        v_e: f64,
+    ) -> Result<CoreLoss> {
+        CoreLoss::new(self.p_v_triangle(f, delta_b, duty)?, v_e)
+    }
+
+    /// Core loss of a piecewise-linear flux ([`Self::p_v_piecewise_linear`]) in a core of
+    /// effective volume `v_e` in m³ (finite, ≥ 0): `P = P_v · V_e` in W.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::p_v_piecewise_linear`], plus [`Error::InvalidParameter`] for an invalid `v_e`.
+    pub fn core_loss_piecewise_linear(
+        &self,
+        period: f64,
+        t: &[f64],
+        b: &[f64],
+        v_e: f64,
+    ) -> Result<CoreLoss> {
+        CoreLoss::new(self.p_v_piecewise_linear(period, t, b)?, v_e)
+    }
+
+    /// Core loss in W of one closed period of a piecewise-linear flux given with its closing
+    /// point: corner times `t` in s (strictly increasing, at least 3 points) and flux densities
+    /// `b` in T with `b[last] = b[0]`; the period is `t[last] − t[0]`. The closing point is
+    /// dropped and the rest evaluated by [`Self::core_loss_piecewise_linear`] with effective
+    /// volume `v_e` in m³ (finite, ≥ 0).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for different lengths, fewer than 3 points or an open
+    /// period (`b[last] ≠ b[0]`); otherwise as [`Self::core_loss_piecewise_linear`].
+    pub fn core_loss_closed_period(&self, t: &[f64], b: &[f64], v_e: f64) -> Result<CoreLoss> {
+        if t.len() != b.len() || t.len() < 3 {
+            return Err(Error::InvalidParameter(format!(
+                "closed piecewise-linear flux needs t and b of equal length ≥ 3, got {} and {}",
+                t.len(),
+                b.len()
+            )));
+        }
+        let n = t.len() - 1;
+        if b[n] != b[0] {
+            return Err(Error::InvalidParameter(format!(
+                "piecewise-linear flux period must be closed: b[last] = {} T ≠ b[0] = {} T",
+                b[n], b[0]
+            )));
+        }
+        self.core_loss_piecewise_linear(t[n] - t[0], &t[..n], &b[..n], v_e)
+    }
+}
+
+/// Core loss of a magnetic core: density and total.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct CoreLoss {
+    /// Time-averaged core-loss density P_v in W/m³.
+    pub p_v: f64,
+    /// Core loss `P = P_v · V_e` in W (V_e: effective core volume in m³, IEC 60205).
+    pub p: f64,
+}
+
+impl CoreLoss {
+    /// `P = P_v · V_e` from the density `p_v` in W/m³ and the effective volume `v_e` in m³
+    /// (finite, ≥ 0); the effective volume is defined so that this product is the core loss
+    /// (IEC 60205:2016, sec. 3).
+    fn new(p_v: f64, v_e: f64) -> Result<Self> {
+        check_non_negative("core volume v_e (m³)", v_e)?;
+        Ok(Self {
+            p_v,
+            p: finite("core loss (W)", p_v * v_e)?,
+        })
+    }
+}
+
+/// Checks a rise fraction (duty cycle) D: finite and 0 < D < 1.
+fn check_duty(duty: f64) -> Result<()> {
+    if duty > 0.0 && duty < 1.0 {
+        Ok(())
+    } else {
+        Err(Error::InvalidParameter(format!(
+            "duty D must be in (0, 1), got {duty}"
+        )))
+    }
 }
 
 /// `∫₀^{2π} |cos θ|^α dθ = 2·√π·Γ((α+1)/2)/Γ(α/2 + 1)` for α > 0 (Gradshteyn & Ryzhik 3.621.5).
@@ -460,6 +587,119 @@ impl CurrentSpectrum {
     }
 }
 
+/// Spectrum of a triangular current with mean `i_dc` in A (finite), peak-to-peak ripple
+/// `delta_i` in A (finite, ≥ 0) and rise fraction `duty` (0 < D < 1) at the fundamental
+/// frequency `f_0` in Hz (finite, > 0): the current rises by ΔI during D·T and falls back
+/// during (1 − D)·T, e.g. a buck inductor in continuous conduction (D = V_out/V_in).
+///
+/// The derivative is a rectangular wave of height ΔI/(T·D·(1 − D)) and width D·T; its Fourier
+/// coefficients divided by j·k·ω give (e.g. Erickson & Maksimović, *Fundamentals of Power
+/// Electronics*, 3rd ed., appendix on Fourier series of PWM waveforms)
+///
+/// ```text
+/// Î_k     = ΔI · |sin(k·π·D)| / (π² · k² · D · (1 − D))     (peak)
+/// I_k,rms = Î_k / √2,   k = 1 … N = n_harmonics
+/// ```
+///
+/// Check: D = 1/2 gives the symmetric triangle 4·ΔI/(π²·k²) for odd k.
+///
+/// `tail_rms_sq` holds the exact mean square of all higher harmonics in A², from Parseval:
+/// `ΔI²/12 − Σ_{k≤N} I_k,rms²` (the RMS² of a triangle of peak-to-peak ΔI is ΔI²/12), limited
+/// below by 0 against rounding; it is at most [`triangle_remainder_bound`].
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for inputs outside the stated ranges or `n_harmonics = 0`.
+pub fn triangle_current_spectrum(
+    f_0: f64,
+    i_dc: f64,
+    delta_i: f64,
+    duty: f64,
+    n_harmonics: usize,
+) -> Result<CurrentSpectrum> {
+    use std::f64::consts::{PI, SQRT_2};
+    check_positive("triangle f_0 (Hz)", f_0)?;
+    check_finite("triangle i_dc (A)", i_dc)?;
+    check_triangle(delta_i, duty, n_harmonics)?;
+    let d = duty;
+    let i_rms: Vec<f64> = (1..=n_harmonics)
+        .map(|k| {
+            let k = k as f64;
+            delta_i * (k * PI * d).sin().abs() / (SQRT_2 * PI * PI * k * k * d * (1.0 - d))
+        })
+        .collect();
+    let ac: f64 = i_rms.iter().map(|i| i * i).sum();
+    let tail = (delta_i * delta_i / 12.0 - ac).max(0.0);
+    Ok(CurrentSpectrum {
+        f_0,
+        i_dc,
+        i_rms,
+        tail_rms_sq: tail,
+    })
+}
+
+/// Upper bound in A² of the mean square of the harmonics above N = `n_harmonics` (≥ 1) of the
+/// triangular current of [`triangle_current_spectrum`] with ripple `delta_i` in A (finite,
+/// ≥ 0) and rise fraction `duty` (0 < D < 1):
+///
+/// ```text
+/// Σ_{k>N} I_k,rms² ≤ ΔI² / (2·π⁴·D²·(1 − D)²) · Σ_{k>N} 1/k⁴
+///                  < ΔI² / (6·π⁴·D²·(1 − D)²·N³)
+/// ```
+///
+/// using |sin| ≤ 1 and `Σ_{k>N} k⁻⁴ < ∫_N^∞ x⁻⁴ dx = 1/(3N³)`.
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for inputs outside the stated ranges or `n_harmonics = 0`.
+pub fn triangle_remainder_bound(delta_i: f64, duty: f64, n_harmonics: usize) -> Result<f64> {
+    check_triangle(delta_i, duty, n_harmonics)?;
+    let d = duty;
+    let pi4 = std::f64::consts::PI.powi(4);
+    let n3 = (n_harmonics as f64).powi(3);
+    finite(
+        "triangle remainder bound (A²)",
+        delta_i * delta_i / (6.0 * pi4 * d * d * (1.0 - d) * (1.0 - d) * n3),
+    )
+}
+
+fn check_triangle(delta_i: f64, duty: f64, n_harmonics: usize) -> Result<()> {
+    check_non_negative("triangle ripple delta_i (A)", delta_i)?;
+    check_duty(duty)?;
+    if n_harmonics == 0 {
+        return Err(Error::InvalidParameter("n_harmonics must be ≥ 1".into()));
+    }
+    Ok(())
+}
+
+/// Resistivity ρ(T) in Ω·m at temperature `t` in °C of a conductor with resistivity `rho_20`
+/// in Ω·m at 20 °C (finite, > 0) and linear temperature coefficient `alpha_t` in 1/K (finite):
+/// `ρ(T) = ρ20 · (1 + α_T · (T − 20 °C))` (copper: IEC 60028, [`COPPER_RHO_20`],
+/// [`COPPER_TC`]).
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for invalid inputs, `t` not finite or not above −273.15 °C, or
+/// a non-positive factor `1 + α_T·(T − 20 °C)` (coefficient extrapolated too far).
+pub fn resistivity(rho_20: f64, alpha_t: f64, t: f64) -> Result<f64> {
+    check_positive("resistivity rho_20 (Ω·m)", rho_20)?;
+    check_finite("temperature coefficient alpha_t (1/K)", alpha_t)?;
+    Ok(rho_20 * tc_factor(alpha_t, t)?)
+}
+
+/// Relative resistivity ρ(T)/ρ20 = 1 + α_T·(T − 20 °C) at temperature `t` in °C.
+fn tc_factor(alpha_t: f64, t: f64) -> Result<f64> {
+    check_t_j(t)?;
+    let r = 1.0 + alpha_t * (t - T_REF_WINDING);
+    if r.is_finite() && r > 0.0 {
+        Ok(r)
+    } else {
+        Err(Error::InvalidParameter(format!(
+            "winding resistance factor 1 + alpha_t·(T − 20 °C) = {r} at T = {t} °C must be > 0"
+        )))
+    }
+}
+
 impl WindingResistance {
     /// Checks the ranges stated on the fields, including the table or Dowell parameters.
     pub fn validate(&self) -> Result<()> {
@@ -474,15 +714,46 @@ impl WindingResistance {
 
     /// Relative resistivity ρ(T)/ρ20 = 1 + α_T·(T − 20 °C) at winding temperature `t` in °C.
     fn tc_factor(&self, t: f64) -> Result<f64> {
-        check_t_j(t)?;
-        let r = 1.0 + self.alpha_t * (t - T_REF_WINDING);
-        if r.is_finite() && r > 0.0 {
-            Ok(r)
-        } else {
-            Err(Error::InvalidParameter(format!(
-                "winding resistance factor 1 + alpha_t·(T − 20 °C) = {r} at T = {t} °C must be > 0"
-            )))
-        }
+        tc_factor(self.alpha_t, t)
+    }
+
+    /// Winding of a conductor with DC resistance per length `r_dc_20_per_m` in Ω/m at 20 °C
+    /// (finite, ≥ 0; e.g. R'_dc of a 2D field solution) and length `length` in m (finite and
+    /// above 0): `R_dc,20 = R'_dc,20 · l` (uniform cross-section along the length, end effects
+    /// neglected as in a 2D model).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for inputs outside the stated ranges or an invalid
+    /// resulting winding ([`Self::validate`]); [`Error::NonFinite`] on overflow.
+    pub fn from_resistance_per_length(
+        r_dc_20_per_m: f64,
+        length: f64,
+        alpha_t: f64,
+        ac_factor: AcResistanceFactor,
+    ) -> Result<Self> {
+        check_non_negative("resistance per length r_dc_20_per_m (Ω/m)", r_dc_20_per_m)?;
+        check_positive("conductor length (m)", length)?;
+        let w = Self {
+            r_dc_20: finite("winding r_dc_20 (Ω)", r_dc_20_per_m * length)?,
+            alpha_t,
+            ac_factor,
+        };
+        w.validate()?;
+        Ok(w)
+    }
+
+    /// AC resistance `R_ac = R_dc(T) · F_R(f, T)` in Ω at frequency `f` in Hz (> 0) and
+    /// winding temperature `t` in °C, and whether a table value of F_R was clamped
+    /// ([`Self::r_dc`], [`Self::f_r`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::f_r`]; [`Error::NonFinite`] on overflow.
+    pub fn r_ac(&self, f: f64, t: f64) -> Result<(f64, bool)> {
+        let (f_r, clamped) = self.f_r(f, t)?;
+        let r_dc = self.r_dc(t)?;
+        Ok((finite("winding R_ac (Ω)", r_dc * f_r)?, clamped))
     }
 
     /// DC resistance in Ω at winding temperature `t` in °C:
@@ -566,6 +837,126 @@ impl WindingResistance {
             extrapolated,
         })
     }
+
+    /// Winding loss of [`Self::loss`] split into its DC part, its AC part and the single
+    /// harmonics, from the same superposition (Dowell 1966; module documentation):
+    ///
+    /// ```text
+    /// p_dc   = R_dc(T) · I_dc²
+    /// p_k    = R_dc(T) · I_k,rms² · F_R(k·f_0, T)          (k = 1 … N)
+    /// p_tail = R_dc(T) · I_tail² · F_R((N+1)·f_0, T)
+    /// p_ac   = Σ_k p_k + p_tail,     total.p = p_dc + p_ac
+    /// ```
+    ///
+    /// `total` equals [`Self::loss`] exactly. F_R is reported for every listed harmonic, also
+    /// one with zero current; only harmonics with current count for the extrapolation flag.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::loss`].
+    pub fn loss_breakdown(
+        &self,
+        spectrum: &CurrentSpectrum,
+        t: f64,
+    ) -> Result<WindingLossBreakdown> {
+        self.validate()?;
+        spectrum.validate()?;
+        let tc = self.tc_factor(t)?;
+        let r_dc = self.r_dc_20 * tc;
+        let i_dc_sq = spectrum.i_dc * spectrum.i_dc;
+        let mut sum = i_dc_sq;
+        let mut sum_ac = 0.0;
+        let mut sum_extrapolated = 0.0;
+        let mut extrapolated = false;
+        let mut harmonics = Vec::with_capacity(spectrum.i_rms.len());
+        let mut p_tail = 0.0;
+        let n = spectrum.i_rms.len();
+        let terms = spectrum
+            .i_rms
+            .iter()
+            .map(|&i| i * i)
+            .chain(std::iter::once(spectrum.tail_rms_sq))
+            .enumerate();
+        for (idx, i_sq) in terms {
+            let is_tail = idx == n;
+            if is_tail && i_sq == 0.0 {
+                continue;
+            }
+            let k = idx + 1;
+            let f = k as f64 * spectrum.f_0;
+            let (f_r, clamped) = self.f_r_unchecked(f, tc)?;
+            let p_k = if i_sq == 0.0 {
+                0.0
+            } else {
+                let x = i_sq * f_r;
+                sum += x;
+                sum_ac += x;
+                if clamped {
+                    extrapolated = true;
+                    sum_extrapolated += x;
+                }
+                finite("harmonic winding loss (W)", r_dc * x)?
+            };
+            if is_tail {
+                p_tail = p_k;
+            } else {
+                harmonics.push(HarmonicLoss {
+                    k,
+                    f,
+                    i_rms: spectrum.i_rms[idx],
+                    f_r,
+                    extrapolated: clamped && i_sq != 0.0,
+                    p: p_k,
+                });
+            }
+        }
+        Ok(WindingLossBreakdown {
+            total: WindingLoss {
+                p: finite("winding loss (W)", r_dc * sum)?,
+                p_extrapolated: finite("winding loss (W)", r_dc * sum_extrapolated)?,
+                extrapolated,
+            },
+            r_dc,
+            p_dc: finite("DC winding loss (W)", r_dc * i_dc_sq)?,
+            p_ac: finite("AC winding loss (W)", r_dc * sum_ac)?,
+            p_tail,
+            harmonics,
+        })
+    }
+}
+
+/// Loss of one harmonic in a [`WindingLossBreakdown`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HarmonicLoss {
+    /// Harmonic order k (≥ 1), at k·f_0.
+    pub k: usize,
+    /// Frequency k·f_0 in Hz.
+    pub f: f64,
+    /// RMS current of the harmonic in A.
+    pub i_rms: f64,
+    /// AC factor F_R(k·f_0, T) (dimensionless).
+    pub f_r: f64,
+    /// `true` when F_R was clamped outside the table and the harmonic carries current.
+    pub extrapolated: bool,
+    /// Loss `R_dc(T) · I_k,rms² · F_R(k·f_0, T)` in W.
+    pub p: f64,
+}
+
+/// Result of [`WindingResistance::loss_breakdown`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindingLossBreakdown {
+    /// Total winding loss as [`WindingResistance::loss`] returns it.
+    pub total: WindingLoss,
+    /// DC resistance R_dc(T) in Ω at the winding temperature.
+    pub r_dc: f64,
+    /// DC part `R_dc(T) · I_dc²` in W.
+    pub p_dc: f64,
+    /// AC part in W: all listed harmonics plus the tail.
+    pub p_ac: f64,
+    /// Loss of the tail (`tail_rms_sq` charged at F_R((N+1)·f_0)) in W; 0 without tail.
+    pub p_tail: f64,
+    /// One entry per listed harmonic k = 1 … N, in order.
+    pub harmonics: Vec<HarmonicLoss>,
 }
 
 /// Inductor (or single-winding magnetic component) description for loss calculation.
@@ -718,5 +1109,162 @@ mod tests {
         assert_eq!(w.f_r(1e5, 20.0).unwrap(), (3.0, false));
         assert_eq!(w.f_r(1e6, 20.0).unwrap(), (3.0, true));
         assert_eq!(w.f_r(1e2, 20.0).unwrap(), (1.0, true));
+    }
+
+    #[test]
+    fn triangle_core_loss_closed_form() {
+        // α = β = 2: ∫₀^{2π} cos² = π, so k_i = k/(2π·π). Triangle D = 1/2:
+        // P_v = k_i·ΔB²·f²·(2·0.5^(−1)) = 4·k_i·ΔB²·f² = 2·k·ΔB²·f²/π².
+        let s = SteinmetzParams {
+            k: 1.0,
+            alpha: 2.0,
+            beta: 2.0,
+        };
+        let (f, db, v_e) = (1e3, 0.1, 1e-6);
+        let want = 2.0 * 0.01 * 1e6 / (PI * PI);
+        assert!(rel(s.p_v_triangle(f, db, 0.5).unwrap(), want) < 1e-13);
+        let c = s.core_loss_triangle(f, db, 0.5, v_e).unwrap();
+        assert!(rel(c.p_v, want) < 1e-13);
+        assert!(rel(c.p, want * v_e) < 1e-13);
+        // Sine, Steinmetz: k·f^α·B̂^β; piecewise-linear of the same triangle.
+        let c = s.core_loss_sine(f, 0.05, 2e-6).unwrap();
+        assert!(rel(c.p, 1e6 * 0.0025 * 2e-6) < 1e-13);
+        let c = s
+            .core_loss_piecewise_linear(1e-3, &[0.0, 0.5e-3], &[-0.05, 0.05], v_e)
+            .unwrap();
+        assert!(rel(c.p, want * v_e) < 1e-13);
+        let c = s
+            .core_loss_closed_period(&[2e-3, 2.5e-3, 3e-3], &[-0.05, 0.05, -0.05], v_e)
+            .unwrap();
+        assert!(rel(c.p, want * v_e) < 1e-12);
+        assert!(s
+            .core_loss_closed_period(&[0.0, 1e-3, 2e-3], &[0.0, 0.1, 0.05], v_e)
+            .is_err());
+        assert!(s
+            .core_loss_closed_period(&[0.0, 1e-3], &[0.0, 0.0], v_e)
+            .is_err());
+        // Ranges.
+        assert!(s.p_v_triangle(f, db, 0.0).is_err());
+        assert!(s.p_v_triangle(f, db, 1.0).is_err());
+        assert!(s.p_v_triangle(0.0, db, 0.5).is_err());
+        assert!(s.p_v_triangle(f, -0.1, 0.5).is_err());
+        assert!(s.core_loss_sine(f, 0.05, -1e-6).is_err());
+        assert!(s.core_loss_sine(f, 0.05, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn resistivity_r_ac_and_per_length() {
+        // IEC 60028 copper at 80 °C: ρ20·(1 + 0.00393·60).
+        let rho = resistivity(COPPER_RHO_20, COPPER_TC, 80.0).unwrap();
+        assert!(rel(rho, 1.0 / 58.0e6 * 1.2358) < 1e-14);
+        assert!(resistivity(0.0, COPPER_TC, 20.0).is_err());
+        assert!(resistivity(COPPER_RHO_20, COPPER_TC, -260.0).is_err());
+        // R_ac = R_dc(70 °C)·F_R = 1·(1 + 0.004·50)·3 = 3.6 Ω at a grid point.
+        let w = WindingResistance {
+            r_dc_20: 1.0,
+            alpha_t: 0.004,
+            ac_factor: AcResistanceFactor::Table(AcFactorTable {
+                frequencies: vec![1e3, 1e5],
+                factors: vec![1.0, 3.0],
+            }),
+        };
+        let (r_ac, clamped) = w.r_ac(1e5, 70.0).unwrap();
+        assert!(rel(r_ac, 3.6) < 1e-14 && !clamped);
+        assert!(w.r_ac(1e6, 70.0).unwrap().1);
+        assert!(w.r_ac(0.0, 70.0).is_err());
+        // 2 mΩ/m · 0.5 m = 1 mΩ.
+        let l =
+            WindingResistance::from_resistance_per_length(2e-3, 0.5, 0.0, AcResistanceFactor::None)
+                .unwrap();
+        assert!(rel(l.r_dc_20, 1e-3) < 1e-15);
+        assert!(WindingResistance::from_resistance_per_length(
+            2e-3,
+            0.0,
+            0.0,
+            AcResistanceFactor::None
+        )
+        .is_err());
+        assert!(WindingResistance::from_resistance_per_length(
+            -1.0,
+            1.0,
+            0.0,
+            AcResistanceFactor::None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn triangle_spectrum_closed_form() {
+        use std::f64::consts::SQRT_2;
+        // D = 1/2: 4·ΔI/(π²·k²) peak for odd k, 0 for even k.
+        let s = triangle_current_spectrum(1e5, -2.0, 3.0, 0.5, 3).unwrap();
+        assert_eq!((s.f_0, s.i_dc), (1e5, -2.0));
+        assert!(rel(s.i_rms[0], 12.0 / (PI * PI * SQRT_2)) < 1e-14);
+        assert!(s.i_rms[1].abs() < 1e-15);
+        assert!(rel(s.i_rms[2], 12.0 / (9.0 * PI * PI * SQRT_2)) < 1e-14);
+        // Parseval: listed harmonics plus tail = ΔI²/12.
+        let ac: f64 = s.i_rms.iter().map(|i| i * i).sum();
+        assert!(rel(ac + s.tail_rms_sq, 9.0 / 12.0) < 1e-14);
+        // D = 1/4, k = 1: ΔI·sin(π/4)/(√2·π²·3/16) = ΔI·8/(3π²).
+        let s = triangle_current_spectrum(1e5, 0.0, 1.0, 0.25, 1).unwrap();
+        assert!(rel(s.i_rms[0], 8.0 / (3.0 * PI * PI)) < 1e-14);
+        // Bound ΔI²/(6π⁴D²(1−D)²N³), D = 1/2, N = 1: 16/(6π⁴); it bounds the tail.
+        let b = triangle_remainder_bound(1.0, 0.5, 1).unwrap();
+        assert!(rel(b, 16.0 / (6.0 * PI.powi(4))) < 1e-14);
+        let s = triangle_current_spectrum(1e5, 0.0, 1.0, 0.5, 1).unwrap();
+        assert!(s.tail_rms_sq <= b);
+        // Ranges.
+        assert!(triangle_current_spectrum(1e5, 0.0, 1.0, 0.5, 0).is_err());
+        assert!(triangle_current_spectrum(1e5, 0.0, 1.0, 1.0, 3).is_err());
+        assert!(triangle_current_spectrum(0.0, 0.0, 1.0, 0.5, 3).is_err());
+        assert!(triangle_current_spectrum(1e5, 0.0, -1.0, 0.5, 3).is_err());
+        assert!(triangle_remainder_bound(1.0, 0.0, 3).is_err());
+    }
+
+    #[test]
+    fn loss_breakdown_closed_form() {
+        // F_R linear over ln f from 2 (1 kHz) to 4 (10 kHz): F_R(f) = 2 + 2·log10(f/1 kHz).
+        let w = WindingResistance {
+            r_dc_20: 0.1,
+            alpha_t: 0.0,
+            ac_factor: AcResistanceFactor::Table(AcFactorTable {
+                frequencies: vec![1e3, 1e4],
+                factors: vec![2.0, 4.0],
+            }),
+        };
+        let s = CurrentSpectrum {
+            f_0: 1e3,
+            i_dc: 3.0,
+            i_rms: vec![2.0, 0.0, 1.0],
+            tail_rms_sq: 0.5,
+        };
+        let f_r = |k: f64| 2.0 + 2.0 * k.log10();
+        let b = w.loss_breakdown(&s, 20.0).unwrap();
+        assert!(rel(b.r_dc, 0.1) < 1e-15);
+        assert!(rel(b.p_dc, 0.1 * 9.0) < 1e-14);
+        assert!(rel(b.harmonics[0].p, 0.1 * 4.0 * 2.0) < 1e-14);
+        assert_eq!(b.harmonics[1].p, 0.0);
+        assert!(rel(b.harmonics[1].f_r, f_r(2.0)) < 1e-14);
+        assert!(rel(b.harmonics[2].p, 0.1 * f_r(3.0)) < 1e-14);
+        assert_eq!((b.harmonics[2].k, b.harmonics[2].f), (3, 3e3));
+        assert!(rel(b.p_tail, 0.1 * 0.5 * f_r(4.0)) < 1e-14);
+        let p_ac = 0.8 + 0.1 * f_r(3.0) + 0.05 * f_r(4.0);
+        assert!(rel(b.p_ac, p_ac) < 1e-14);
+        assert!(rel(b.total.p, 0.9 + p_ac) < 1e-14);
+        assert_eq!(b.total, w.loss(&s, 20.0).unwrap());
+        assert!(!b.total.extrapolated);
+        // Table up to 2.5 kHz: harmonic 3 and the tail are clamped at F_R = 4, harmonic 2
+        // (no current) is not flagged.
+        let w = WindingResistance {
+            ac_factor: AcResistanceFactor::Table(AcFactorTable {
+                frequencies: vec![1e3, 2.5e3],
+                factors: vec![2.0, 4.0],
+            }),
+            ..w
+        };
+        let b = w.loss_breakdown(&s, 20.0).unwrap();
+        assert!(b.harmonics[2].extrapolated && !b.harmonics[1].extrapolated);
+        assert!(rel(b.total.p_extrapolated, 0.1 * 4.0 + 0.05 * 4.0) < 1e-14);
+        assert_eq!(b.total, w.loss(&s, 20.0).unwrap());
     }
 }
