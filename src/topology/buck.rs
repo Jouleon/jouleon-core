@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::commutation::HardSwitchedCurrents;
 use crate::coupling::FixedPointOptions;
-use crate::losses::{Losses, MosfetParams};
+use crate::losses::{CurrentSpectrum, InductorLosses, InductorParams, Losses, MosfetParams};
 use crate::thermal::{SharedHeatsink, SharedHeatsinkTemperatures};
 use crate::{Error, Result};
 
@@ -525,5 +525,324 @@ mod coupled_tests {
                 "{r:?} {t_a}"
             );
         }
+    }
+}
+
+/// Relative bound on the truncated ripple energy for the harmonic count chosen by
+/// [`BuckOperatingPoint::inductor_losses`]: `remainder ≤ 1e-6 · ΔI²/12`.
+const RIPPLE_REMAINDER_REL: f64 = 1e-6;
+
+/// Upper limit of the harmonic count chosen by [`BuckOperatingPoint::inductor_losses`].
+const MAX_RIPPLE_HARMONICS: usize = 10_000;
+
+/// Result of [`BuckOperatingPoint::inductor_losses_coupled`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BuckInductorThermalResult {
+    /// Inductor losses in W at the winding temperature `t_winding`.
+    pub losses: InductorLosses,
+    /// Inductor (winding) temperature in °C.
+    pub t_winding: f64,
+    /// Number of fixed-point iterations.
+    pub iterations: usize,
+}
+
+impl BuckOperatingPoint {
+    /// RMS value in A of harmonic `k` (≥ 1) of the triangular inductor ripple.
+    ///
+    /// The ripple rises by ΔI during D·T and falls during (1 − D)·T. Its derivative is a
+    /// rectangular wave of height ΔI/(T·D·(1 − D)) and width D·T, whose Fourier coefficients
+    /// divided by j·k·ω give (derivation; e.g. Erickson & Maksimović, *Fundamentals of Power
+    /// Electronics*, 3rd ed., appendix on Fourier series of PWM waveforms)
+    ///
+    /// ```text
+    /// Î_k     = ΔI · |sin(k·π·D)| / (π² · k² · D · (1 − D))     (peak)
+    /// I_k,rms = Î_k / √2
+    /// ```
+    ///
+    /// Check: D = 1/2 gives the symmetric triangle 4·ΔI/(π²·k²) for odd k.
+    fn ripple_harmonic_rms(&self, k: usize) -> f64 {
+        use std::f64::consts::{PI, SQRT_2};
+        let d = self.duty();
+        let k = k as f64;
+        self.i_ripple * (k * PI * d).sin().abs() / (SQRT_2 * PI * PI * k * k * d * (1.0 - d))
+    }
+
+    /// Inductor current as DC part (I_out) plus the first `n_harmonics` (≥ 1) harmonics of the
+    /// triangular ripple at k·f_sw, RMS amplitudes in A (see the formula on
+    /// [`Self::inductor_ripple_remainder_bound`]).
+    ///
+    /// `tail_rms_sq` holds the exact mean square of all higher harmonics in A², from
+    /// Parseval: `ΔI²/12 − Σ_{k≤N} I_k,rms²` (the RMS² of a triangle of peak-to-peak ΔI is
+    /// ΔI²/12), limited below by 0 against rounding; it is at most
+    /// [`Self::inductor_ripple_remainder_bound`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point or `n_harmonics = 0`.
+    pub fn inductor_current_spectrum(&self, n_harmonics: usize) -> Result<CurrentSpectrum> {
+        self.validate()?;
+        if n_harmonics == 0 {
+            return Err(Error::InvalidParameter("n_harmonics must be ≥ 1".into()));
+        }
+        let i_rms: Vec<f64> = (1..=n_harmonics)
+            .map(|k| self.ripple_harmonic_rms(k))
+            .collect();
+        let ac: f64 = i_rms.iter().map(|i| i * i).sum();
+        let tail = (self.i_ripple * self.i_ripple / 12.0 - ac).max(0.0);
+        Ok(CurrentSpectrum {
+            f_0: self.f_sw,
+            i_dc: self.i_out,
+            i_rms,
+            tail_rms_sq: tail,
+        })
+    }
+
+    /// Upper bound in A² of the ripple mean square above harmonic N = `n_harmonics` (≥ 1):
+    ///
+    /// ```text
+    /// Σ_{k>N} I_k,rms² ≤ ΔI² / (2·π⁴·D²·(1 − D)²) · Σ_{k>N} 1/k⁴
+    ///                  < ΔI² / (6·π⁴·D²·(1 − D)²·N³)
+    /// ```
+    ///
+    /// using |sin| ≤ 1 and `Σ_{k>N} k⁻⁴ < ∫_N^∞ x⁻⁴ dx = 1/(3N³)`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point or `n_harmonics = 0`.
+    pub fn inductor_ripple_remainder_bound(&self, n_harmonics: usize) -> Result<f64> {
+        self.validate()?;
+        if n_harmonics == 0 {
+            return Err(Error::InvalidParameter("n_harmonics must be ≥ 1".into()));
+        }
+        let d = self.duty();
+        let pi4 = std::f64::consts::PI.powi(4);
+        let n3 = (n_harmonics as f64).powi(3);
+        Ok(self.i_ripple * self.i_ripple / (6.0 * pi4 * d * d * (1.0 - d) * (1.0 - d) * n3))
+    }
+
+    /// Smallest harmonic count N with `remainder bound ≤ 1e-6 · ΔI²/12`, i.e.
+    /// `N³ ≥ 2/(π⁴·D²·(1 − D)²·1e-6)`, limited to 1…10 000.
+    fn ripple_harmonic_count(&self) -> usize {
+        let d = self.duty();
+        let pi4 = std::f64::consts::PI.powi(4);
+        let n = (2.0 / (pi4 * d * d * (1.0 - d) * (1.0 - d) * RIPPLE_REMAINDER_REL)).cbrt();
+        if n.is_finite() {
+            (n.ceil() as usize).clamp(1, MAX_RIPPLE_HARMONICS)
+        } else {
+            MAX_RIPPLE_HARMONICS
+        }
+    }
+
+    /// Peak-to-peak flux density swing ΔB in T of the buck inductor with `turns` (≥ 1) on a
+    /// core of effective cross-section `a_e` in m² (> 0), from Faraday's law over the on time:
+    /// `ΔB = (V_in − V_out) · D / (f_sw · N · A_e)` (lossless duty D = V_out/V_in).
+    ///
+    /// It depends only on the voltages, not on `i_ripple`; the two agree for an inductance
+    /// `L = (V_in − V_out)·D/(f_sw·ΔI)`.
+    ///
+    /// Valid in continuous conduction mode (`i_ripple/2 ≤ i_out`), like the mode-1 buck model.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point, `turns = 0` or an invalid
+    /// `a_e`; [`Error::NonFinite`] on overflow.
+    pub fn inductor_flux_swing(&self, turns: u32, a_e: f64) -> Result<f64> {
+        self.validate()?;
+        if turns == 0 || !(a_e.is_finite() && a_e > 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "need turns ≥ 1 and a_e > 0 m², got {turns} and {a_e}"
+            )));
+        }
+        let db = (self.v_in - self.v_out) * self.duty() / (self.f_sw * f64::from(turns) * a_e);
+        if db.is_finite() {
+            Ok(db)
+        } else {
+            Err(Error::NonFinite("buck inductor flux swing (T)".into()))
+        }
+    }
+
+    /// Inductor core and winding losses in W at winding temperature `t_winding` in °C.
+    ///
+    /// - Core: iGSE for the triangular flux of [`Self::inductor_flux_swing`] (rise time D/f_sw,
+    ///   [`crate::losses::SteinmetzParams::p_v_piecewise_linear`]) times V_e. DC bias is not
+    ///   modelled.
+    /// - Winding: [`crate::losses::WindingResistance::loss`] of
+    ///   [`Self::inductor_current_spectrum`] with N chosen so that the remainder bound is at
+    ///   most 1e-6 of the ripple mean square (N ≤ 10 000); the remainder itself is charged at
+    ///   F_R((N+1)·f_sw), so with F_R ≡ 1 the loss is `(I_out² + ΔI²/12)·R_dc(T)`.
+    ///
+    /// Assumes continuous conduction mode (triangular inductor current, `i_ripple/2 ≤ i_out`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point, inductor or temperature;
+    /// [`Error::NonFinite`] on overflow.
+    pub fn inductor_losses(
+        &self,
+        inductor: &InductorParams,
+        t_winding: f64,
+    ) -> Result<InductorLosses> {
+        inductor.validate()?;
+        let p_core = self.inductor_core_loss(inductor)?;
+        self.inductor_losses_with_core(inductor, p_core, t_winding)
+    }
+
+    fn inductor_core_loss(&self, inductor: &InductorParams) -> Result<f64> {
+        let db = self.inductor_flux_swing(inductor.turns, inductor.a_e)?;
+        let period = 1.0 / self.f_sw;
+        let p_v = inductor.core.p_v_piecewise_linear(
+            period,
+            &[0.0, self.duty() * period],
+            &[-0.5 * db, 0.5 * db],
+        )?;
+        super::finite_power("buck inductor core loss", p_v * inductor.v_e)
+    }
+
+    fn inductor_losses_with_core(
+        &self,
+        inductor: &InductorParams,
+        p_core: f64,
+        t_winding: f64,
+    ) -> Result<InductorLosses> {
+        let spectrum = self.inductor_current_spectrum(self.ripple_harmonic_count())?;
+        let w = inductor.winding.loss(&spectrum, t_winding)?;
+        Ok(InductorLosses {
+            p_core,
+            p_winding: w.p,
+            p_winding_extrapolated: w.p_extrapolated,
+            winding_extrapolated: w.extrapolated,
+        })
+    }
+
+    /// Inductor losses and temperature with one thermal resistance `r_th` in K/W (finite,
+    /// ≥ 0) from the inductor to a reference node at `t_ref` in °C: ambient, or the heat-sink
+    /// temperature of a [`SharedHeatsink`] result (one-way coupling: the inductor loss does
+    /// not heat that node).
+    ///
+    /// Fixed point (lumped inductor, core loss independent of temperature):
+    /// `T_L = T_ref + R_th · (P_core + P_winding(T_L))` with the copper temperature
+    /// coefficient in P_winding, solved by [`crate::coupling::solve_junction_temperature`]
+    /// (tolerance 1e-6 K, at most 500 iterations).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::inductor_losses`], [`Error::InvalidParameter`] for an invalid `r_th` or
+    /// `t_ref`, [`Error::NoConvergence`] for thermal runaway.
+    pub fn inductor_losses_coupled(
+        &self,
+        inductor: &InductorParams,
+        r_th: f64,
+        t_ref: f64,
+    ) -> Result<BuckInductorThermalResult> {
+        use crate::coupling::{check_thermal_inputs, solve_junction_temperature};
+        inductor.validate()?;
+        check_thermal_inputs(r_th, t_ref)?;
+        let p_core = self.inductor_core_loss(inductor)?;
+        // Validate once at the start temperature so that the closure only fails on runaway.
+        self.inductor_losses_with_core(inductor, p_core, t_ref)?;
+        let res = solve_junction_temperature(
+            |t| {
+                self.inductor_losses_with_core(inductor, p_core, t)
+                    .map(|l| l.total())
+                    .unwrap_or(f64::NAN)
+            },
+            r_th,
+            t_ref,
+            1e-6,
+            500,
+        )?;
+        let losses = self.inductor_losses_with_core(inductor, p_core, res.t_j)?;
+        Ok(BuckInductorThermalResult {
+            losses,
+            t_winding: res.t_j,
+            iterations: res.iterations,
+        })
+    }
+}
+
+#[cfg(test)]
+mod inductor_tests {
+    use super::*;
+    use crate::losses::{
+        AcFactorTable, AcResistanceFactor, SteinmetzParams, WindingResistance, COPPER_TC,
+    };
+
+    fn op() -> BuckOperatingPoint {
+        BuckOperatingPoint {
+            v_in: 48.0,
+            v_out: 12.0,
+            i_out: 20.0,
+            i_ripple: 4.0,
+            f_sw: 200e3,
+        }
+    }
+
+    fn inductor(ac_factor: AcResistanceFactor) -> InductorParams {
+        InductorParams {
+            core: SteinmetzParams {
+                k: 5.0,
+                alpha: 1.4,
+                beta: 2.5,
+            },
+            v_e: 2e-6,
+            a_e: 50e-6,
+            turns: 10,
+            winding: WindingResistance {
+                r_dc_20: 5e-3,
+                alpha_t: COPPER_TC,
+                ac_factor,
+            },
+        }
+    }
+
+    #[test]
+    fn symmetric_triangle_harmonics() {
+        // D = 1/2: 4·ΔI/(π²k²) peak for odd k, 0 for even k.
+        let op = BuckOperatingPoint {
+            v_out: 24.0,
+            ..op()
+        };
+        let s = op.inductor_current_spectrum(4).unwrap();
+        let pi2 = std::f64::consts::PI.powi(2);
+        let peak1 = 4.0 * 4.0 / pi2;
+        assert!((s.i_rms[0] * 2f64.sqrt() - peak1).abs() < 1e-12);
+        assert!(s.i_rms[1].abs() < 1e-12);
+        assert!((s.i_rms[2] * 2f64.sqrt() - peak1 / 9.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn flux_swing_faraday() {
+        // (48 − 12)·0.25 / (200 kHz · 10 · 50 mm²) = 9 / 100 = 0.09 T.
+        assert!((op().inductor_flux_swing(10, 50e-6).unwrap() - 0.09).abs() < 1e-12);
+        assert!(op().inductor_flux_swing(0, 50e-6).is_err());
+        assert!(op().inductor_flux_swing(10, 0.0).is_err());
+    }
+
+    #[test]
+    fn table_extrapolation_is_flagged() {
+        let ind = inductor(AcResistanceFactor::Table(AcFactorTable {
+            frequencies: vec![100e3, 1e6],
+            factors: vec![1.0, 2.0],
+        }));
+        let l = op().inductor_losses(&ind, 20.0).unwrap();
+        assert!(l.winding_extrapolated);
+        assert!(l.p_winding_extrapolated > 0.0 && l.p_winding_extrapolated < l.p_winding);
+        let l = op()
+            .inductor_losses(&inductor(AcResistanceFactor::None), 20.0)
+            .unwrap();
+        assert!(!l.winding_extrapolated);
+        assert_eq!(l.p_winding_extrapolated, 0.0);
+    }
+
+    #[test]
+    fn coupled_temperature_consistent() {
+        let ind = inductor(AcResistanceFactor::None);
+        let r = op().inductor_losses_coupled(&ind, 20.0, 40.0).unwrap();
+        assert!((r.t_winding - (40.0 + 20.0 * r.losses.total())).abs() < 1e-5);
+        let cold = op().inductor_losses(&ind, 40.0).unwrap();
+        assert!(r.losses.p_winding > cold.p_winding);
+        assert_eq!(r.losses.p_core, cold.p_core);
+        assert!(op().inductor_losses_coupled(&ind, -1.0, 40.0).is_err());
+        assert!(op().inductor_losses_coupled(&ind, 1.0, f64::NAN).is_err());
     }
 }

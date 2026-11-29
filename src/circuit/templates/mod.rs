@@ -29,9 +29,11 @@ pub use half_bridge::HalfBridgeTemplate;
 
 use serde::{Deserialize, Serialize};
 
-use super::losses::{circuit_losses, CircuitLosses, DeviceSpec, SwitchModel};
-use super::shooting::{periodic_steady_state, PeriodicOptions, PeriodicSolution};
-use super::{Circuit, ElementKind, NodeId, Pwm, SwitchingResult};
+use super::losses::{
+    circuit_losses_with_elements, CircuitLosses, DeviceSpec, ElementLosses, SwitchModel,
+};
+use super::shooting::{periodic_steady_state_observed, PeriodicOptions, PeriodicSolution};
+use super::{Circuit, Control, ElementKind, NodeId, Progress, Pwm, SwitchingResult};
 use crate::coupling::{solve_network_coupled, FixedPointOptions};
 use crate::losses::{DiodeParams, IgbtParams, MosfetParams};
 use crate::thermal::ThermalNetwork;
@@ -321,6 +323,11 @@ pub struct PeriodicResult {
     pub thermal_iterations: usize,
     /// Average absorbed power per element in W, in element order.
     pub element_power: Vec<ElementPower>,
+    /// Device losses at `t_j` split per circuit element (W): conduction, switching and
+    /// reverse recovery of every switch and diode element of the devices, in device order
+    /// (switch before diode). Sums to [`CircuitLosses::total`] of `losses`.
+    #[serde(default)]
+    pub element_losses: Vec<ElementLosses>,
 }
 
 impl PeriodicResult {
@@ -352,7 +359,7 @@ impl PeriodicResult {
 }
 
 /// Periodic steady state of `template` with `opts` (brute force or shooting, see
-/// [`periodic_steady_state`]), device losses from the waveforms ([`circuit_losses`]) and the
+/// [`periodic_steady_state`](super::periodic_steady_state)), device losses from the waveforms ([`circuit_losses`](super::losses::circuit_losses)) and the
 /// junction temperatures `t_j`.
 ///
 /// With [`JunctionTemperature::Coupled`] the fixed point T_j = T_a + R_th,ja·P(T_j) is solved
@@ -361,29 +368,66 @@ impl PeriodicResult {
 /// periodic state. The thermal time constants are assumed ≫ T, so T_j is constant over the
 /// period and set by the period-average losses.
 ///
-/// Errors: those of [`PeriodicTemplate::build`], [`periodic_steady_state`],
-/// [`circuit_losses`] and [`solve_network_coupled`] (thermal runaway, no convergence);
+/// Errors: those of [`PeriodicTemplate::build`], [`periodic_steady_state`](super::periodic_steady_state),
+/// [`circuit_losses`](super::losses::circuit_losses) and [`solve_network_coupled`] (thermal runaway, no convergence);
 /// [`Error::InvalidParameter`] for an `r_th_ja` of the wrong length or not > 0.
 pub fn simulate_periodic(
     template: &PeriodicTemplate,
     t_j: &JunctionTemperature,
     opts: &PeriodicOptions,
 ) -> Result<PeriodicResult> {
+    simulate_periodic_observed(template, t_j, opts, &mut |_| Control::Continue)
+}
+
+/// Steady state, losses and element breakdown of one template build.
+type Solved = (
+    TemplateCircuit,
+    PeriodicSolution,
+    CircuitLosses,
+    Vec<ElementLosses>,
+);
+
+/// [`simulate_periodic`] with a progress observer, called after every accepted step of every
+/// period integration (see [`Progress`]). Over the whole call, including every steady-state
+/// solve of the electro-thermal iteration, `t_simulated` (s) and `period` keep counting up
+/// and `shooting_iteration` is the Newton iteration of the current steady-state solve.
+/// Returning [`Control::Stop`] ends the call with [`Error::Cancelled`].
+///
+/// Errors: those of [`simulate_periodic`], plus [`Error::Cancelled`].
+pub fn simulate_periodic_observed(
+    template: &PeriodicTemplate,
+    t_j: &JunctionTemperature,
+    opts: &PeriodicOptions,
+    observer: &mut dyn FnMut(Progress) -> Control,
+) -> Result<PeriodicResult> {
     let nd = template.device_count();
     let mut warm: Option<Vec<f64>> = None;
-    let mut solve = |t: &[f64]| -> Result<(TemplateCircuit, PeriodicSolution, CircuitLosses)> {
+    // Periods and simulated time (s) of the steady-state solves already finished.
+    let (mut periods_done, mut t_done) = (0_usize, 0.0_f64);
+    let mut solve = |t: &[f64]| -> Result<Solved> {
         let tc = template.build(t)?;
         let x0 = warm.clone().unwrap_or_else(|| tc.x0.clone());
-        let sol = periodic_steady_state(&tc.circuit, tc.period, Some(&x0), opts)?;
+        let (p0, t0) = (periods_done, t_done);
+        let mut wrap = |p: Progress| {
+            observer(Progress {
+                t_simulated: t0 + p.t_simulated,
+                period: p0 + p.period,
+                ..p
+            })
+        };
+        let sol =
+            periodic_steady_state_observed(&tc.circuit, tc.period, Some(&x0), opts, &mut wrap)?;
+        periods_done += sol.period_integrations;
+        t_done += sol.period_integrations as f64 * sol.period;
         warm = Some(sol.x0.clone());
-        let l = circuit_losses(
+        let (l, el) = circuit_losses_with_elements(
             &tc.circuit,
             &sol.waveforms,
             (0.0, tc.period),
             &tc.devices,
             t,
         )?;
-        Ok((tc, sol, l))
+        Ok((tc, sol, l, el))
     };
     let (t_final, thermal_iterations) = match t_j {
         JunctionTemperature::Fixed(t) => (vec![*t; nd], 0),
@@ -415,7 +459,7 @@ pub fn simulate_periodic(
             (r.t_j, r.iterations)
         }
     };
-    let (tc, solution, losses) = solve(&t_final)?;
+    let (tc, solution, losses, element_losses) = solve(&t_final)?;
     let w = &solution.waveforms;
     let element_power = tc
         .circuit
@@ -439,6 +483,7 @@ pub fn simulate_periodic(
         t_j: t_final,
         thermal_iterations,
         element_power,
+        element_losses,
     })
 }
 

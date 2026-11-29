@@ -8,14 +8,22 @@
 //! Further models:
 //! - [`igbt`]: IGBT and freewheeling diode (threshold voltage + slope resistance, scaled
 //!   E_on/E_off/E_rec),
-//! - [`table`]: switching-energy lookup tables E(I, V, T_j) with trilinear interpolation.
+//! - [`table`]: switching-energy lookup tables E(I, V, T_j) with trilinear interpolation,
+//! - [`magnetics`]: inductor core loss (Steinmetz / iGSE) and winding loss (R_dc(T), F_R(f)
+//!   from a table or Dowell, harmonic copper loss).
 
 use serde::{Deserialize, Serialize};
 
 pub mod igbt;
+pub mod magnetics;
 pub mod table;
 
 pub use igbt::{DiodeParams, EnergyScaling, IgbtParams, SwitchOperatingPoint};
+pub use magnetics::{
+    dowell_factor, AcFactorTable, AcResistanceFactor, CurrentSpectrum, DowellWinding,
+    InductorLosses, InductorParams, SteinmetzParams, WindingLoss, WindingResistance, COPPER_RHO_20,
+    COPPER_TC,
+};
 
 use crate::Result;
 use igbt::{check_finite, check_non_negative, check_positive, slope_resistance};

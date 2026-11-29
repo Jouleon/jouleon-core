@@ -11,7 +11,8 @@
 //!   thermal networks today and is the seed of the MNA solver for electrical circuits.
 //! - [`thermal`]: Foster and Cauer thermal models (Z_th, Foster ↔ Cauer conversion) and
 //!   steady-state thermal networks (several devices on a shared heat sink).
-//! - [`losses`]: conduction and switching loss models for MOSFETs.
+//! - [`losses`]: conduction and switching loss models for MOSFETs and IGBTs, and inductor
+//!   losses (iGSE core loss, winding loss with R_ac(f) and Dowell).
 //! - [`topology`]: analytic operating-point calculations (buck converter).
 //! - [`coupling`]: electro-thermal fixed-point iteration (losses ↔ junction temperature),
 //!   for one device or several devices in one thermal network.
@@ -42,6 +43,8 @@ pub enum Error {
     /// Adaptive time stepping needed a step below the allowed minimum: at time `t` (s) the
     /// local truncation error asked for a step `h` (s) smaller than `h_min`.
     StepTooSmall { t: f64, h: f64 },
+    /// The caller's progress observer asked to stop (e.g. a cancel button); no result.
+    Cancelled,
 }
 
 impl std::fmt::Display for Error {
@@ -61,6 +64,7 @@ impl std::fmt::Display for Error {
                 f,
                 "time step too small: at t = {t} s the error control asked for h = {h} s, below h_min"
             ),
+            Error::Cancelled => write!(f, "cancelled by the caller"),
         }
     }
 }

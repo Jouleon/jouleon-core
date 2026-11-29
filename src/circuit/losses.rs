@@ -267,6 +267,12 @@ fn prepare(
 
 impl Prepared {
     fn evaluate(&self, t_j: &[f64]) -> Result<CircuitLosses> {
+        Ok(self.evaluate_elements(t_j)?.0)
+    }
+
+    /// Device losses plus their split per circuit element (switch element, then diode
+    /// element of each device, in device order).
+    fn evaluate_elements(&self, t_j: &[f64]) -> Result<(CircuitLosses, Vec<ElementLosses>)> {
         if t_j.len() != self.devices.len() {
             return Err(Error::InvalidParameter(format!(
                 "t_j needs {} junction temperatures (°C)",
@@ -275,47 +281,66 @@ impl Prepared {
         }
         let tp = self.period;
         let mut devices = Vec::new();
+        let mut elements = Vec::new();
         for ((spec, sp, se, dp, de), &t) in self.devices.iter().zip(t_j) {
             let mut l = Losses::default();
-            match &spec.switch {
-                Some((_, SwitchModel::Mosfet(m))) => {
-                    m.validate()?;
-                    l.conduction += m.r_ds_on_checked(t)? * sp.i2t / tp;
-                    let lin =
-                        |e_ref: f64, (i, v): &(f64, f64)| e_ref * (i / m.i_ref) * (v / m.v_ref);
-                    let e: f64 = se.0.iter().map(|x| lin(m.e_on_ref, x)).sum::<f64>()
-                        + se.1.iter().map(|x| lin(m.e_off_ref, x)).sum::<f64>();
-                    l.switching += e / tp;
-                }
-                Some((n, SwitchModel::Igbt(g))) => {
-                    // V_CE0·∫i would count reverse current as a negative loss; an IGBT does
-                    // not conduct in reverse, its antiparallel diode must be its own element.
-                    if sp.i_min < -self.abs_tol {
-                        return Err(Error::InvalidParameter(format!(
-                            "IGBT {n} conducts reverse current {} A; add the antiparallel \
-                             diode as a separate Diode element",
-                            sp.i_min
-                        )));
+            if let Some((n, model)) = &spec.switch {
+                let (conduction, switching) = match model {
+                    SwitchModel::Mosfet(m) => {
+                        m.validate()?;
+                        let lin =
+                            |e_ref: f64, (i, v): &(f64, f64)| e_ref * (i / m.i_ref) * (v / m.v_ref);
+                        let e: f64 = se.0.iter().map(|x| lin(m.e_on_ref, x)).sum::<f64>()
+                            + se.1.iter().map(|x| lin(m.e_off_ref, x)).sum::<f64>();
+                        (m.r_ds_on_checked(t)? * sp.i2t / tp, e / tp)
                     }
-                    l.conduction += (g.v_ce0(t)? * sp.q + g.r_ce(t)? * sp.i2t) / tp;
-                    let mut e = 0.0;
-                    for (i, v) in &se.0 {
-                        e += g.e_on(*i, *v, t)?;
+                    SwitchModel::Igbt(g) => {
+                        // V_CE0·∫i would count reverse current as a negative loss; an IGBT
+                        // does not conduct in reverse, its antiparallel diode must be its own
+                        // element.
+                        if sp.i_min < -self.abs_tol {
+                            return Err(Error::InvalidParameter(format!(
+                                "IGBT {n} conducts reverse current {} A; add the antiparallel \
+                                 diode as a separate Diode element",
+                                sp.i_min
+                            )));
+                        }
+                        let mut e = 0.0;
+                        for (i, v) in &se.0 {
+                            e += g.e_on(*i, *v, t)?;
+                        }
+                        for (i, v) in &se.1 {
+                            e += g.e_off(*i, *v, t)?;
+                        }
+                        ((g.v_ce0(t)? * sp.q + g.r_ce(t)? * sp.i2t) / tp, e / tp)
                     }
-                    for (i, v) in &se.1 {
-                        e += g.e_off(*i, *v, t)?;
-                    }
-                    l.switching += e / tp;
-                }
-                None => {}
+                };
+                l.conduction += conduction;
+                l.switching += switching;
+                elements.push(ElementLosses {
+                    element: n.clone(),
+                    device: spec.name.clone(),
+                    conduction,
+                    switching,
+                    reverse_recovery: 0.0,
+                });
             }
-            if let Some((_, dm)) = &spec.diode {
-                l.conduction += (dm.v_f0(t)? * dp.q + dm.r_f(t)? * dp.i2t) / tp;
+            if let Some((n, dm)) = &spec.diode {
+                let conduction = (dm.v_f0(t)? * dp.q + dm.r_f(t)? * dp.i2t) / tp;
                 let mut e = 0.0;
                 for (i, v) in de {
                     e += dm.e_rec(*i, *v, t)?;
                 }
-                l.switching += e / tp;
+                let reverse_recovery = e / tp;
+                l.conduction += conduction;
+                l.switching += reverse_recovery;
+                elements.push(ElementLosses {
+                    element: n.clone(),
+                    device: spec.name.clone(),
+                    conduction,
+                    switching: 0.0,
+                    reverse_recovery,
+                });
             }
             if !(l.conduction.is_finite() && l.switching.is_finite()) {
                 return Err(Error::NonFinite(format!("losses of {}", spec.name)));
@@ -325,12 +350,63 @@ impl Prepared {
                 losses: l,
             });
         }
-        Ok(CircuitLosses {
+        let losses = CircuitLosses {
             period: tp,
             devices,
             power: self.power,
-        })
+        };
+        Ok((losses, elements))
     }
+}
+
+/// Loss split of one circuit element of a [`DeviceSpec`] (its switch or its diode element),
+/// period averages in W, from the same device models as [`DeviceLosses`]. For each device the
+/// element values sum to its [`DeviceLosses::losses`]: conduction to `losses.conduction`,
+/// switching + reverse recovery to `losses.switching`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElementLosses {
+    /// Circuit element name (switch, IGBT or diode element).
+    pub element: String,
+    /// Name of the device the element belongs to ([`DeviceSpec::name`]).
+    pub device: String,
+    /// Conduction loss in W: R_DS(on)·∫i²dt/T (MOSFET), (V_CE0·∫i dt + r_CE·∫i² dt)/T (IGBT),
+    /// (V_F0·∫i dt + r_F·∫i² dt)/T (diode), over the on-segments.
+    pub conduction: f64,
+    /// Switching loss (E_on + E_off)·(events per window)/T in W; 0 for a diode element.
+    pub switching: f64,
+    /// Reverse-recovery loss ΣE_rec/T in W; 0 for a switch element.
+    pub reverse_recovery: f64,
+}
+
+impl ElementLosses {
+    /// Sum of conduction, switching and reverse-recovery loss in W.
+    pub fn total(&self) -> f64 {
+        self.conduction + self.switching + self.reverse_recovery
+    }
+}
+
+/// Per-element split of [`circuit_losses`]: one [`ElementLosses`] per switch and diode element
+/// named in `devices` (device order, switch before diode), with the same arguments, ranges and
+/// errors as [`circuit_losses`]. The values sum to [`CircuitLosses::total`].
+pub fn circuit_element_losses(
+    c: &Circuit,
+    res: &SwitchingResult,
+    window: (f64, f64),
+    devices: &[DeviceSpec],
+    t_j: &[f64],
+) -> Result<Vec<ElementLosses>> {
+    Ok(prepare(c, res, window, devices)?.evaluate_elements(t_j)?.1)
+}
+
+/// [`circuit_losses`] and [`circuit_element_losses`] from one waveform preparation.
+pub(crate) fn circuit_losses_with_elements(
+    c: &Circuit,
+    res: &SwitchingResult,
+    window: (f64, f64),
+    devices: &[DeviceSpec],
+    t_j: &[f64],
+) -> Result<(CircuitLosses, Vec<ElementLosses>)> {
+    prepare(c, res, window, devices)?.evaluate_elements(t_j)
 }
 
 /// Device losses (W) over the window `(t_a, t_b)` (s) of a switching transient `res` of `c`

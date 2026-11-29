@@ -33,7 +33,8 @@
 //!   compared; where they disagree the perturbation changes the switching sequence (a kink
 //!   of the piecewise-smooth map, e.g. a buck near the CCM/DCM boundary, where a large δ in
 //!   the capacitor voltage moves the inductor valley below zero) and δ is reduced (see
-//!   `monodromy_column`). Within one switching sequence the piecewise-linear circuit is affine in x₀
+//!   `monodromy_column`); δ never falls below rel_tol·max(|x₀,j|, 1), where the
+//!   integration noise of the order of rel_tol·|x| would dominate the quotient. Within one switching sequence the piecewise-linear circuit is affine in x₀
 //!   (Φ(x₀) = M·x₀ + b with M the product of the segment transition matrices), so the
 //!   difference quotient is exact up to the integration noise and Newton converges in one step
 //!   in CCM. With state-dependent events (diode turn-off in DCM) the event instants move
@@ -59,7 +60,10 @@ use serde::{Deserialize, Serialize};
 
 use super::losses::circuit_losses;
 use super::lu::Lu;
-use super::{Circuit, ElementKind, NodeId, SwitchingEvent, SwitchingOptions, SwitchingResult};
+use super::{
+    Circuit, Control, ElementKind, NodeId, Progress, SwitchingEvent, SwitchingOptions,
+    SwitchingResult,
+};
 use crate::{Error, Result};
 
 /// Maximum number of tenfold reductions of a finite-difference step that straddles a change
@@ -173,10 +177,13 @@ fn scaled_residual(x0: &[f64], x1: &[f64]) -> f64 {
         .fold(0.0, f64::max)
 }
 
-struct Integrator<'c> {
+struct Integrator<'c, 'o> {
     c: &'c Circuit,
     opts: SwitchingOptions,
     count: usize,
+    /// Newton iterations so far (reported in [`Progress::shooting_iteration`]).
+    newton: usize,
+    observer: &'o mut dyn FnMut(Progress) -> Control,
 }
 
 /// Result of a check run over two periods.
@@ -190,32 +197,54 @@ struct Check {
     dp: f64,
 }
 
-impl Integrator<'_> {
+impl Integrator<'_, '_> {
     fn period(&self) -> f64 {
         self.opts.t_stop
     }
 
+    /// One switching run with `opts` from `x0` that counts as `periods` period integrations;
+    /// progress is reported with the totals of the whole call.
+    fn integrate(
+        &mut self,
+        opts: &SwitchingOptions,
+        x0: &[f64],
+        periods: usize,
+    ) -> Result<SwitchingResult> {
+        let (c, period, newton, t_p) = (self.c, self.count, self.newton, self.period());
+        let base = period as f64 * t_p;
+        let obs = &mut *self.observer;
+        let mut wrap = |p: Progress| {
+            obs(Progress {
+                t_simulated: base + p.t_simulated,
+                period: period + ((p.t_simulated / t_p) as usize).min(periods - 1),
+                shooting_iteration: newton,
+                ..p
+            })
+        };
+        let res = c.switching_transient_observed(opts, Some(x0), &mut wrap)?;
+        self.count += periods;
+        Ok(res)
+    }
+
     /// x(T; x0), nothing recorded.
     fn run(&mut self, x0: &[f64]) -> Result<Vec<f64>> {
-        self.count += 1;
         let opts = SwitchingOptions {
             record_from: f64::INFINITY,
             ..self.opts
         };
-        Ok(self.c.switching_transient(&opts, Some(x0))?.final_state)
+        Ok(self.integrate(&opts, x0, 1)?.final_state)
     }
 
     /// Two recorded periods from `x0`. The waveforms of the second period are returned, so
     /// that the switching events at its start (t = T, a gate edge of most converters) lie
     /// inside the run and are recorded; a run never reports an event at its own start.
     fn check(&mut self, x0: &[f64]) -> Result<Check> {
-        self.count += 2;
         let t = self.period();
         let opts = SwitchingOptions {
             t_stop: 2.0 * t,
             ..self.opts
         };
-        let res = self.c.switching_transient(&opts, Some(x0))?;
+        let res = self.integrate(&opts, x0, 2)?;
         let p = |w: (f64, f64)| -> Result<f64> {
             Ok(circuit_losses(self.c, &res, w, &[], &[])?
                 .power
@@ -309,6 +338,22 @@ pub fn periodic_steady_state(
     x0: Option<&[f64]>,
     opts: &PeriodicOptions,
 ) -> Result<PeriodicSolution> {
+    periodic_steady_state_observed(c, period, x0, opts, &mut |_| Control::Continue)
+}
+
+/// [`periodic_steady_state`] with a progress observer, called after every accepted step of
+/// every period integration (see [`Progress`]: `t_simulated` sums all integrated periods,
+/// `period` counts them, `shooting_iteration` counts the Newton iterations). Returning
+/// [`Control::Stop`] ends the call with [`Error::Cancelled`].
+///
+/// Errors: those of [`periodic_steady_state`], plus [`Error::Cancelled`].
+pub fn periodic_steady_state_observed(
+    c: &Circuit,
+    period: f64,
+    x0: Option<&[f64]>,
+    opts: &PeriodicOptions,
+    observer: &mut dyn FnMut(Progress) -> Control,
+) -> Result<PeriodicSolution> {
     opts.validate()?;
     if !(period.is_finite() && period > 0.0) {
         return Err(Error::InvalidParameter(format!(
@@ -326,6 +371,8 @@ pub fn periodic_steady_state(
         c,
         opts: sw,
         count: 0,
+        newton: 0,
+        observer,
     };
     let x_start: Vec<f64> = match x0 {
         Some(x) => x.to_vec(),
@@ -401,10 +448,11 @@ fn shooting(
             return Err(Error::NoConvergence { iterations: newton });
         }
         newton += 1;
+        int.newton = newton;
         // Monodromy matrix by finite differences; a = M − I (row-major).
         let mut a = vec![0.0; n * n];
         for j in 0..n {
-            let col = monodromy_column(int, &x, &phi, j, opts.rel_tol.sqrt())?;
+            let col = monodromy_column(int, &x, &phi, j, opts.rel_tol)?;
             for i in 0..n {
                 a[i * n + j] = col[i] - if i == j { 1.0 } else { 0.0 };
             }
@@ -438,10 +486,14 @@ fn shooting(
 }
 
 /// Column `j` of the monodromy matrix ∂Φ/∂x₀ at `x` (Φ(x) = `phi`): forward and backward
-/// differences with δ = `eps`·max(|x_j|, 1). If they disagree by more than 1e-3 relative, a
-/// switching sequence changes within ±δ (e.g. the diode turn-off of a buck near the CCM/DCM
+/// differences with δ = √`rel_tol`·max(|x_j|, 1). If they disagree by more than 1e-3 relative,
+/// a switching sequence changes within ±δ (e.g. the diode turn-off of a buck near the CCM/DCM
 /// boundary appears or disappears), and δ is reduced tenfold, up to [`MAX_FD_REFINEMENTS`]
-/// times, so that the difference describes the piece of the piecewise-smooth map that
+/// times but not below the floor δ_min = `rel_tol`·max(|x_j|, 1): below it the integration
+/// noise ε ≈ rel_tol·|x| of the two runs would dominate the quotient (ε/δ > 1). (A floor of
+/// 10·rel_tol is too coarse at the CCM/DCM boundary: the async buck at D = 0.9 of
+/// `tests/circuit_props_converters.rs` then needs δ = 1e-4 to resolve the kink.) The
+/// reductions make the difference describe the piece of the piecewise-smooth map that
 /// contains `x`. Agreeing differences are averaged (central difference). If `x` lies on the
 /// kink itself the forward difference of the smallest δ is used: Newton then works with
 /// the Jacobian of one adjacent piece, which the line search on the true residual keeps
@@ -452,9 +504,11 @@ fn monodromy_column(
     x: &[f64],
     phi: &[f64],
     j: usize,
-    eps: f64,
+    rel_tol: f64,
 ) -> Result<Vec<f64>> {
-    let mut d = eps * x[j].abs().max(1.0);
+    let scale = x[j].abs().max(1.0);
+    let d_min = rel_tol * scale;
+    let mut d = (rel_tol.sqrt() * scale).max(d_min);
     let mut fwd = Vec::new();
     for _ in 0..=MAX_FD_REFINEMENTS {
         let mut xp = x.to_vec();
@@ -473,7 +527,10 @@ fn monodromy_column(
         if diff <= 1e-3 * size + 1e-12 {
             return Ok(fwd.iter().zip(&bwd).map(|(a, b)| 0.5 * (a + b)).collect());
         }
-        d *= 0.1;
+        if d <= d_min {
+            break;
+        }
+        d = (0.1 * d).max(d_min);
     }
     Ok(fwd)
 }
