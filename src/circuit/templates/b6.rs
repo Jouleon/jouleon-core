@@ -22,7 +22,13 @@ use crate::{Error, Result};
 /// is tied to the midpoint, so the legs are decoupled (with an isolated star point the sum of
 /// the three inductor currents would be constrained to zero, which the state-space form of
 /// the shooting method does not allow). The device currents of a leg are the same in both
-/// cases up to the zero-sequence part of the ripple.
+/// cases up to the zero-sequence part of the ripple. That part is overstated here: all three
+/// legs use left-aligned pulses that start together at every carrier period, so their
+/// switching-frequency ripples are largely in phase (common mode), and the midpoint connection
+/// lets this zero-sequence ripple flow, which an isolated star point would block. The ripple
+/// per phase, and with it the ripple-dependent part of the losses (valley/peak commutation
+/// currents, ΔI²/12 in the RMS), is therefore larger than in a drive with an isolated star
+/// point and centred pulses.
 ///
 /// Netlist (nodes `p`, `n`, `sw_a`, `x_a`, …; elements in this order):
 ///

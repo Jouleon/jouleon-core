@@ -10,7 +10,11 @@
 //! **Brute force** ([`PeriodicMode::BruteForce`]): x_{k+1} = Φ(x_k) until the convergence test
 //! below holds. The error decays like ρ^k with ρ the spectral radius of the monodromy matrix
 //! M = ∂Φ/∂x₀, i.e. like e^(−t/τ) with the slowest time constant τ of the circuit, so lightly
-//! damped circuits need many periods.
+//! damped circuits need many periods. The per-period change r_k = |x_{k+1} − x_k| that the
+//! convergence test sees underestimates the remaining error |x_k − x*| by about 1/(1 − ρ)
+//! (geometric series of the remaining corrections): 114× for the ideal buck of the tests
+//! (ρ = e^(−T/(2RC)) = 0.9912 per period), so a brute-force result with `ss_tol` = 1e-9 is only
+//! about 1e-7 from the fixed point. Shooting has no such factor.
 //!
 //! **Shooting** ([`PeriodicMode::Shooting`]): Newton's method on F(x₀) = Φ(x₀) − x₀ = 0,
 //! (M − I)·Δx = −F, x₀ ← x₀ + λ·Δx (Aprille & Trick, "Steady-state analysis of nonlinear
@@ -19,8 +23,13 @@
 //! Circuits*, Kluwer 1990, ch. 5). Its convergence does not depend on τ.
 //!
 //! - **Monodromy matrix by finite differences** (choice): column j of M is
-//!   (Φ(x₀ + δ_j·e_j) − Φ(x₀))/δ_j with δ_j = 1e-5·max(|x₀,j|, 1), one extra period integration
-//!   per state. Within one switching sequence the piecewise-linear circuit is affine in x₀
+//!   (Φ(x₀ + δ_j·e_j) − Φ(x₀))/δ_j with δ_j = √rel_tol·max(|x₀,j|, 1), one extra period
+//!   integration per state. The step size control may choose a different step sequence for
+//!   the perturbed run, which adds noise of the order of the LTE tolerance, ε ≈ rel_tol·|x|, to
+//!   the difference; the quotient error ε/δ + |Φ″|·δ is smallest at δ ≈ √ε, hence √rel_tol
+//!   (1e-2 for the default 1e-4). For the affine map of one switching sequence Φ″ = 0, so the
+//!   large δ costs nothing; a Jacobian error only slows Newton down, it does not move the
+//!   fixed point, which is defined by Φ itself. Within one switching sequence the piecewise-linear circuit is affine in x₀
 //!   (Φ(x₀) = M·x₀ + b with M the product of the segment transition matrices), so the
 //!   difference quotient is exact up to the integration noise and Newton converges in one step
 //!   in CCM. With state-dependent events (diode turn-off in DCM) the event instants move
@@ -51,9 +60,6 @@ use crate::{Error, Result};
 
 /// Maximum number of step halvings of one Newton step.
 pub const MAX_LINE_SEARCH: usize = 4;
-
-/// Relative finite-difference perturbation of the monodromy columns (dimensionless).
-const FD_EPS: f64 = 1e-5;
 
 /// How [`periodic_steady_state`] finds the periodic steady state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +310,8 @@ pub fn periodic_steady_state(
     let sw = SwitchingOptions {
         rel_tol: opts.rel_tol,
         abs_tol: opts.abs_tol,
+        // Every period boundary is a step point, also when no gate edge falls on it.
+        t_break: period,
         ..SwitchingOptions::new(period, opts.h_max.min(period))
     };
     let mut int = Integrator {
@@ -388,7 +396,7 @@ fn shooting(
         // Monodromy matrix by finite differences; a = M − I (row-major).
         let mut a = vec![0.0; n * n];
         for j in 0..n {
-            let d = FD_EPS * x[j].abs().max(1.0);
+            let d = opts.rel_tol.sqrt() * x[j].abs().max(1.0);
             let mut xp = x.clone();
             xp[j] += d;
             let pj = int.run(&xp)?;

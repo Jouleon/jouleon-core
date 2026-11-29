@@ -539,18 +539,86 @@ fn b6_mode3_losses_agree_with_mode1() {
     for k in 0..8 {
         assert_rel(names[k], got[k], est[k], 1e-3);
     }
-    let (igbt, diode) = example_igbt();
-    let m1 = op.losses(&igbt, &diode, 125.0, 125.0).unwrap();
+    // Mode-1 values of tests/reference/topology/b6-spwm-igbt/case.json (its oracle.py).
+    let (m1_t_cond, m1_t_sw, m1_d_cond, m1_d_rec, m1_total) = (
+        36.87591712550096,
+        29.708922710487133,
+        8.347553619658582,
+        8.488263631567753,
+        500.52394252328656,
+    );
     for k in 0..6 {
         let t = dev(k);
         let d = dev(6 + k);
-        assert_rel("igbt cond", t.conduction, m1.igbt.conduction, 1e-2);
-        assert_rel("igbt sw", t.switching, m1.igbt.switching, 1e-2);
-        assert_rel("diode cond", d.conduction, m1.diode.conduction, 2e-2);
-        assert_rel("diode rec", d.switching, m1.diode.switching, 4e-2);
+        assert_rel("igbt cond", t.conduction, m1_t_cond, 1e-2);
+        assert_rel("igbt sw", t.switching, m1_t_sw, 1e-2);
+        assert_rel("diode cond", d.conduction, m1_d_cond, 2e-2);
+        assert_rel("diode rec", d.switching, m1_d_rec, 4e-2);
     }
-    assert_rel("total", r.losses.total(), m1.total(), 1e-2);
+    assert_rel("total", r.losses.total(), m1_total, 1e-2);
     assert!(r.solution.newton_iterations <= 10);
+}
+
+/// Gate phase 0.3: no gate edge falls on the period boundary t = T, so T must be a forced
+/// step point (`SwitchingOptions::t_break`), else x0 and the residual would be read up to
+/// h_max away from T. h_max = T/7.3 puts no natural grid point on T. Checks:
+/// (a) x(T; x0) = x0 for an independent run of one period (scaled 1e-8);
+/// (b) time-shift invariance: the PSS with phase 0.3 at t = 0 equals the phase-0 PSS at
+///     t = 0.7·T, read by linear interpolation between steps h = T/7.3 of the phase-0 run:
+///     rel 1e-5 for i_L, 5e-5 for v_C (reason: interpolation error h²/8·|x″| with
+///     h = 1.37 µs; i_L″ = −i_C/(L·C) ≈ 2 A/(22 µH·470 µF) gives 4.5e-5 A = 5e-6 of 9.6 A,
+///     v_C″ = v_L/(L·C) ≈ 12 V/(22 µH·470 µF) gives 2.7e-4 V = 2.3e-5 of 12 V; observed
+///     1.3e-6 and 1.8e-5). Before the forced breakpoint the error was up to
+///     h·di/dt ≈ 2 A, i.e. 20 %.
+#[test]
+fn gate_phase_off_the_period_boundary() {
+    use jouleon_core::circuit::{Circuit, NodeId, Pwm, SwitchingOptions, Waveform};
+    let f = 100e3;
+    let t = 1.0 / f;
+    let buck = |phase: f64| {
+        let mut c = Circuit::new();
+        let g = NodeId::GROUND;
+        let (i, sw, o) = (c.add_node("in"), c.add_node("sw"), c.add_node("out"));
+        let pwm = Pwm {
+            phase,
+            ..Pwm::new(f, 0.25)
+        };
+        c.voltage_source("V_in", i, g, Waveform::Dc { value: 48.0 })
+            .switch("HS", i, sw, 0.0, 1e9, pwm.clone())
+            .switch("LS", sw, g, 0.0, 1e9, pwm.complement())
+            .inductor("L", sw, o, 22e-6, 8.0)
+            .capacitor("C", o, g, 470e-6, 12.0)
+            .resistor("R", o, g, 1.2);
+        c
+    };
+    let o = opts(PeriodicMode::Shooting, t / 7.3);
+    let c3 = buck(0.3);
+    let s3 = periodic_steady_state(&c3, t, None, &o).unwrap();
+    let one = c3
+        .switching_transient(
+            &SwitchingOptions {
+                t_break: t,
+                ..SwitchingOptions::new(t, t / 7.3)
+            },
+            Some(&s3.x0),
+        )
+        .unwrap();
+    for (a, b) in s3.x0.iter().zip(&one.final_state) {
+        assert!(
+            (a - b).abs() <= 1e-8 * a.abs().max(1.0),
+            "{:?} vs {:?}",
+            s3.x0,
+            one.final_state
+        );
+    }
+    assert!(s3.residual <= 1e-9);
+    let c0 = buck(0.0);
+    let s0 = periodic_steady_state(&c0, t, None, &o).unwrap();
+    let w = &s0.waveforms;
+    let i_l = w.value_at(w.current(&c0, "L").unwrap(), 0.7 * t);
+    let v_c = w.value_at(&w.voltage(c0.node("out").unwrap()), 0.7 * t);
+    assert_rel("i_L(0.7 T)", s3.x0[0], i_l, 1e-5);
+    assert_rel("v_C(0.7 T)", s3.x0[1], v_c, 5e-5);
 }
 
 /// Brute force without enough periods reports NoConvergence with the period count.

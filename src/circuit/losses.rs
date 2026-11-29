@@ -56,6 +56,10 @@ pub struct DeviceSpec {
     /// and the freewheeling path's drop is part of the measurement. `None` scales with the
     /// simulated blocking voltage of each event (which includes the conduction drop of the
     /// complementary device). The hard/soft decision always uses the simulated voltage.
+    /// A fixed value ignores any DC-link ripple, which matters for a non-ideal link (finite
+    /// capacitance, source impedance). `None` (per-event voltage, as in PLECS-style loss
+    /// tables evaluated at the simulated blocking voltage) remains a valid choice; the two
+    /// differ by about V_drop/V_dc (e.g. 1.9e-3 for 0.09 V of channel drop at 48 V).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v_commutation: Option<f64>,
 }

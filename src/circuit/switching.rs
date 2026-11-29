@@ -80,12 +80,16 @@ pub struct Pwm {
     pub sine: Option<SineModulation>,
 }
 
-/// Regular-sampled sinusoidal duty modulation of a [`Pwm`]: in the carrier period starting at
-/// t_p the duty is d = D + `amplitude`·sin(2π·`f_m`·(t_p + T/2) + `angle`), sampled at the
-/// period centre (symmetric regular sampling; Holmes & Lipo, *Pulse Width Modulation for Power
-/// Converters*, IEEE Press 2003, §3.6). The period average of the leg voltage then follows
-/// the sampled sine, so a phase leg with D = 1/2 and `amplitude` = m/2 gives the fundamental
-/// m·V_dc/2 of sine PWM in the linear range (f_sw ≫ f_m).
+/// Sinusoidal duty modulation of a [`Pwm`]: in the carrier period starting at t_p the duty is
+/// d = D + `amplitude`·sin(2π·`f_m`·(t_p + T/2) + `angle`), sampled once per period at its
+/// centre and held. The pulses stay left-aligned (on from the period start, like every
+/// [`Pwm`]), so this is a regular-sampling variant with asymmetric pulses, not the symmetric
+/// regular sampling with centred pulses of Holmes & Lipo, *Pulse Width Modulation for Power
+/// Converters*, IEEE Press 2003, §3.6. The period average of the leg voltage still follows the
+/// sampled sine, so a phase leg with D = 1/2 and `amplitude` = m/2 gives the fundamental
+/// m·V_dc/2 of sine PWM in the linear range (f_sw ≫ f_m); the left alignment shifts each
+/// pulse's volt-second centroid by (1 − d)·T/2 and so adds low-order current distortion of
+/// the order ω·T_s that centred pulses would not have.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SineModulation {
     /// Duty amplitude a (dimensionless, finite, ≥ 0, D ± a inside (0, 1)).
@@ -253,6 +257,16 @@ pub struct SwitchingOptions {
     /// Waveforms and events are stored only for t ≥ `record_from` (s); earlier points are
     /// integrated but not kept (long brute-force runs to a periodic steady state).
     pub record_from: f64,
+    /// Extra breakpoint period in s (finite, > 0, or +∞ for none): every multiple k·`t_break`
+    /// inside (t_start, t_stop) is hit exactly by a step, like a gate edge, without a state
+    /// change. [`super::periodic_steady_state`] sets the steady-state period, so that the state
+    /// at each period boundary is a computed point and not an interpolation.
+    #[serde(default = "no_break")]
+    pub t_break: f64,
+}
+
+fn no_break() -> f64 {
+    f64::INFINITY
 }
 
 impl SwitchingOptions {
@@ -267,6 +281,7 @@ impl SwitchingOptions {
             rel_tol: 1e-4,
             abs_tol: 1e-9,
             record_from: f64::NEG_INFINITY,
+            t_break: f64::INFINITY,
         }
     }
 
@@ -283,13 +298,14 @@ impl SwitchingOptions {
             && self.rel_tol > 0.0
             && self.abs_tol.is_finite()
             && self.abs_tol > 0.0
-            && !self.record_from.is_nan();
+            && !self.record_from.is_nan()
+            && self.t_break > 0.0;
         if ok {
             Ok(())
         } else {
             Err(Error::InvalidParameter(format!(
                 "switching options {self:?}: need finite t_start < t_stop (s), \
-                 0 < h_min <= h_max (s), rel_tol > 0, abs_tol > 0"
+                 0 < h_min <= h_max (s), rel_tol > 0, abs_tol > 0, t_break > 0 (s)"
             )))
         }
     }
@@ -767,7 +783,7 @@ impl Circuit {
                 )));
             }
             let gate_bp = eng.next_gate_edge(t);
-            let mut bp = gate_bp.min(opts.t_stop);
+            let mut bp = gate_bp.min(opts.t_stop).min(next_multiple(t, opts.t_break));
             if let Some((te, _)) = pending {
                 bp = bp.min(te);
             }
@@ -1001,6 +1017,19 @@ impl Engine<'_> {
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, j)| j)
     }
+}
+
+/// The first multiple k·`period` (s) more than 1e-9·`period` after `t` (s); +∞ for an infinite
+/// period.
+fn next_multiple(t: f64, period: f64) -> f64 {
+    if !period.is_finite() {
+        return f64::INFINITY;
+    }
+    let mut e = ((t / period).floor() + 1.0) * period;
+    if e <= t + 1e-9 * period {
+        e += period;
+    }
+    e
 }
 
 /// Appends the state changes between `before_on` and `on` at time `t` (s).
