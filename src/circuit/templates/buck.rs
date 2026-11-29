@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{check, leg_gates, prune_nodes, TemplateCircuit, TemplateDevice};
 use crate::circuit::{Circuit, NodeId, Waveform};
 use crate::losses::MosfetParams;
-use crate::topology::BuckOperatingPoint;
+use crate::topology::{BuckOperatingPoint, HalfBridgeOperatingPoint};
 use crate::{Error, Result};
 
 /// Load of a [`BuckTemplate`] across the output.
@@ -92,6 +92,36 @@ impl BuckTemplate {
             load: BuckLoad::CurrentSink { i: op.i_out },
             high_side: mosfet(hs),
             low_side: mosfet(ls),
+        };
+        t.validate()?;
+        Ok(t)
+    }
+
+    /// Mode-3 circuit of the mode-1 half-bridge operating point `op` (rail 0…V_dc, inductor
+    /// into an output at V_out, signed average current I, ripple ΔI > 0): a synchronous buck
+    /// from V_dc with D = V_out/V_dc, L = V_dc·D·(1 − D)/(ΔI·f_sw), output capacitor `c_out`
+    /// (F) and a current sink I (negative I: the sink delivers, boost mode), MOSFETs `hs`,
+    /// `ls` without body diodes, no dead time. The current sink makes the inductor average I
+    /// exactly, whatever the switch drops (volt-second balance, Erickson & Maksimović, 3rd ed.,
+    /// ch. 2).
+    pub fn from_half_bridge_operating_point(
+        op: &HalfBridgeOperatingPoint,
+        c_out: f64,
+        hs: &MosfetParams,
+        ls: &MosfetParams,
+    ) -> Result<Self> {
+        op.validate()?;
+        check("i_ripple", op.i_ripple, true, "A")?;
+        let buck = BuckOperatingPoint {
+            v_in: op.v_dc,
+            v_out: op.v_out,
+            i_out: 0.0,
+            i_ripple: op.i_ripple,
+            f_sw: op.f_sw,
+        };
+        let t = Self {
+            load: BuckLoad::CurrentSink { i: op.i_l_avg },
+            ..Self::from_operating_point(&buck, c_out, hs, ls)?
         };
         t.validate()?;
         Ok(t)

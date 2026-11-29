@@ -4,14 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{check, leg_gates, prune_nodes, TemplateCircuit, TemplateDevice};
 use crate::circuit::{Circuit, NodeId, Waveform};
-use crate::losses::MosfetParams;
-use crate::topology::HalfBridgeOperatingPoint;
 use crate::{Error, Result};
-
-/// Ratio τ/T of the load time constant τ = L/R to the period that
-/// [`HalfBridgeTemplate::from_operating_point`] chooses (straight current segments to about
-/// T/τ = 1e-3).
-pub const HALF_BRIDGE_TAU_PERIODS: f64 = 1000.0;
 
 /// Phase leg on a split ideal DC link (two sources V_dc/2, midpoint = ground) with a series
 /// R-L load, optionally with a back-EMF source, from the switch node to the midpoint.
@@ -26,6 +19,11 @@ pub const HALF_BRIDGE_TAU_PERIODS: f64 = 1000.0;
 /// State: the load current (A, sw → x, positive out of the switch node). Devices: 0 = `HS`,
 /// 1 = `LS` (elements as in [`TemplateDevice`]). Gates: HS on during [t_dead, D·T), LS during
 /// [D·T + t_dead, T). Period T = 1/f_sw.
+///
+/// The mode-1 [`crate::topology::HalfBridgeOperatingPoint`] (inductor into an output held at
+/// V_out, average current I of either sign) maps to
+/// [`super::BuckTemplate::from_half_bridge_operating_point`] instead: a current-sink output
+/// fixes I independent of the switch drops, an R-L-EMF load would not.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HalfBridgeTemplate {
     /// DC-link voltage V_dc in V (finite, > 0); the rails are at ±V_dc/2.
@@ -50,42 +48,6 @@ pub struct HalfBridgeTemplate {
 }
 
 impl HalfBridgeTemplate {
-    /// Mode-3 circuit of the mode-1 operating point `op` (rail 0…V_dc, output V_out, average
-    /// inductor current I, ripple ΔI > 0) with MOSFETs `hs`, `ls` (no body diodes, no dead
-    /// time). Shifting the potentials by −V_dc/2 puts the output at V_out − V_dc/2. The load is
-    /// L = V_dc·D·(1 − D)/(ΔI·f_sw) with D = V_out/V_dc (ideal ripple ΔI), R = L·f_sw/1000
-    /// (τ = L/R = [`HALF_BRIDGE_TAU_PERIODS`]·T) and the EMF v_emf = (D − ½)·V_dc − I·R, so that
-    /// the period-average inductor voltage vanishes at the average current I (volt-second
-    /// balance, Erickson & Maksimović, 3rd ed., ch. 2).
-    pub fn from_operating_point(
-        op: &HalfBridgeOperatingPoint,
-        hs: &MosfetParams,
-        ls: &MosfetParams,
-    ) -> Result<Self> {
-        op.validate()?;
-        check("i_ripple", op.i_ripple, true, "A")?;
-        let d = op.duty();
-        let l = op.v_dc * d * (1.0 - d) / (op.i_ripple * op.f_sw);
-        let r = l * op.f_sw / HALF_BRIDGE_TAU_PERIODS;
-        let mosfet = |p: &MosfetParams| TemplateDevice::Mosfet {
-            params: p.clone(),
-            body_diode: None,
-        };
-        let t = Self {
-            v_dc: op.v_dc,
-            duty: d,
-            f_sw: op.f_sw,
-            t_dead: 0.0,
-            r,
-            l,
-            v_emf: (d - 0.5) * op.v_dc - op.i_l_avg * r,
-            high_side: mosfet(hs),
-            low_side: mosfet(ls),
-        };
-        t.validate()?;
-        Ok(t)
-    }
-
     /// Checks the ranges stated on the fields ([`Error::InvalidParameter`]).
     pub fn validate(&self) -> Result<()> {
         check("v_dc", self.v_dc, true, "V")?;

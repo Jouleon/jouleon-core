@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 
 use super::losses::circuit_losses;
 use super::lu::Lu;
-use super::{Circuit, SwitchingOptions, SwitchingResult};
+use super::{Circuit, ElementKind, NodeId, SwitchingEvent, SwitchingOptions, SwitchingResult};
 use crate::{Error, Result};
 
 /// Maximum number of step halvings of one Newton step.
@@ -165,26 +165,94 @@ struct Integrator<'c> {
     count: usize,
 }
 
+/// Result of a check run over two periods.
+struct Check {
+    /// Second period, times shifted to [0, T].
+    waveforms: SwitchingResult,
+    /// State at T and 2T.
+    x1: Vec<f64>,
+    x2: Vec<f64>,
+    /// Relative change of the dissipated power from the first to the second period.
+    dp: f64,
+}
+
 impl Integrator<'_> {
-    /// One period from `x0`; waveforms recorded only with `record`.
-    fn run(&mut self, x0: &[f64], record: bool) -> Result<SwitchingResult> {
-        self.count += 1;
-        let opts = SwitchingOptions {
-            record_from: if record {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            },
-            ..self.opts
-        };
-        self.c.switching_transient(&opts, Some(x0))
+    fn period(&self) -> f64 {
+        self.opts.t_stop
     }
 
-    fn dissipated(&self, res: &SwitchingResult) -> Result<f64> {
-        let t = self.opts.t_stop;
-        Ok(circuit_losses(self.c, res, (0.0, t), &[], &[])?
-            .power
-            .p_dissipated)
+    /// x(T; x0), nothing recorded.
+    fn run(&mut self, x0: &[f64]) -> Result<Vec<f64>> {
+        self.count += 1;
+        let opts = SwitchingOptions {
+            record_from: f64::INFINITY,
+            ..self.opts
+        };
+        Ok(self.c.switching_transient(&opts, Some(x0))?.final_state)
+    }
+
+    /// Two recorded periods from `x0`. The waveforms of the second period are returned, so
+    /// that the switching events at its start (t = T, a gate edge of most converters) lie
+    /// inside the run and are recorded; a run never reports an event at its own start.
+    fn check(&mut self, x0: &[f64]) -> Result<Check> {
+        self.count += 2;
+        let t = self.period();
+        let opts = SwitchingOptions {
+            t_stop: 2.0 * t,
+            ..self.opts
+        };
+        let res = self.c.switching_transient(&opts, Some(x0))?;
+        let p = |w: (f64, f64)| -> Result<f64> {
+            Ok(circuit_losses(self.c, &res, w, &[], &[])?.power.p_dissipated)
+        };
+        let dp = relative_change(p((0.0, t))?, p((t, 2.0 * t))?);
+        let k0 = res.times.partition_point(|&s| s < t);
+        let x1: Vec<f64> = res
+            .state_elements
+            .iter()
+            .map(|&j| state_value(self.c, &res, j, k0))
+            .collect();
+        let x2 = res.final_state.clone();
+        let tail = |v: &Vec<Vec<f64>>| -> Vec<Vec<f64>> {
+            v.iter()
+                .map(|w| w.get(k0..).map_or_else(Vec::new, <[f64]>::to_vec))
+                .collect()
+        };
+        let waveforms = SwitchingResult {
+            times: res.times[k0..].iter().map(|s| s - t).collect(),
+            node_voltages: tail(&res.node_voltages),
+            element_currents: tail(&res.element_currents),
+            on_states: res
+                .on_states
+                .iter()
+                .map(|w| w.get(k0..).map_or_else(Vec::new, <[bool]>::to_vec))
+                .collect(),
+            events: res
+                .events
+                .iter()
+                .filter(|e| e.t >= t)
+                .map(|e| SwitchingEvent { t: e.t - t, ..*e })
+                .collect(),
+            final_state: x2.clone(),
+            ..res
+        };
+        Ok(Check {
+            waveforms,
+            x1,
+            x2,
+            dp,
+        })
+    }
+}
+
+/// Capacitor voltage (V) or inductor current (A) of state element `j` at point `k` of `res`.
+fn state_value(c: &Circuit, res: &SwitchingResult, j: usize, k: usize) -> f64 {
+    match c.elements[j].kind {
+        ElementKind::Capacitor { .. } => {
+            let v = |n: NodeId| n.0.checked_sub(1).map_or(0.0, |i| res.node_voltages[i][k]);
+            v(c.elements[j].a) - v(c.elements[j].b)
+        }
+        _ => res.element_currents[j][k],
     }
 }
 
@@ -194,6 +262,18 @@ fn relative_change(p0: f64, p1: f64) -> f64 {
         0.0
     } else {
         d / p0.abs().max(p1.abs())
+    }
+}
+
+fn solution(int: &Integrator, chk: Check, newton: usize) -> PeriodicSolution {
+    PeriodicSolution {
+        period: int.period(),
+        residual: scaled_residual(&chk.x1, &chk.x2),
+        x0: chk.x1,
+        waveforms: chk.waveforms,
+        loss_change: chk.dp,
+        newton_iterations: newton,
+        period_integrations: int.count,
     }
 }
 
@@ -233,17 +313,14 @@ pub fn periodic_steady_state(
         Some(x) => x.to_vec(),
         None => initial_state(c),
     };
-    // Validates the circuit and x0.
-    let first = int.run(&x_start, true)?;
     match opts.mode {
-        PeriodicMode::BruteForce => brute_force(&mut int, x_start, first, opts),
-        PeriodicMode::Shooting => shooting(&mut int, x_start, first, opts),
+        PeriodicMode::BruteForce => brute_force(&mut int, x_start, opts),
+        PeriodicMode::Shooting => shooting(&mut int, x_start, opts),
     }
 }
 
 /// `v0`/`i0` of the capacitors and inductors in element order.
 fn initial_state(c: &Circuit) -> Vec<f64> {
-    use super::ElementKind;
     c.elements
         .iter()
         .filter_map(|e| match e.kind {
@@ -257,70 +334,49 @@ fn initial_state(c: &Circuit) -> Vec<f64> {
 fn brute_force(
     int: &mut Integrator,
     mut x: Vec<f64>,
-    mut w: SwitchingResult,
     opts: &PeriodicOptions,
 ) -> Result<PeriodicSolution> {
-    let mut p = int.dissipated(&w)?;
-    let mut prev: Option<(Vec<f64>, SwitchingResult, f64, f64)> = None;
     loop {
-        let r = scaled_residual(&x, &w.final_state);
-        if let Some((px, pw, pr, pp)) = prev.take() {
-            let dp = relative_change(pp, p);
-            if pr <= opts.ss_tol && dp <= opts.loss_tol {
-                return Ok(PeriodicSolution {
-                    period: int.opts.t_stop,
-                    x0: px,
-                    waveforms: pw,
-                    residual: pr,
-                    loss_change: dp,
-                    newton_iterations: 0,
-                    period_integrations: int.count,
-                });
-            }
-        }
         if int.count >= opts.max_periods {
             return Err(Error::NoConvergence {
                 iterations: int.count,
             });
         }
-        let x_next = w.final_state.clone();
-        let w_next = int.run(&x_next, true)?;
-        let p_next = int.dissipated(&w_next)?;
-        prev = Some((x, w, r, p));
-        x = x_next;
-        w = w_next;
-        p = p_next;
+        let x1 = int.run(&x)?;
+        if scaled_residual(&x, &x1) <= opts.ss_tol {
+            let chk = int.check(&x1)?;
+            if scaled_residual(&chk.x1, &chk.x2) <= opts.ss_tol && chk.dp <= opts.loss_tol {
+                return Ok(solution(int, chk, 0));
+            }
+            x = chk.x2;
+        } else {
+            x = x1;
+        }
     }
 }
 
 fn shooting(
     int: &mut Integrator,
     mut x: Vec<f64>,
-    mut w: SwitchingResult,
     opts: &PeriodicOptions,
 ) -> Result<PeriodicSolution> {
     let n = x.len();
-    let mut r = scaled_residual(&x, &w.final_state);
+    let mut phi = int.run(&x)?;
+    let mut r = scaled_residual(&x, &phi);
     let mut newton = 0;
     loop {
         if r <= opts.ss_tol {
-            // Loss check on the next period.
-            let w2 = int.run(&w.final_state, true)?;
-            let dp = relative_change(int.dissipated(&w)?, int.dissipated(&w2)?);
-            if dp <= opts.loss_tol {
-                return Ok(PeriodicSolution {
-                    period: int.opts.t_stop,
-                    x0: x,
-                    waveforms: w,
-                    residual: r,
-                    loss_change: dp,
-                    newton_iterations: newton,
-                    period_integrations: int.count,
-                });
+            let chk = int.check(&x)?;
+            if scaled_residual(&chk.x1, &chk.x2) <= opts.ss_tol && chk.dp <= opts.loss_tol {
+                return Ok(solution(int, chk, newton));
             }
-            x = w.final_state.clone();
-            w = w2;
-            r = scaled_residual(&x, &w.final_state);
+            x = chk.x2;
+            phi = int.run(&x)?;
+            r = scaled_residual(&x, &phi);
+            if r <= opts.ss_tol {
+                // Residual converged but the losses still drift: take Newton steps anyway.
+                r = opts.ss_tol * (1.0 + f64::EPSILON);
+            }
             continue;
         }
         if newton >= opts.max_newton {
@@ -328,19 +384,18 @@ fn shooting(
         }
         newton += 1;
         // Monodromy matrix by finite differences; a = M − I (row-major).
-        let fx: Vec<f64> = w.final_state.iter().zip(&x).map(|(a, b)| a - b).collect();
         let mut a = vec![0.0; n * n];
         for j in 0..n {
             let d = FD_EPS * x[j].abs().max(1.0);
             let mut xp = x.clone();
             xp[j] += d;
-            let phi = int.run(&xp, false)?.final_state;
+            let pj = int.run(&xp)?;
             for i in 0..n {
-                let m = (phi[i] - w.final_state[i]) / d;
+                let m = (pj[i] - phi[i]) / d;
                 a[i * n + j] = m - if i == j { 1.0 } else { 0.0 };
             }
         }
-        let rhs: Vec<f64> = fx.iter().map(|v| -v).collect();
+        let rhs: Vec<f64> = phi.iter().zip(&x).map(|(p, x)| x - p).collect();
         let dx = Lu::factor(a, n)?.solve(&rhs)?;
         if dx.iter().any(|v| !v.is_finite()) {
             return Err(Error::NonFinite("Newton shooting step".into()));
@@ -349,10 +404,10 @@ fn shooting(
         let mut accepted = false;
         for _ in 0..=MAX_LINE_SEARCH {
             let xn: Vec<f64> = x.iter().zip(&dx).map(|(a, b)| a + lambda * b).collect();
-            let wn = int.run(&xn, true)?;
-            let rn = scaled_residual(&xn, &wn.final_state);
+            let pn = int.run(&xn)?;
+            let rn = scaled_residual(&xn, &pn);
             if rn < r {
-                (x, w, r) = (xn, wn, rn);
+                (x, phi, r) = (xn, pn, rn);
                 accepted = true;
                 break;
             }
@@ -360,10 +415,10 @@ fn shooting(
         }
         if !accepted {
             for _ in 0..opts.fallback_periods {
-                x = w.final_state.clone();
-                w = int.run(&x, true)?;
+                x = phi;
+                phi = int.run(&x)?;
             }
-            r = scaled_residual(&x, &w.final_state);
+            r = scaled_residual(&x, &phi);
         }
     }
 }
