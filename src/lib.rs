@@ -38,6 +38,9 @@ pub enum Error {
     ThermalRunaway { device: usize, t_j: f64 },
     /// A computed or assembled value is NaN or infinite; the string names the quantity.
     NonFinite(String),
+    /// Adaptive time stepping needed a step below the allowed minimum: at time `t` (s) the
+    /// local truncation error asked for a step `h` (s) smaller than `h_min`.
+    StepTooSmall { t: f64, h: f64 },
 }
 
 impl std::fmt::Display for Error {
@@ -53,6 +56,10 @@ impl std::fmt::Display for Error {
                 "thermal runaway: junction temperature of device {device} reached {t_j} °C"
             ),
             Error::NonFinite(q) => write!(f, "non-finite value: {q}"),
+            Error::StepTooSmall { t, h } => write!(
+                f,
+                "time step too small: at t = {t} s the error control asked for h = {h} s, below h_min"
+            ),
         }
     }
 }

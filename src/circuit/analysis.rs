@@ -185,6 +185,7 @@ impl Circuit {
     /// sources and/or inductors, or a cut-set of current sources (and/or capacitors).
     pub fn dc_operating_point(&self) -> Result<OperatingPoint> {
         self.validate()?;
+        self.reject_switched()?;
         let (sys, _, x) = solve_dc(self, DcMode::OperatingPoint)?;
         Ok(OperatingPoint {
             node_voltages: x[..sys.n_nodes].to_vec(),
@@ -204,6 +205,7 @@ impl Circuit {
     /// value is not finite.
     pub fn transient(&self, opts: &TransientOptions) -> Result<TransientResult> {
         self.validate()?;
+        self.reject_switched()?;
         opts.validate()?;
         let n_nodes = self.node_count();
         let (map, nb) = layout(self, false);

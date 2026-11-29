@@ -17,6 +17,11 @@
 //! `MnaSystem`; a dense LU with partial pivoting solves it and its factors are reused for every
 //! step while h, the method and the topology are unchanged.
 //!
+//! - [`Circuit::switching_transient`]: adaptive-step transient of circuits with controlled
+//!   switches ([`ElementKind::Switch`], gate from a [`Pwm`]) and diodes ([`ElementKind::Diode`]),
+//!   with switching events (module `switching`); [`losses`] turns its waveforms into device
+//!   losses.
+//!
 //! **Extending the element set.** [`ElementKind`] is a `#[non_exhaustive]` enum: a new element
 //! kind (ideal switch, diode with state changes) is a new variant plus its arms in the three
 //! stamp functions of `stamp.rs`. Elements whose stamp depends on a discrete state will add that
@@ -30,6 +35,7 @@
 mod analysis;
 mod lu;
 mod stamp;
+mod switching;
 mod waveform;
 
 use serde::{Deserialize, Serialize};
@@ -38,6 +44,10 @@ use crate::{Error, Result};
 
 pub use analysis::{
     InitialCondition, IntegrationMethod, OperatingPoint, TransientOptions, TransientResult,
+};
+pub use switching::{
+    Pwm, SwitchingEvent, SwitchingOptions, SwitchingResult, BE_RESTART_FRACTION,
+    MAX_EVENT_REFINEMENTS, MAX_SWITCHING_STEPS,
 };
 pub use waveform::Waveform;
 
@@ -69,6 +79,16 @@ pub enum ElementKind {
     VoltageSource(Waveform),
     /// Independent current source: waveform(t) (A) flows from `a` through the source into `b`.
     CurrentSource(Waveform),
+    /// Controlled switch from `a` to `b`, piecewise linear: on-state resistance `r_on`
+    /// (Ω, finite, ≥ 0; 0 is an ideal short, stamped as the branch equation v_a − v_b = 0, not
+    /// as a conductance), off-state resistance `r_off` (Ω, finite, > `r_on`). On while the
+    /// `gate` signal is high. Only [`Circuit::switching_transient`] simulates it.
+    Switch { r_on: f64, r_off: f64, gate: Pwm },
+    /// Diode, anode `a`, cathode `b`, piecewise linear: on v_ak = `v_f0` + `r_on`·i (V, finite,
+    /// ≥ 0; Ω, finite, ≥ 0, 0 is ideal), off i = v_ak / `r_off` (Ω, finite, > `r_on`). Turns on
+    /// when v_ak exceeds `v_f0`, off when its current becomes negative. Only
+    /// [`Circuit::switching_transient`] simulates it.
+    Diode { r_on: f64, r_off: f64, v_f0: f64 },
 }
 
 /// A two-terminal circuit element between nodes `a` and `b`.
@@ -113,6 +133,57 @@ impl Element {
                 check("l", *l, true, "H").and(check("i0", *i0, false, "A"))
             }
             ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) => w.validate(name),
+            ElementKind::Switch { r_on, r_off, gate } => {
+                check_switched(name, *r_on, *r_off)?;
+                gate.validate(name)
+            }
+            ElementKind::Diode { r_on, r_off, v_f0 } => {
+                check_switched(name, *r_on, *r_off)?;
+                if v_f0.is_finite() && *v_f0 >= 0.0 {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidParameter(format!(
+                        "{name}.v_f0 must be finite and >= 0 V"
+                    )))
+                }
+            }
+        }
+    }
+
+    /// True for switches and diodes (elements with a discrete on/off state).
+    pub fn is_switched(&self) -> bool {
+        matches!(
+            self.kind,
+            ElementKind::Switch { .. } | ElementKind::Diode { .. }
+        )
+    }
+}
+
+/// `r_on` (Ω) finite and ≥ 0, `r_off` (Ω) finite and > `r_on`.
+fn check_switched(name: &str, r_on: f64, r_off: f64) -> Result<()> {
+    if !(r_on.is_finite() && r_on >= 0.0) {
+        return Err(Error::InvalidParameter(format!(
+            "{name}.r_on must be finite and >= 0 Ω"
+        )));
+    }
+    if !(r_off.is_finite() && r_off > r_on) {
+        return Err(Error::InvalidParameter(format!(
+            "{name}.r_off must be finite and > r_on Ω"
+        )));
+    }
+    Ok(())
+}
+
+impl Circuit {
+    /// Errors with [`Error::InvalidParameter`] if the circuit has a switch or diode: the
+    /// DC and fixed-step analyses do not model them, [`Circuit::switching_transient`] does.
+    pub(crate) fn reject_switched(&self) -> Result<()> {
+        match self.elements.iter().find(|e| e.is_switched()) {
+            Some(e) => Err(Error::InvalidParameter(format!(
+                "{}: switches and diodes need Circuit::switching_transient",
+                e.name
+            ))),
+            None => Ok(()),
         }
     }
 }
@@ -181,6 +252,57 @@ impl Circuit {
     /// Adds a current source: `w(t)` (A) flows from `a` through the source into `b`.
     pub fn current_source(&mut self, name: &str, a: NodeId, b: NodeId, w: Waveform) -> &mut Self {
         self.add(name, a, b, ElementKind::CurrentSource(w))
+    }
+
+    /// Adds a controlled switch from `a` to `b` (`r_on`, `r_off` in Ω), on while `gate` is high.
+    pub fn switch(
+        &mut self,
+        name: &str,
+        a: NodeId,
+        b: NodeId,
+        r_on: f64,
+        r_off: f64,
+        gate: Pwm,
+    ) -> &mut Self {
+        self.add(name, a, b, ElementKind::Switch { r_on, r_off, gate })
+    }
+
+    /// Adds a diode from `anode` to `cathode` (`r_on`, `r_off` in Ω, `v_f0` in V).
+    pub fn diode(
+        &mut self,
+        name: &str,
+        anode: NodeId,
+        cathode: NodeId,
+        r_on: f64,
+        r_off: f64,
+        v_f0: f64,
+    ) -> &mut Self {
+        self.add(
+            name,
+            anode,
+            cathode,
+            ElementKind::Diode { r_on, r_off, v_f0 },
+        )
+    }
+
+    /// Adds a MOSFET as a switch `name` from `drain` to `source` (`r_on`, `r_off` in Ω, gate
+    /// `gate`) plus its antiparallel body diode `"{name}.body"` (anode = source, cathode =
+    /// drain; `body_r_on` in Ω, `body_v_f0` in V, off-state resistance `r_off`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mosfet(
+        &mut self,
+        name: &str,
+        drain: NodeId,
+        source: NodeId,
+        r_on: f64,
+        r_off: f64,
+        gate: Pwm,
+        body_r_on: f64,
+        body_v_f0: f64,
+    ) -> &mut Self {
+        self.switch(name, drain, source, r_on, r_off, gate);
+        let body = format!("{name}.body");
+        self.diode(&body, source, drain, body_r_on, r_off, body_v_f0)
     }
 
     /// Checks names (unique, non-empty), node references, distinct terminals and element
