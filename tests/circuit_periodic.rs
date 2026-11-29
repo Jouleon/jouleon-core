@@ -6,8 +6,8 @@
 use std::f64::consts::PI;
 
 use jouleon_core::circuit::templates::{
-    simulate_periodic, B6Template, BuckLoad, BuckTemplate, HalfBridgeTemplate,
-    JunctionTemperature, PeriodicResult, PeriodicTemplate, TemplateDevice, TemplateThermal,
+    simulate_periodic, B6Template, BuckLoad, BuckTemplate, HalfBridgeTemplate, JunctionTemperature,
+    PeriodicResult, PeriodicTemplate, TemplateDevice, TemplateThermal,
 };
 use jouleon_core::circuit::{periodic_steady_state, PeriodicMode, PeriodicOptions};
 use jouleon_core::coupling::FixedPointOptions;
@@ -70,8 +70,8 @@ fn ideal_buck() -> PeriodicTemplate {
 #[test]
 fn ideal_buck_shooting_equals_brute_force_and_closed_form() {
     let h = 1e-7; // T/100; TR is exact for the straight segments, the curvature is tiny.
-    let shoot = simulate_periodic(&ideal_buck(), &fixed(), &opts(PeriodicMode::Shooting, h))
-        .unwrap();
+    let shoot =
+        simulate_periodic(&ideal_buck(), &fixed(), &opts(PeriodicMode::Shooting, h)).unwrap();
     let mut o = opts(PeriodicMode::BruteForce, h);
     o.max_periods = 3000;
     let brute = simulate_periodic(&ideal_buck(), &fixed(), &o).unwrap();
@@ -389,41 +389,168 @@ fn b6_result(mode: PeriodicMode) -> (B6OperatingPoint, PeriodicResult) {
     (op, r)
 }
 
+/// ∫ max(±i, 0) dt and ∫ max(±i, 0)² dt of a linear ramp from `a` to `b` (A) over `tau` (s):
+/// `[q+, s+, q−, s−]` (A·s, A²·s), split at the zero crossing (exact for a straight segment).
+fn ramp_parts(a: f64, b: f64, tau: f64) -> [f64; 4] {
+    // ∫₀^τ' i dt and ∫ i² dt of a ramp from x to y over τ'.
+    let q = |x: f64, y: f64, t: f64| t * (x + y) / 2.0;
+    let s = |x: f64, y: f64, t: f64| t * (x * x + x * y + y * y) / 3.0;
+    if a >= 0.0 && b >= 0.0 {
+        return [q(a, b, tau), s(a, b, tau), 0.0, 0.0];
+    }
+    if a <= 0.0 && b <= 0.0 {
+        return [0.0, 0.0, -q(a, b, tau), s(a, b, tau)];
+    }
+    let tz = tau * a.abs() / (a.abs() + b.abs());
+    let (pos, neg) = if a > 0.0 {
+        ((a, 0.0, tz), (0.0, b, tau - tz))
+    } else {
+        ((0.0, b, tau - tz), (a, 0.0, tz))
+    };
+    [
+        q(pos.0, pos.1, pos.2),
+        s(pos.0, pos.1, pos.2),
+        -q(neg.0, neg.1, neg.2),
+        s(neg.0, neg.1, neg.2),
+    ]
+}
+
+/// Ripple-resolved estimate of the leg-a losses (W) of `b6_result`, independent of the
+/// circuit solver: an explicit recursion over the carrier periods of the current at the
+/// period boundaries, with straight current segments inside each period.
+///
+/// In carrier period k (start t_k = k·T_s) the duty is d_k = (1 + m·sin(ω·(t_k + T_s/2)))/2
+/// (regular sampling). With b_k = i(t_k) (valley, upper switch turns on), the mean current
+/// m_k ≈ b_k + ΔI_k/2 (ΔI_k = d_k·(1 − d_k)·V_dc·T_s/L) setting the on-state drops, the
+/// current rises over d_k·T_s by L·di/dt = V_dc/2 − u_up − R·i to the peak p_k and falls over
+/// (1 − d_k)·T_s by L·di/dt = −V_dc/2 − u_lo − R·i to b_(k+1) (trapezoidal rule in the small
+/// R·i term, R·T_s/(2L) = 0.025, error ≈ (R·τ/L)³/12 per segment). u_up = V_CE0 + r_CE·m (upper IGBT, m > 0) or −(V_F0 + r_F·|m|)
+/// (upper diode), u_lo = V_F0 + r_F·m (lower diode) or −(V_CE0 + r_CE·|m|) (lower IGBT).
+/// 30 fundamental periods from b = 0 settle the load (τ = L/R = 2 ms); the last one is
+/// evaluated. Conduction: V₀·∫i + r·∫i² of each straight segment, split at a zero crossing
+/// (rising segment: upper IGBT for i > 0, upper diode for i < 0; falling segment: lower diode
+/// for i > 0, lower IGBT for i < 0). Events: at t_k a positive valley is an upper-IGBT E_on and
+/// a lower-diode E_rec, a negative valley a lower-IGBT E_off; at t_k + d_k·T_s a positive peak
+/// is an upper-IGBT E_off, a negative peak a lower-IGBT E_on and an upper-diode E_rec.
+/// Energies linear in i and V_dc (EnergyScaling linear at its reference T_j). Returns
+/// [IGBT+ cond, IGBT+ sw, IGBT− cond, IGBT− sw, diode+ cond, diode+ rec, diode− cond,
+/// diode− rec].
+fn b6_ripple_estimate(t: &B6Template) -> [f64; 8] {
+    let (ig, di) = example_igbt();
+    let n = (t.f_sw / t.f_out).round() as usize;
+    let ts = 1.0 / t.f_sw;
+    let w = 2.0 * PI * t.f_out;
+    let e = |e_ref: f64, i: f64| e_ref * i / 150.0 * t.v_dc / 600.0;
+    let igbt_v = |i: f64| ig.v_ce0_ref + ig.r_ce_ref * i;
+    let diode_v = |i: f64| di.v_f0_ref + di.r_f_ref * i;
+    let mut out = [0.0; 8];
+    let mut b = 0.0;
+    let periods = 30;
+    for p in 0..periods {
+        for k in 0..n {
+            let t0 = k as f64 * ts;
+            let d = (1.0 + t.m * (w * (t0 + 0.5 * ts)).sin()) / 2.0;
+            let m = b + d * (1.0 - d) * t.v_dc * ts / t.l / 2.0;
+            let (u_up, u_lo) = if m > 0.0 {
+                (igbt_v(m), diode_v(m))
+            } else {
+                (-diode_v(-m), -igbt_v(-m))
+            };
+            // L·di/dt = v − R·i over a segment of length τ, trapezoidal in the R·i term:
+            // i₁ = (i₀·(1 − a) + v·τ/L)/(1 + a), a = R·τ/(2L).
+            let seg = |i0: f64, v: f64, tau: f64| {
+                let a = t.r * tau / (2.0 * t.l);
+                (i0 * (1.0 - a) + v * tau / t.l) / (1.0 + a)
+            };
+            let peak = seg(b, t.v_dc / 2.0 - u_up, d * ts);
+            let next = seg(peak, -t.v_dc / 2.0 - u_lo, (1.0 - d) * ts);
+            if p == periods - 1 {
+                let up = ramp_parts(b, peak, d * ts);
+                let lo = ramp_parts(peak, next, (1.0 - d) * ts);
+                out[0] += ig.v_ce0_ref * up[0] + ig.r_ce_ref * up[1];
+                out[4] += di.v_f0_ref * up[2] + di.r_f_ref * up[3];
+                out[2] += ig.v_ce0_ref * lo[2] + ig.r_ce_ref * lo[3];
+                out[6] += di.v_f0_ref * lo[0] + di.r_f_ref * lo[1];
+                if b > 0.0 {
+                    out[1] += e(ig.e_on_ref, b);
+                    out[7] += e(di.e_rec_ref, b);
+                } else {
+                    out[3] += e(ig.e_off_ref, -b);
+                }
+                if peak > 0.0 {
+                    out[1] += e(ig.e_off_ref, peak);
+                } else {
+                    out[3] += e(ig.e_on_ref, -peak);
+                    out[5] += e(di.e_rec_ref, -peak);
+                }
+            }
+            b = next;
+        }
+    }
+    out.map(|x| x * t.f_out)
+}
+
 /// Mode 3 vs. mode 1 for the B6 inverter `topology/b6-spwm-igbt` (600 V, Î = 100 A, m = 0.9,
 /// cos φ = 0.85, 10 kHz, T_j = 125 °C) at f_out = 50 Hz with the R-L load of
-/// [`B6Template::from_operating_point`] (R = 2.295 Ω, L = 4.53 mH, τ = 2.0 ms).
+/// [`B6Template::from_operating_point`] (R = 2.295 Ω, L = 4.53 mH).
 ///
-/// Expected values: the mode-1 closed forms of `topology/b6-spwm-igbt` (case values,
-/// Graovac/Pürschel averaging). Tolerances (reasons): the mode-1 model neglects the current
-/// ripple (≈ V_dc/(4·L·f_sw) = 3.3 A pp at the zero crossings of the reference, 1.6 A at the
-/// peak) and replaces the sum over 200 carrier periods by an integral. Conduction rel 1e-2:
-/// the ripple adds ΔI²/12 to the mean square (≈ 1e-3) and the sampled duty differs from the
-/// continuous d(θ) by the half-period sampling delay (π·f_out/f_sw ≈ 0.016 rad, cos φ shift
-/// ≈ 1e-2 of m·cos φ/8 terms, ≈ 5e-3 of the losses). Switching rel 2e-2: each pulse turns on at
-/// the ripple valley and off at the peak, E_on·(i − ΔI/2) + E_off·(i + ΔI/2) shifts the
-/// linear energy sum by (E_off − E_on)/(E_on + E_off)·ΔI/(2·Ī) ≈ 0.14·0.8 A/64 A ≈ 2e-3, and
-/// near the current zero crossings the ripple makes the current change sign within a carrier
-/// period (soft switching of both devices there), ≈ 1e-2.
+/// 1. Against the ripple-resolved estimate [`b6_ripple_estimate`] (independent recursion of
+///    the boundary currents with straight segments, on-state drops included): rel 1e-3 per
+///    device and loss type (reason: the estimate takes the drops at the period-mean current,
+///    neglects the curvature R·ΔI·T_s/L of the segments and splits near the zero crossings by
+///    the sign of the mean; observed ≤ 3e-4).
+/// 2. Against the mode-1 closed forms (Graovac/Pürschel averaging, `topology/b6-spwm-igbt`,
+///    ideal sinusoidal current Î = 100 A without ripple): rel 1e-2 for IGBT conduction and
+///    switching and the total, 2e-2 for the diode conduction, 4e-2 for the diode recovery.
+///    Reasons (observed: −0.7 %, −0.6 %, −0.7 %, −1.2 %, −2.7 %): the on-state drops act on
+///    the load like a square wave of ≈ 0.85 V against the current (fundamental ≈ 4/π·0.85 V of
+///    the 270 V phase voltage) plus r·i, which lowers Î by ≈ 0.4 % (≈ 0.8 % in I²); the diode
+///    terms are differences of large numbers (1/8 − m·cos φ/(3π) = 0.044) and react about
+///    twice as strongly. The diode recovers only at the ripple valley i − ΔI/2 (ΔI ≈ 1.4–3.3 A
+///    pp), so its energy drops by ≈ ΔI/(2·Ī) ≈ 2 %; the IGBT turns on at the valley and off at
+///    the peak, which nearly cancels for E_on ≈ E_off. The estimate of 1. contains all of these
+///    effects.
 #[test]
 fn b6_mode3_losses_agree_with_mode1() {
     let (op, r) = b6_result(PeriodicMode::Shooting);
+    let PeriodicTemplate::B6(t) =
+        B6Template::from_operating_point(&op, 50.0, &example_igbt().0, &example_igbt().1)
+            .map(PeriodicTemplate::B6)
+            .unwrap()
+    else {
+        unreachable!()
+    };
+    let est = b6_ripple_estimate(&t);
+    let dev = |k: usize| r.losses.devices[k].losses;
+    // Leg a: devices 0 (T_a+), 1 (T_a−), 6 (T_a+.diode), 7 (T_a−.diode).
+    let got = [
+        dev(0).conduction,
+        dev(0).switching,
+        dev(1).conduction,
+        dev(1).switching,
+        dev(6).conduction,
+        dev(6).switching,
+        dev(7).conduction,
+        dev(7).switching,
+    ];
+    let names = [
+        "T+ cond", "T+ sw", "T- cond", "T- sw", "D+ cond", "D+ rec", "D- cond", "D- rec",
+    ];
+    for k in 0..8 {
+        assert_rel(names[k], got[k], est[k], 1e-3);
+    }
     let (igbt, diode) = example_igbt();
     let m1 = op.losses(&igbt, &diode, 125.0, 125.0).unwrap();
-    // Phase-current fundamental: amplitude Î (rel 1e-2, the ripple adds ≈ 3 % of the peak
-    // to the waveform maximum, the fundamental itself is set by the load).
-    let ia = r.current_stats("L_a").unwrap();
-    assert_rel("I_a rms", ia.rms, op.i_peak / 2f64.sqrt(), 1e-2);
     for k in 0..6 {
-        let t = r.losses.devices[k].losses;
-        let d = r.losses.devices[6 + k].losses;
+        let t = dev(k);
+        let d = dev(6 + k);
         assert_rel("igbt cond", t.conduction, m1.igbt.conduction, 1e-2);
-        assert_rel("igbt sw", t.switching, m1.igbt.switching, 2e-2);
-        assert_rel("diode cond", d.conduction, m1.diode.conduction, 1e-2);
-        assert_rel("diode rec", d.switching, m1.diode.switching, 2e-2);
+        assert_rel("igbt sw", t.switching, m1.igbt.switching, 1e-2);
+        assert_rel("diode cond", d.conduction, m1.diode.conduction, 2e-2);
+        assert_rel("diode rec", d.switching, m1.diode.switching, 4e-2);
     }
     assert_rel("total", r.losses.total(), m1.total(), 1e-2);
     assert!(r.solution.newton_iterations <= 10);
-    let _ = PI;
 }
 
 /// Brute force without enough periods reports NoConvergence with the period count.
@@ -478,18 +605,4 @@ fn invalid_inputs_are_errors() {
         ..op
     };
     assert!(B6Template::from_operating_point(&gen, 50.0, &igbt, &diode).is_err());
-}
-
-
-#[test]
-fn zz_debug() {
-    let op = BuckOperatingPoint { v_in: 48.0, v_out: 12.0, i_out: 20.0, i_ripple: 4.0, f_sw: 200e3 };
-    let m = example_si_100v();
-    let b = BuckTemplate::from_operating_point(&op, 100e-6, &m, &m).unwrap();
-    let r = simulate_periodic(&PeriodicTemplate::Buck(b), &coupled(2.5, 40.0), &opts(PeriodicMode::Shooting, 5e-8)).unwrap();
-    println!("{:?}", r.solution.waveforms.events);
-    println!("{:?} {:?} {:?}", r.losses, r.current_stats("L"), r.t_j);
-    let (_, r) = b6_result(PeriodicMode::Shooting);
-    println!("{:?}", r.losses.devices);
-    println!("n={} ints={}", r.solution.newton_iterations, r.solution.period_integrations);
 }

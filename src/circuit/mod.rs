@@ -20,7 +20,12 @@
 //! - [`Circuit::switching_transient`]: adaptive-step transient of circuits with controlled
 //!   switches ([`ElementKind::Switch`], gate from a [`Pwm`]) and diodes ([`ElementKind::Diode`]),
 //!   with switching events (module `switching`); [`losses`] turns its waveforms into device
-//!   losses.
+//!   losses. [`ElementKind::Igbt`] is a forward-only gated switch; [`Pwm::sine`] gives
+//!   regular-sampled sine PWM.
+//! - [`periodic_steady_state`]: periodic steady state of a switched circuit by brute-force
+//!   period integration or Newton shooting (module `shooting`); [`templates`] builds buck,
+//!   half-bridge and B6 circuits and [`templates::simulate_periodic`] returns their losses
+//!   with optional electro-thermal coupling.
 //!
 //! **Extending the element set.** [`ElementKind`] is a `#[non_exhaustive]` enum: a new element
 //! kind (ideal switch, diode with state changes) is a new variant plus its arms in the three
@@ -48,12 +53,12 @@ use crate::{Error, Result};
 pub use analysis::{
     InitialCondition, IntegrationMethod, OperatingPoint, TransientOptions, TransientResult,
 };
+pub use shooting::{
+    periodic_steady_state, PeriodicMode, PeriodicOptions, PeriodicSolution, MAX_LINE_SEARCH,
+};
 pub use switching::{
     Pwm, SineModulation, SwitchingEvent, SwitchingOptions, SwitchingResult, MAX_EVENT_REFINEMENTS,
     MAX_SWITCHING_STEPS,
-};
-pub use shooting::{
-    periodic_steady_state, PeriodicMode, PeriodicOptions, PeriodicSolution, MAX_LINE_SEARCH,
 };
 pub use waveform::Waveform;
 

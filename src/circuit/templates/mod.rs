@@ -29,9 +29,7 @@ pub use half_bridge::HalfBridgeTemplate;
 
 use serde::{Deserialize, Serialize};
 
-use super::losses::{
-    circuit_losses, CircuitLosses, DeviceSpec, SwitchModel,
-};
+use super::losses::{circuit_losses, CircuitLosses, DeviceSpec, SwitchModel};
 use super::shooting::{periodic_steady_state, PeriodicOptions, PeriodicSolution};
 use super::{Circuit, ElementKind, NodeId, Pwm, SwitchingResult};
 use crate::coupling::{solve_network_coupled, FixedPointOptions};
@@ -179,8 +177,11 @@ impl TemplateDevice {
 /// A converter template for [`simulate_periodic`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PeriodicTemplate {
+    /// Buck converter, period 1/f_sw.
     Buck(BuckTemplate),
+    /// DC-DC half bridge, period 1/f_sw.
     HalfBridge(HalfBridgeTemplate),
+    /// B6 inverter with sine PWM, period 1/f_out.
     B6(B6Template),
 }
 
@@ -320,7 +321,11 @@ impl PeriodicResult {
     pub fn current_stats(&self, name: &str) -> Option<SignalStats> {
         let c = &self.template.circuit;
         let w = &self.solution.waveforms;
-        Some(SignalStats::of(w, w.current(c, name)?, self.solution.period))
+        Some(SignalStats::of(
+            w,
+            w.current(c, name)?,
+            self.solution.period,
+        ))
     }
 
     /// Statistics of the voltage (V) of node `name` against ground.
@@ -389,7 +394,14 @@ pub fn simulate_periodic(
             let r = solve_network_coupled(
                 &net,
                 &nodes,
-                |t| Ok(solve(t)?.2.devices.iter().map(|d| d.losses.total()).collect()),
+                |t| {
+                    Ok(solve(t)?
+                        .2
+                        .devices
+                        .iter()
+                        .map(|d| d.losses.total())
+                        .collect())
+                },
                 th.t_ambient,
                 &th.options,
             )?;

@@ -3,7 +3,8 @@
 //! **Switch states.** Controlled switches follow their [`Pwm`] gate; every gate edge is a
 //! breakpoint, so steps land exactly on it. Diodes change state by sign: on → off when the
 //! current falls below zero, off → on when v_ak rises above V_F0 (both with the hysteresis
-//! `abs_tol`). A sign change inside a step is located by linear interpolation of the indicator
+//! `abs_tol`). An [`ElementKind::Igbt`] is a diode (threshold V_CE0) that may only be on while
+//! its gate is high; a falling gate edge turns it off. A sign change inside a step is located by linear interpolation of the indicator
 //! (current or v_ak − V_F0) and the step is retaken to that instant (up to
 //! [`MAX_EVENT_REFINEMENTS`] times).
 //!
@@ -565,10 +566,8 @@ impl Engine<'_> {
     fn crossing(&self, t: f64, s0: &Sol, s1: &Sol, on: &[bool]) -> Option<(f64, usize)> {
         let mut best: Option<(f64, usize)> = None;
         for (j, &st) in on.iter().enumerate() {
-            let (Some(g0), Some(g1)) = (
-                self.indicator(t, s0, j, st),
-                self.indicator(t, s1, j, st),
-            ) else {
+            let (Some(g0), Some(g1)) = (self.indicator(t, s0, j, st), self.indicator(t, s1, j, st))
+            else {
                 continue;
             };
             if g1 < 0.0 {

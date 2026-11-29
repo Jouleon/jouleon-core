@@ -301,3 +301,64 @@ fn dcm_diode_turn_off_is_located_inside_the_step() {
         assert_eq!(res.late_events, 0);
     }
 }
+
+/// Sine PWM gate (regular sampling, P4-CORE-04): f_sw = 10 kHz, m = 0.8, f_out = 50 Hz. In
+/// carrier period k the duty is d_k = (1 + m·sin(2π·50·(k + ½)·100 µs))/2; the high side is on
+/// during [k·T, (k + d_k)·T), the complementary low side during [(k + d_k)·T, (k + 1)·T).
+#[test]
+fn sine_pwm_edges_follow_the_sampled_duty() {
+    let (f, m, f_out) = (10e3, 0.8, 50.0);
+    let t = 1.0 / f;
+    let hs = Pwm::sine(f, m, f_out, 0.0);
+    let ls = hs.complement();
+    assert!(hs.validate("S").is_ok() && ls.validate("S").is_ok());
+    for k in [0usize, 3, 49, 50, 151] {
+        let t0 = k as f64 * t;
+        let d = (1.0 + m * (std::f64::consts::TAU * f_out * (t0 + 0.5 * t)).sin()) / 2.0;
+        assert_close(hs.next_edge(t0 + 1e-3 * t), t0 + d * t, 1e-12, 0.0);
+        assert!(hs.is_on(t0 + 0.5 * d * t) && !hs.is_on(t0 + (d + 0.5 * (1.0 - d)) * t));
+        assert!(ls.is_on(t0 + (d + 0.5 * (1.0 - d)) * t) && !ls.is_on(t0 + 0.5 * d * t));
+        assert_close(ls.next_edge(t0 + d * t), t0 + t, 1e-12, 0.0);
+    }
+    // m ≥ 1 leaves no off-time; a dead time longer than the shortest on-time is invalid.
+    assert!(Pwm::sine(f, 1.0, f_out, 0.0).validate("S").is_err());
+    let dead = Pwm {
+        t_dead: 0.2 * t,
+        ..hs.clone()
+    };
+    assert!(dead.validate("S").is_err());
+}
+
+/// IGBT element: forward conduction v_ce = V_CE0 + r_on·i with the gate high; it blocks
+/// reverse current (only r_off) and turns off with the gate. Circuit: 10 V source, 1 Ω,
+/// IGBT (V_CE0 = 1 V, r_on = 0.5 Ω), gate on for the first half of each 1 kHz period.
+/// Forward: i = (10 − 1)/(1 + 0.5) = 6 A; reverse (source −10 V): i = −10/(1 + R_off).
+#[test]
+fn igbt_conducts_forward_only_while_gated() {
+    for (v, want_on) in [(10.0, 6.0), (-10.0, -10.0 / (1.0 + R_OFF))] {
+        let mut ck = Circuit::new();
+        let (a, c) = (ck.add_node("a"), ck.add_node("c"));
+        let g = NodeId::GROUND;
+        ck.voltage_source("V", a, g, Waveform::Dc { value: v })
+            .resistor("R", a, c, 1.0)
+            .add(
+                "T",
+                c,
+                g,
+                jouleon_core::circuit::ElementKind::Igbt {
+                    r_on: 0.5,
+                    r_off: R_OFF,
+                    v_ce0: 1.0,
+                    gate: Pwm::new(1e3, 0.5),
+                },
+            );
+        let res = ck
+            .switching_transient(&SwitchingOptions::new(1.5e-3, 1e-5), None)
+            .unwrap();
+        let i = res.current(&ck, "T").unwrap();
+        assert_close(res.value_at(i, 0.25e-3), want_on, 1e-9, 1e-15);
+        // Gate low: off-state leakage only.
+        assert_close(res.value_at(i, 0.75e-3), v / (1.0 + R_OFF), 1e-9, 1e-15);
+        assert_close(res.value_at(i, 1.25e-3), want_on, 1e-9, 1e-15);
+    }
+}

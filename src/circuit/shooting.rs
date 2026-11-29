@@ -203,7 +203,9 @@ impl Integrator<'_> {
         };
         let res = self.c.switching_transient(&opts, Some(x0))?;
         let p = |w: (f64, f64)| -> Result<f64> {
-            Ok(circuit_losses(self.c, &res, w, &[], &[])?.power.p_dissipated)
+            Ok(circuit_losses(self.c, &res, w, &[], &[])?
+                .power
+                .p_dissipated)
         };
         let dp = relative_change(p((0.0, t))?, p((t, 2.0 * t))?);
         let k0 = res.times.partition_point(|&s| s < t);

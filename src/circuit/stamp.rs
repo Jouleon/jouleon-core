@@ -282,9 +282,7 @@ impl Element {
             (
                 ElementKind::Switch { .. } | ElementKind::Diode { .. } | ElementKind::Igbt { .. },
                 Some(br),
-            ) => {
-                self.stamp_switched(sys, br, on)
-            }
+            ) => self.stamp_switched(sys, br, on),
             _ => self.stamp_dc(sys, br, t, DcMode::OperatingPoint),
         }
     }
