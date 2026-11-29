@@ -35,8 +35,10 @@
 mod analysis;
 pub mod losses;
 mod lu;
+mod shooting;
 mod stamp;
 mod switching;
+pub mod templates;
 mod waveform;
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +51,9 @@ pub use analysis::{
 pub use switching::{
     Pwm, SineModulation, SwitchingEvent, SwitchingOptions, SwitchingResult, MAX_EVENT_REFINEMENTS,
     MAX_SWITCHING_STEPS,
+};
+pub use shooting::{
+    periodic_steady_state, PeriodicMode, PeriodicOptions, PeriodicSolution, MAX_LINE_SEARCH,
 };
 pub use waveform::Waveform;
 
