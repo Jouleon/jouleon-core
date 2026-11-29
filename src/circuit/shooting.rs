@@ -24,12 +24,16 @@
 //!
 //! - **Monodromy matrix by finite differences** (choice): column j of M is
 //!   (Φ(x₀ + δ_j·e_j) − Φ(x₀))/δ_j with δ_j = √rel_tol·max(|x₀,j|, 1), one extra period
-//!   integration per state. The step size control may choose a different step sequence for
+//!   integration per state (two with the backward check below). The step size control may choose a different step sequence for
 //!   the perturbed run, which adds noise of the order of the LTE tolerance, ε ≈ rel_tol·|x|, to
 //!   the difference; the quotient error ε/δ + |Φ″|·δ is smallest at δ ≈ √ε, hence √rel_tol
 //!   (1e-2 for the default 1e-4). For the affine map of one switching sequence Φ″ = 0, so the
 //!   large δ costs nothing; a Jacobian error only slows Newton down, it does not move the
-//!   fixed point, which is defined by Φ itself. Within one switching sequence the piecewise-linear circuit is affine in x₀
+//!   fixed point, which is defined by Φ itself. Forward and backward differences are
+//!   compared; where they disagree the perturbation changes the switching sequence (a kink
+//!   of the piecewise-smooth map, e.g. a buck near the CCM/DCM boundary, where a large δ in
+//!   the capacitor voltage moves the inductor valley below zero) and δ is reduced (see
+//!   `monodromy_column`). Within one switching sequence the piecewise-linear circuit is affine in x₀
 //!   (Φ(x₀) = M·x₀ + b with M the product of the segment transition matrices), so the
 //!   difference quotient is exact up to the integration noise and Newton converges in one step
 //!   in CCM. With state-dependent events (diode turn-off in DCM) the event instants move
@@ -57,6 +61,10 @@ use super::losses::circuit_losses;
 use super::lu::Lu;
 use super::{Circuit, ElementKind, NodeId, SwitchingEvent, SwitchingOptions, SwitchingResult};
 use crate::{Error, Result};
+
+/// Maximum number of tenfold reductions of a finite-difference step that straddles a change
+/// of the switching sequence.
+pub const MAX_FD_REFINEMENTS: usize = 4;
 
 /// Maximum number of step halvings of one Newton step.
 pub const MAX_LINE_SEARCH: usize = 4;
@@ -396,13 +404,9 @@ fn shooting(
         // Monodromy matrix by finite differences; a = M − I (row-major).
         let mut a = vec![0.0; n * n];
         for j in 0..n {
-            let d = opts.rel_tol.sqrt() * x[j].abs().max(1.0);
-            let mut xp = x.clone();
-            xp[j] += d;
-            let pj = int.run(&xp)?;
+            let col = monodromy_column(int, &x, &phi, j, opts.rel_tol.sqrt())?;
             for i in 0..n {
-                let m = (pj[i] - phi[i]) / d;
-                a[i * n + j] = m - if i == j { 1.0 } else { 0.0 };
+                a[i * n + j] = col[i] - if i == j { 1.0 } else { 0.0 };
             }
         }
         let rhs: Vec<f64> = phi.iter().zip(&x).map(|(p, x)| x - p).collect();
@@ -431,4 +435,45 @@ fn shooting(
             r = scaled_residual(&x, &phi);
         }
     }
+}
+
+/// Column `j` of the monodromy matrix ∂Φ/∂x₀ at `x` (Φ(x) = `phi`): forward and backward
+/// differences with δ = `eps`·max(|x_j|, 1). If they disagree by more than 1e-3 relative, a
+/// switching sequence changes within ±δ (e.g. the diode turn-off of a buck near the CCM/DCM
+/// boundary appears or disappears), and δ is reduced tenfold, up to [`MAX_FD_REFINEMENTS`]
+/// times, so that the difference describes the piece of the piecewise-smooth map that
+/// contains `x`. Agreeing differences are averaged (central difference). If `x` lies on the
+/// kink itself the forward difference of the smallest δ is used: Newton then works with
+/// the Jacobian of one adjacent piece, which the line search on the true residual keeps
+/// convergent (piecewise-affine Newton; Kundert et al. 1990, ch. 5, on non-smooth
+/// shooting).
+fn monodromy_column(
+    int: &mut Integrator,
+    x: &[f64],
+    phi: &[f64],
+    j: usize,
+    eps: f64,
+) -> Result<Vec<f64>> {
+    let mut d = eps * x[j].abs().max(1.0);
+    let mut fwd = Vec::new();
+    for _ in 0..=MAX_FD_REFINEMENTS {
+        let mut xp = x.to_vec();
+        xp[j] += d;
+        let pf = int.run(&xp)?;
+        xp[j] = x[j] - d;
+        let pb = int.run(&xp)?;
+        fwd = pf.iter().zip(phi).map(|(a, b)| (a - b) / d).collect();
+        let bwd: Vec<f64> = phi.iter().zip(&pb).map(|(a, b)| (a - b) / d).collect();
+        let diff = fwd
+            .iter()
+            .zip(&bwd)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        let size = fwd.iter().chain(&bwd).map(|v| v.abs()).fold(0.0, f64::max);
+        if diff <= 1e-3 * size + 1e-12 {
+            return Ok(fwd.iter().zip(&bwd).map(|(a, b)| 0.5 * (a + b)).collect());
+        }
+        d *= 0.1;
+    }
+    Ok(fwd)
 }

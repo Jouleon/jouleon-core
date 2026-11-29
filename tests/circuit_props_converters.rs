@@ -306,13 +306,15 @@ fn half_bridge_mode3_matches_mode1_over_duty_ripple_and_sign() {
     report(fails);
 }
 
-/// Asynchronous buck from deep CCM (r = 0.1) to deep DCM (r = 8); the band r ∈ [1.8, 2.01]
-/// around the boundary is in [`async_buck_shooting_converges_at_ccm_dcm_boundary`].
+/// Asynchronous buck from deep CCM (r = 0.1) to deep DCM (r = 8), through the CCM/DCM
+/// boundary (r = 2).
 #[test]
 fn async_buck_mode3_matches_ccm_dcm_closed_forms() {
     let mut fails = Vec::new();
     for d in D_GRID {
-        for rr in [0.1, 0.5, 1.0, 1.5, 2.1, 3.0, 5.0, 8.0] {
+        for rr in [
+            0.1, 0.5, 1.0, 1.5, 1.8, 1.9, 1.95, 1.99, 2.0, 2.01, 2.1, 3.0, 5.0, 8.0,
+        ] {
             async_buck_point(&mut fails, d, rr);
         }
     }
@@ -321,11 +323,8 @@ fn async_buck_mode3_matches_ccm_dcm_closed_forms() {
 
 /// Near and at the CCM/DCM boundary (ripple ratio 2, K = 1 − D; CCM side down to r = 1.8)
 /// the shooting must converge and match the closed forms like everywhere else (both closed
-/// forms give M = D at the boundary, so the expected values are continuous there). The
-/// sweep above skips r ∈ [1.8, 2.01] until this is fixed.
+/// forms give M = D at the boundary, so the expected values are continuous there).
 #[test]
-#[ignore = "bug: shooting returns NoConvergence at the CCM/DCM boundary of the asynchronous \
-            buck, see P4-VER-02 report"]
 fn async_buck_shooting_converges_at_ccm_dcm_boundary() {
     let mut fails = Vec::new();
     for d in D_GRID {
