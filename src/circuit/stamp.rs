@@ -228,7 +228,7 @@ impl Element {
 impl Element {
     /// Matrix and right-hand side of a switch or diode with branch `br` in state `on`
     /// (piecewise-linear model, branch current a → b):
-    /// - on: v_a − v_b − r_on·i = v_f0 (v_f0 = 0 for a switch); r_on = 0 is an exact short;
+    /// - on: v_a − v_b − r_on·i = v_f0 (v_f0 = 0 for a switch, v_ce0 for an IGBT); r_on = 0 is an exact short;
     /// - off: (v_a − v_b)/r_off − i = 0.
     ///
     /// Does nothing for other kinds.
@@ -236,6 +236,9 @@ impl Element {
         let (r_on, r_off, v_f0) = match &self.kind {
             ElementKind::Switch { r_on, r_off, .. } => (*r_on, *r_off, 0.0),
             ElementKind::Diode { r_on, r_off, v_f0 } => (*r_on, *r_off, *v_f0),
+            ElementKind::Igbt {
+                r_on, r_off, v_ce0, ..
+            } => (*r_on, *r_off, *v_ce0),
             _ => return,
         };
         let (a, b) = (self.a, self.b);
@@ -276,9 +279,10 @@ impl Element {
                 sys.a[k * sys.dim + k] = 1.0;
                 sys.b[k] = state;
             }
-            (ElementKind::Switch { .. } | ElementKind::Diode { .. }, Some(br)) => {
-                self.stamp_switched(sys, br, on)
-            }
+            (
+                ElementKind::Switch { .. } | ElementKind::Diode { .. } | ElementKind::Igbt { .. },
+                Some(br),
+            ) => self.stamp_switched(sys, br, on),
             _ => self.stamp_dc(sys, br, t, DcMode::OperatingPoint),
         }
     }

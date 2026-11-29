@@ -1,0 +1,490 @@
+//! Converter templates for the periodic steady state (simulation mode 3): a topology with
+//! its devices and load becomes a [`Circuit`], and [`simulate_periodic`] finds its periodic
+//! steady state, the device losses from the waveforms and, optionally, the junction
+//! temperatures (electro-thermal coupling).
+//!
+//! - [`BuckTemplate`]: (synchronous or asynchronous) buck, R or constant-current load;
+//! - [`HalfBridgeTemplate`]: DC-DC half bridge with split DC link, R-L(-EMF) load to the
+//!   midpoint;
+//! - [`B6Template`]: three-phase B6 inverter with sine PWM and R-L load per phase.
+//!
+//! Each has `from_operating_point` to build the mode-3 circuit for a mode-1 operating point
+//! ([`crate::topology`]) with the same devices and load, so the two modes can be compared.
+//!
+//! **Devices.** [`TemplateDevice`] sets the circuit elements and the loss model of one switch
+//! position. The circuit's on-state parameters follow the device model at the junction
+//! temperature (R_DS(on)(T_j); V_CE0(T_j) + r_CE(T_j)·i; V_F0(T_j) + r_F(T_j)·i), so with
+//! electro-thermal coupling the waveforms are re-simulated at every T_j iterate. Every switch
+//! and diode has the off-state resistance [`TEMPLATE_R_OFF`]. Switching energies are scaled
+//! at the DC-link voltage ([`DeviceSpec::v_commutation`]), the convention of the datasheet
+//! values and of mode 1.
+
+mod b6;
+mod buck;
+mod half_bridge;
+
+pub use b6::B6Template;
+pub use buck::{BuckLoad, BuckTemplate};
+pub use half_bridge::HalfBridgeTemplate;
+
+use serde::{Deserialize, Serialize};
+
+use super::losses::{circuit_losses, CircuitLosses, DeviceSpec, SwitchModel};
+use super::shooting::{periodic_steady_state, PeriodicOptions, PeriodicSolution};
+use super::{Circuit, ElementKind, NodeId, Pwm, SwitchingResult};
+use crate::coupling::{solve_network_coupled, FixedPointOptions};
+use crate::losses::{DiodeParams, IgbtParams, MosfetParams};
+use crate::thermal::ThermalNetwork;
+use crate::{Error, Result};
+
+/// Off-state resistance in Ω of every template switch and diode. The leakage V/R_off is
+/// 4.8 µA at 48 V (5e-7 of a 10 A load current).
+pub const TEMPLATE_R_OFF: f64 = 1e9;
+
+/// The semiconductor in one switch position of a template.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TemplateDevice {
+    /// Bidirectional resistive switch with on-state resistance `r_on` in Ω (finite, ≥ 0; 0 is
+    /// ideal). Loss: conduction r_on·∫i² dt / T only, no switching energy. No antiparallel
+    /// diode, so it needs t_dead = 0.
+    Resistive {
+        /// On-state resistance in Ω.
+        r_on: f64,
+    },
+    /// MOSFET (bidirectional channel, R_DS(on)(T_j)), switching energies scaled linearly like
+    /// [`MosfetParams::switching_loss`], optional body diode (needed for dead time).
+    Mosfet {
+        /// Channel: R_DS(on)(T_j) and switching energies.
+        params: MosfetParams,
+        /// Body diode (V_F0(T_j) + r_F(T_j)·i, recovery energy), `None` for none.
+        body_diode: Option<DiodeParams>,
+    },
+    /// IGBT ([`ElementKind::Igbt`], forward only) with antiparallel freewheeling diode.
+    Igbt {
+        /// IGBT: V_CE0(T_j) + r_CE(T_j)·i and E_on/E_off.
+        igbt: IgbtParams,
+        /// Antiparallel freewheeling diode.
+        diode: DiodeParams,
+    },
+    /// Diode only, no gate (buck low side: asynchronous buck, which can enter DCM).
+    Diode(DiodeParams),
+}
+
+impl TemplateDevice {
+    fn has_diode(&self) -> bool {
+        !matches!(self, TemplateDevice::Resistive { .. })
+    }
+
+    fn validate(&self) -> Result<()> {
+        match self {
+            TemplateDevice::Resistive { r_on } => {
+                if r_on.is_finite() && *r_on >= 0.0 {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidParameter(format!(
+                        "resistive switch r_on = {r_on} Ω must be finite and >= 0"
+                    )))
+                }
+            }
+            TemplateDevice::Mosfet { params, body_diode } => {
+                params.validate()?;
+                body_diode.as_ref().map_or(Ok(()), DiodeParams::validate)
+            }
+            TemplateDevice::Igbt { igbt, diode } => {
+                igbt.validate()?;
+                diode.validate()
+            }
+            TemplateDevice::Diode(d) => d.validate(),
+        }
+    }
+
+    /// Adds the elements of the device `name` between `a` (drain / collector / cathode) and
+    /// `b` (source / emitter / anode) at junction temperature `t_j` (°C) and returns its loss
+    /// specification, with the switching energies scaled at `v_commutation` (V, the DC-link
+    /// voltage, [`DeviceSpec::v_commutation`]).
+    fn add(
+        &self,
+        c: &mut Circuit,
+        name: &str,
+        (a, b): (NodeId, NodeId),
+        gate: &Pwm,
+        t_j: f64,
+        v_commutation: f64,
+    ) -> Result<DeviceSpec> {
+        let v_commutation = Some(v_commutation);
+        let r_off = TEMPLATE_R_OFF;
+        let body = |c: &mut Circuit, d: &DiodeParams, n: &str| -> Result<(String, DiodeParams)> {
+            c.diode(n, b, a, d.r_f(t_j)?, r_off, d.v_f0(t_j)?);
+            Ok((n.to_string(), d.clone()))
+        };
+        Ok(match self {
+            TemplateDevice::Resistive { r_on } => {
+                c.switch(name, a, b, *r_on, r_off, gate.clone());
+                let m = MosfetParams {
+                    r_ds_on_25: *r_on,
+                    r_ds_on_tc: 0.0,
+                    e_on_ref: 0.0,
+                    e_off_ref: 0.0,
+                    i_ref: 1.0,
+                    v_ref: 1.0,
+                };
+                DeviceSpec {
+                    name: name.into(),
+                    switch: Some((name.into(), SwitchModel::Mosfet(m))),
+                    diode: None,
+                    v_commutation,
+                }
+            }
+            TemplateDevice::Mosfet { params, body_diode } => {
+                c.switch(
+                    name,
+                    a,
+                    b,
+                    params.r_ds_on_checked(t_j)?,
+                    r_off,
+                    gate.clone(),
+                );
+                let diode = match body_diode {
+                    Some(d) => Some(body(c, d, &format!("{name}.body"))?),
+                    None => None,
+                };
+                DeviceSpec {
+                    name: name.into(),
+                    switch: Some((name.into(), SwitchModel::Mosfet(params.clone()))),
+                    diode,
+                    v_commutation,
+                }
+            }
+            TemplateDevice::Igbt { igbt, diode } => {
+                let kind = ElementKind::Igbt {
+                    r_on: igbt.r_ce(t_j)?,
+                    r_off,
+                    v_ce0: igbt.v_ce0(t_j)?,
+                    gate: gate.clone(),
+                };
+                c.add(name, a, b, kind);
+                let diode = Some(body(c, diode, &format!("{name}.diode"))?);
+                DeviceSpec {
+                    name: name.into(),
+                    switch: Some((name.into(), SwitchModel::Igbt(igbt.clone()))),
+                    diode,
+                    v_commutation,
+                }
+            }
+            TemplateDevice::Diode(d) => DeviceSpec {
+                name: name.into(),
+                switch: None,
+                diode: Some(body(c, d, name)?),
+                v_commutation,
+            },
+        })
+    }
+}
+
+/// A converter template for [`simulate_periodic`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PeriodicTemplate {
+    /// Buck converter, period 1/f_sw.
+    Buck(BuckTemplate),
+    /// DC-DC half bridge, period 1/f_sw.
+    HalfBridge(HalfBridgeTemplate),
+    /// B6 inverter with sine PWM, period 1/f_out.
+    B6(B6Template),
+}
+
+/// A template's circuit at given junction temperatures, with its loss specifications.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TemplateCircuit {
+    /// The netlist (element names in the template docs).
+    pub circuit: Circuit,
+    /// One loss specification per thermal device, in the template's device order.
+    pub devices: Vec<DeviceSpec>,
+    /// Steady-state period T in s.
+    pub period: f64,
+    /// Initial guess of the periodic state (V, A) from the averaged ideal circuit.
+    pub x0: Vec<f64>,
+}
+
+impl PeriodicTemplate {
+    /// Checks the template parameters ([`Error::InvalidParameter`]).
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            PeriodicTemplate::Buck(t) => t.validate(),
+            PeriodicTemplate::HalfBridge(t) => t.validate(),
+            PeriodicTemplate::B6(t) => t.validate(),
+        }
+    }
+
+    /// Number of thermal devices: buck and half bridge 2 (high side, low side), B6 12 (six
+    /// IGBTs, then six diodes, see [`B6Template`]).
+    pub fn device_count(&self) -> usize {
+        match self {
+            PeriodicTemplate::B6(_) => 12,
+            _ => 2,
+        }
+    }
+
+    /// The circuit with the device on-state parameters at junction temperatures `t_j` (°C,
+    /// one per device, [`Self::device_count`]).
+    pub fn build(&self, t_j: &[f64]) -> Result<TemplateCircuit> {
+        self.validate()?;
+        if t_j.len() != self.device_count() {
+            return Err(Error::InvalidParameter(format!(
+                "t_j needs {} junction temperatures (°C)",
+                self.device_count()
+            )));
+        }
+        match self {
+            PeriodicTemplate::Buck(t) => t.build(t_j),
+            PeriodicTemplate::HalfBridge(t) => t.build(t_j),
+            PeriodicTemplate::B6(t) => t.build(t_j),
+        }
+    }
+}
+
+/// Thermal path of every template device: its own junction-to-ambient resistance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TemplateThermal {
+    /// Ambient temperature in °C.
+    pub t_ambient: f64,
+    /// Junction-to-ambient thermal resistance per device in K/W (finite, > 0), e.g.
+    /// R_th,jc + R_th,case-ambient. Length [`PeriodicTemplate::device_count`].
+    pub r_th_ja: Vec<f64>,
+    /// Fixed-point options of the T_j iteration.
+    pub options: FixedPointOptions,
+}
+
+/// Junction temperatures of [`simulate_periodic`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum JunctionTemperature {
+    /// Every device at this junction temperature in °C.
+    Fixed(f64),
+    /// Electro-thermal steady state T_j = T_a + R_th,ja·P(T_j).
+    Coupled(TemplateThermal),
+}
+
+/// Average, RMS, minimum and maximum of a waveform over one period, in its unit.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SignalStats {
+    /// (1/T)·∫ u dt.
+    pub avg: f64,
+    /// √((1/T)·∫ u² dt).
+    pub rms: f64,
+    /// Minimum over the time points.
+    pub min: f64,
+    /// Maximum over the time points.
+    pub max: f64,
+}
+
+impl SignalStats {
+    /// Peak-to-peak value max − min.
+    pub fn pp(&self) -> f64 {
+        self.max - self.min
+    }
+
+    /// Statistics of `u` on the time points of `res` over [0, `period`] (s); exact for a
+    /// waveform linear between the points ([`SwitchingResult::integrate`]).
+    pub fn of(res: &SwitchingResult, u: &[f64], period: f64) -> Self {
+        let avg = res.integrate(u, None, 0.0, period) / period;
+        let ms = res.integrate(u, Some(u), 0.0, period) / period;
+        Self {
+            avg,
+            rms: ms.max(0.0).sqrt(),
+            min: u.iter().copied().fold(f64::INFINITY, f64::min),
+            max: u.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        }
+    }
+}
+
+/// Average power (1/T)·∫ v·i dt of one circuit element, in W (v = v_a − v_b, i from a to b:
+/// positive = absorbed).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElementPower {
+    /// Element name.
+    pub name: String,
+    /// Average absorbed power in W (negative for a source that delivers power).
+    pub p: f64,
+}
+
+/// Result of [`simulate_periodic`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeriodicResult {
+    /// The circuit at the final junction temperatures, with the loss specifications.
+    pub template: TemplateCircuit,
+    /// Periodic steady state (waveforms of one period, iteration counts).
+    pub solution: PeriodicSolution,
+    /// Device losses (W) at `t_j`, period averages, plus the energy balance.
+    pub losses: CircuitLosses,
+    /// Junction temperature per device in °C.
+    pub t_j: Vec<f64>,
+    /// Fixed-point iterations of the T_j coupling (0 for fixed T_j).
+    pub thermal_iterations: usize,
+    /// Average absorbed power per element in W, in element order.
+    pub element_power: Vec<ElementPower>,
+}
+
+impl PeriodicResult {
+    /// Statistics of the current (A, a → b) of the element called `name`.
+    pub fn current_stats(&self, name: &str) -> Option<SignalStats> {
+        let c = &self.template.circuit;
+        let w = &self.solution.waveforms;
+        Some(SignalStats::of(
+            w,
+            w.current(c, name)?,
+            self.solution.period,
+        ))
+    }
+
+    /// Statistics of the voltage (V) of node `name` against ground.
+    pub fn voltage_stats(&self, name: &str) -> Option<SignalStats> {
+        let n = self.template.circuit.node(name)?;
+        let w = &self.solution.waveforms;
+        Some(SignalStats::of(w, &w.voltage(n), self.solution.period))
+    }
+
+    /// Average absorbed power (W) of the element called `name`.
+    pub fn power(&self, name: &str) -> Option<f64> {
+        self.element_power
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| e.p)
+    }
+}
+
+/// Periodic steady state of `template` with `opts` (brute force or shooting, see
+/// [`periodic_steady_state`]), device losses from the waveforms ([`circuit_losses`]) and the
+/// junction temperatures `t_j`.
+///
+/// With [`JunctionTemperature::Coupled`] the fixed point T_j = T_a + R_th,ja·P(T_j) is solved
+/// by [`solve_network_coupled`]; every loss evaluation rebuilds the circuit at the iterate
+/// (R_DS(on)(T_j) etc.) and re-solves the steady state, warm-started from the previous
+/// periodic state. The thermal time constants are assumed ≫ T, so T_j is constant over the
+/// period and set by the period-average losses.
+///
+/// Errors: those of [`PeriodicTemplate::build`], [`periodic_steady_state`],
+/// [`circuit_losses`] and [`solve_network_coupled`] (thermal runaway, no convergence);
+/// [`Error::InvalidParameter`] for an `r_th_ja` of the wrong length or not > 0.
+pub fn simulate_periodic(
+    template: &PeriodicTemplate,
+    t_j: &JunctionTemperature,
+    opts: &PeriodicOptions,
+) -> Result<PeriodicResult> {
+    let nd = template.device_count();
+    let mut warm: Option<Vec<f64>> = None;
+    let mut solve = |t: &[f64]| -> Result<(TemplateCircuit, PeriodicSolution, CircuitLosses)> {
+        let tc = template.build(t)?;
+        let x0 = warm.clone().unwrap_or_else(|| tc.x0.clone());
+        let sol = periodic_steady_state(&tc.circuit, tc.period, Some(&x0), opts)?;
+        warm = Some(sol.x0.clone());
+        let l = circuit_losses(
+            &tc.circuit,
+            &sol.waveforms,
+            (0.0, tc.period),
+            &tc.devices,
+            t,
+        )?;
+        Ok((tc, sol, l))
+    };
+    let (t_final, thermal_iterations) = match t_j {
+        JunctionTemperature::Fixed(t) => (vec![*t; nd], 0),
+        JunctionTemperature::Coupled(th) => {
+            if th.r_th_ja.len() != nd {
+                return Err(Error::InvalidParameter(format!(
+                    "r_th_ja needs {nd} thermal resistances (K/W)"
+                )));
+            }
+            let mut net = ThermalNetwork::new(nd);
+            for (k, r) in th.r_th_ja.iter().enumerate() {
+                net.add_resistance(Some(k), None, *r)?;
+            }
+            let nodes: Vec<usize> = (0..nd).collect();
+            let r = solve_network_coupled(
+                &net,
+                &nodes,
+                |t| {
+                    Ok(solve(t)?
+                        .2
+                        .devices
+                        .iter()
+                        .map(|d| d.losses.total())
+                        .collect())
+                },
+                th.t_ambient,
+                &th.options,
+            )?;
+            (r.t_j, r.iterations)
+        }
+    };
+    let (tc, solution, losses) = solve(&t_final)?;
+    let w = &solution.waveforms;
+    let element_power = tc
+        .circuit
+        .elements
+        .iter()
+        .enumerate()
+        .map(|(j, e)| ElementPower {
+            name: e.name.clone(),
+            p: w.integrate(
+                &w.element_voltage(&tc.circuit, j),
+                Some(&w.element_currents[j]),
+                0.0,
+                tc.period,
+            ) / tc.period,
+        })
+        .collect();
+    Ok(PeriodicResult {
+        template: tc,
+        solution,
+        losses,
+        t_j: t_final,
+        thermal_iterations,
+        element_power,
+    })
+}
+
+/// `x` finite and > 0 (`positive`) or ≥ 0, else [`Error::InvalidParameter`] naming it.
+fn check(name: &str, x: f64, positive: bool, unit: &str) -> Result<()> {
+    let ok = x.is_finite() && if positive { x > 0.0 } else { x >= 0.0 };
+    if ok {
+        Ok(())
+    } else {
+        let r = if positive { "> 0" } else { ">= 0" };
+        Err(Error::InvalidParameter(format!(
+            "{name} = {x} {unit} must be finite and {r}"
+        )))
+    }
+}
+
+/// Complementary gate signals with duty `duty`, `f_sw` (Hz) and dead time `t_dead` (s).
+fn leg_gates(f_sw: f64, duty: f64, t_dead: f64) -> (Pwm, Pwm) {
+    let hs = Pwm {
+        t_dead,
+        ..Pwm::new(f_sw, duty)
+    };
+    let ls = hs.complement();
+    (hs, ls)
+}
+
+/// Removes nodes that no element uses and renumbers the rest.
+fn prune_nodes(c: &mut Circuit) {
+    let n = c.nodes.len();
+    let mut used = vec![false; n + 1];
+    used[0] = true;
+    for e in &c.elements {
+        used[e.a.0] = true;
+        used[e.b.0] = true;
+    }
+    let mut map = vec![0; n + 1];
+    let mut names = Vec::new();
+    for k in 1..=n {
+        if used[k] {
+            names.push(c.nodes[k - 1].clone());
+            map[k] = names.len();
+        }
+    }
+    for e in &mut c.elements {
+        e.a = NodeId(map[e.a.0]);
+        e.b = NodeId(map[e.b.0]);
+    }
+    c.nodes = names;
+}

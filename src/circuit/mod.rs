@@ -20,7 +20,12 @@
 //! - [`Circuit::switching_transient`]: adaptive-step transient of circuits with controlled
 //!   switches ([`ElementKind::Switch`], gate from a [`Pwm`]) and diodes ([`ElementKind::Diode`]),
 //!   with switching events (module `switching`); [`losses`] turns its waveforms into device
-//!   losses.
+//!   losses. [`ElementKind::Igbt`] is a forward-only gated switch; [`Pwm::sine`] gives
+//!   regular-sampled sine PWM.
+//! - [`periodic_steady_state`]: periodic steady state of a switched circuit by brute-force
+//!   period integration or Newton shooting (module `shooting`); [`templates`] builds buck,
+//!   half-bridge and B6 circuits and [`templates::simulate_periodic`] returns their losses
+//!   with optional electro-thermal coupling.
 //!
 //! **Extending the element set.** [`ElementKind`] is a `#[non_exhaustive]` enum: a new element
 //! kind (ideal switch, diode with state changes) is a new variant plus its arms in the three
@@ -35,8 +40,10 @@
 mod analysis;
 pub mod losses;
 mod lu;
+mod shooting;
 mod stamp;
 mod switching;
+pub mod templates;
 mod waveform;
 
 use serde::{Deserialize, Serialize};
@@ -46,8 +53,11 @@ use crate::{Error, Result};
 pub use analysis::{
     InitialCondition, IntegrationMethod, OperatingPoint, TransientOptions, TransientResult,
 };
+pub use shooting::{
+    periodic_steady_state, PeriodicMode, PeriodicOptions, PeriodicSolution, MAX_LINE_SEARCH,
+};
 pub use switching::{
-    Pwm, SwitchingEvent, SwitchingOptions, SwitchingResult, MAX_EVENT_REFINEMENTS,
+    Pwm, SineModulation, SwitchingEvent, SwitchingOptions, SwitchingResult, MAX_EVENT_REFINEMENTS,
     MAX_SWITCHING_STEPS,
 };
 pub use waveform::Waveform;
@@ -90,6 +100,23 @@ pub enum ElementKind {
     /// when v_ak exceeds `v_f0`, off when its current becomes negative. Only
     /// [`Circuit::switching_transient`] simulates it.
     Diode { r_on: f64, r_off: f64, v_f0: f64 },
+    /// Unidirectional controlled switch (IGBT-like), collector `a`, emitter `b`, piecewise
+    /// linear: on v_ce = `v_ce0` + `r_on`·i (V, finite, ≥ 0; Ω, finite, ≥ 0, 0 is ideal), off
+    /// i = v_ce / `r_off` (Ω, finite, > `r_on`). It conducts only forward (a → b) and only
+    /// while the `gate` signal is high: a gated diode. With the gate high it turns on when
+    /// v_ce exceeds `v_ce0` and off when its current becomes negative; a falling gate edge
+    /// turns it off. Reverse current needs an antiparallel [`ElementKind::Diode`]. Only
+    /// [`Circuit::switching_transient`] simulates it.
+    Igbt {
+        /// On-state slope resistance r_on in Ω.
+        r_on: f64,
+        /// Off-state resistance r_off in Ω.
+        r_off: f64,
+        /// On-state threshold voltage V_CE0 in V.
+        v_ce0: f64,
+        /// Gate signal.
+        gate: Pwm,
+    },
 }
 
 /// A two-terminal circuit element between nodes `a` and `b`.
@@ -148,15 +175,37 @@ impl Element {
                     )))
                 }
             }
+            ElementKind::Igbt {
+                r_on,
+                r_off,
+                v_ce0,
+                gate,
+            } => {
+                check_switched(name, *r_on, *r_off)?;
+                if !(v_ce0.is_finite() && *v_ce0 >= 0.0) {
+                    return Err(Error::InvalidParameter(format!(
+                        "{name}.v_ce0 must be finite and >= 0 V"
+                    )));
+                }
+                gate.validate(name)
+            }
         }
     }
 
-    /// True for switches and diodes (elements with a discrete on/off state).
+    /// True for switches, IGBTs and diodes (elements with a discrete on/off state).
     pub fn is_switched(&self) -> bool {
         matches!(
             self.kind,
-            ElementKind::Switch { .. } | ElementKind::Diode { .. }
+            ElementKind::Switch { .. } | ElementKind::Diode { .. } | ElementKind::Igbt { .. }
         )
+    }
+
+    /// The gate signal of a [`ElementKind::Switch`] or [`ElementKind::Igbt`].
+    pub fn gate(&self) -> Option<&Pwm> {
+        match &self.kind {
+            ElementKind::Switch { gate, .. } | ElementKind::Igbt { gate, .. } => Some(gate),
+            _ => None,
+        }
     }
 }
 
@@ -304,6 +353,38 @@ impl Circuit {
         self.switch(name, drain, source, r_on, r_off, gate);
         let body = format!("{name}.body");
         self.diode(&body, source, drain, body_r_on, r_off, body_v_f0)
+    }
+
+    /// Adds an IGBT `name` from `collector` to `emitter` ([`ElementKind::Igbt`]: `v_ce0` in V,
+    /// `r_on`, `r_off` in Ω, gate `gate`) plus its antiparallel freewheeling diode
+    /// `"{name}.diode"` (anode = emitter, cathode = collector; `diode_v_f0` in V,
+    /// `diode_r_on` in Ω, off-state resistance `r_off`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn igbt(
+        &mut self,
+        name: &str,
+        collector: NodeId,
+        emitter: NodeId,
+        v_ce0: f64,
+        r_on: f64,
+        r_off: f64,
+        gate: Pwm,
+        diode_v_f0: f64,
+        diode_r_on: f64,
+    ) -> &mut Self {
+        self.add(
+            name,
+            collector,
+            emitter,
+            ElementKind::Igbt {
+                r_on,
+                r_off,
+                v_ce0,
+                gate,
+            },
+        );
+        let d = format!("{name}.diode");
+        self.diode(&d, emitter, collector, diode_r_on, r_off, diode_v_f0)
     }
 
     /// Checks names (unique, non-empty), node references, distinct terminals and element
