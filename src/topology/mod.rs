@@ -17,7 +17,7 @@ pub mod half_bridge;
 pub use b6::{sine_half_wave_factor, B6Losses, B6OperatingPoint, B6ThermalResult, B6_SWITCHES};
 pub use buck::{
     BuckInductorThermalResult, BuckLosses, BuckOperatingPoint, BuckSharedHeatsinkResult,
-    BuckThermalResult,
+    BuckThermalResult, BuckTotalLosses, RIPPLE_INDUCTANCE_REL_TOL,
 };
 pub use commutation::HardSwitchedCurrents;
 pub use half_bridge::{

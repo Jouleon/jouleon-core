@@ -1,0 +1,389 @@
+//! Inductor losses from a simulated, periodic inductor current (simulation modes 2 and 3).
+//!
+//! The current of one period is given as a piecewise-linear waveform (the output of the
+//! switched-circuit solver). Its Fourier series is computed exactly per linear segment, the
+//! winding loss follows from the harmonic superposition of
+//! [`super::WindingResistance::loss`], and the core loss is the iGSE
+//! ([`super::SteinmetzParams::p_v_piecewise_linear`]) of the flux density
+//! `B(t) = L·i(t)/(N·A_e)` (flux linkage λ = L·i = N·A_e·B of a linear inductor).
+
+use serde::{Deserialize, Serialize};
+
+use super::igbt::check_finite;
+use super::validity::{LossWarning, SteinmetzFitRange};
+use super::{CurrentSpectrum, InductorLosses, InductorParams};
+use crate::{Error, Result};
+
+/// Corner points of one period of a piecewise-linear waveform: distinct times `t` in s from
+/// t_0 to t_0 + T (the last equals the first plus one period), left and right limits of the
+/// value at each time (they differ only at a jump).
+struct Corners {
+    t: Vec<f64>,
+    left: Vec<f64>,
+    right: Vec<f64>,
+}
+
+impl Corners {
+    /// Merges repeated time points (event left/right limits) of `t` (s, non-decreasing, span
+    /// > 0) with values `y`.
+    fn new(t: &[f64], y: &[f64]) -> Result<Self> {
+        if t.len() != y.len() || t.len() < 2 {
+            return Err(Error::InvalidParameter(format!(
+                "periodic waveform needs t and y of equal length ≥ 2, got {} and {}",
+                t.len(),
+                y.len()
+            )));
+        }
+        for (&tj, &yj) in t.iter().zip(y) {
+            check_finite("waveform time t (s)", tj)?;
+            check_finite("waveform value", yj)?;
+        }
+        if t.windows(2).any(|w| w[1] < w[0]) || t[t.len() - 1] <= t[0] {
+            return Err(Error::InvalidParameter(
+                "waveform times t (s) must be non-decreasing and span a period > 0".into(),
+            ));
+        }
+        let mut c = Self {
+            t: vec![t[0]],
+            left: vec![y[0]],
+            right: vec![y[0]],
+        };
+        for (&tj, &yj) in t.iter().zip(y).skip(1) {
+            let last = c.t.len() - 1;
+            if tj == c.t[last] {
+                c.right[last] = yj;
+            } else {
+                c.t.push(tj);
+                c.left.push(yj);
+                c.right.push(yj);
+            }
+        }
+        if c.t.len() < 2 {
+            return Err(Error::InvalidParameter(
+                "waveform needs at least two distinct time points".into(),
+            ));
+        }
+        Ok(c)
+    }
+
+    fn period(&self) -> f64 {
+        self.t[self.t.len() - 1] - self.t[0]
+    }
+
+    /// Number of linear segments M (corner m runs from `t[m]` to `t[m+1]`).
+    fn segments(&self) -> usize {
+        self.t.len() - 1
+    }
+
+    /// Slope of segment m (value unit per s).
+    fn slope(&self, m: usize) -> f64 {
+        (self.left[m + 1] - self.right[m]) / (self.t[m + 1] - self.t[m])
+    }
+}
+
+/// Spectrum of one period of a piecewise-linear current: times `t` in s (non-decreasing, a
+/// repeated time is a left/right limit pair; the period is `T = t[last] − t[0]` > 0) and
+/// currents `i` in A (finite), the waveform repeated with period T. Returns I_dc, the RMS
+/// amplitudes of the harmonics k = 1 … `n_harmonics` (≥ 1) at k·f_0, f_0 = 1/T, and the
+/// Parseval tail in A².
+///
+/// Exact per segment: with ω_k = 2πk/T, the antiderivative of `i(t)·e^{−jω t}` on a linear
+/// segment with slope s is `e^{−jω t}·(j·i(t)/ω + s/ω²)` (integration by parts), so
+///
+/// ```text
+/// c_k = (1/T) Σ_corners e^{−jω_k t_p} · [ j·(i_p⁻ − i_p⁺)/ω_k + (s_p⁻ − s_p⁺)/ω_k² ]
+/// I_k,rms = √2·|c_k|,   I_dc = (1/T)·Σ_seg Δt·(i_a + i_b)/2
+/// tail = (1/T)·Σ_seg Δt·(i_a² + i_a·i_b + i_b²)/3 − I_dc² − Σ_k I_k,rms²   (≥ 0)
+/// ```
+///
+/// (i_p⁻, i_p⁺ and s_p⁻, s_p⁺ are the values and slopes left/right of corner p; the end of
+/// the period wraps to its start, so a waveform that is not exactly periodic has a jump
+/// there). A triangle gives the closed form of
+/// [`super::magnetics::triangle_current_spectrum`].
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for fewer than 2 points, different lengths, non-finite values,
+/// decreasing times, a zero period or `n_harmonics = 0`; [`Error::NonFinite`] on overflow.
+pub fn periodic_current_spectrum(
+    t: &[f64],
+    i: &[f64],
+    n_harmonics: usize,
+) -> Result<CurrentSpectrum> {
+    if n_harmonics == 0 {
+        return Err(Error::InvalidParameter("n_harmonics must be ≥ 1".into()));
+    }
+    let c = Corners::new(t, i)?;
+    let period = c.period();
+    let m = c.segments();
+    let (mut mean, mut ms) = (0.0, 0.0);
+    for s in 0..m {
+        let (a, b, dt) = (c.right[s], c.left[s + 1], c.t[s + 1] - c.t[s]);
+        mean += dt * 0.5 * (a + b);
+        ms += dt * (a * a + a * b + b * b) / 3.0;
+    }
+    let i_dc = mean / period;
+    let ms = ms / period;
+    // Accumulate c_k·T·(per corner) with the rotation e^{−jω_k τ} = z^k, τ = t_p − t_0.
+    let mut re = vec![0.0; n_harmonics];
+    let mut im = vec![0.0; n_harmonics];
+    let w1 = 2.0 * std::f64::consts::PI / period;
+    for p in 0..m {
+        let (y_minus, s_minus) = if p == 0 {
+            (c.left[m], c.slope(m - 1))
+        } else {
+            (c.left[p], c.slope(p - 1))
+        };
+        let jump = y_minus - c.right[p];
+        let kink = s_minus - c.slope(p);
+        if jump == 0.0 && kink == 0.0 {
+            continue;
+        }
+        let phase = w1 * (c.t[p] - c.t[0]);
+        let (z_im, z_re) = (-phase).sin_cos();
+        let (mut zr, mut zi) = (1.0, 0.0);
+        for k in 0..n_harmonics {
+            // z^(k+1), recomputed exactly every 64 steps to bound the rounding drift.
+            if k % 64 == 63 {
+                let (si, co) = (-(phase * (k + 1) as f64)).sin_cos();
+                (zr, zi) = (co, si);
+            } else {
+                (zr, zi) = (zr * z_re - zi * z_im, zr * z_im + zi * z_re);
+            }
+            let w = w1 * (k + 1) as f64;
+            // bracket = j·jump/ω + kink/ω²
+            let (br, bi) = (kink / (w * w), jump / w);
+            re[k] += zr * br - zi * bi;
+            im[k] += zr * bi + zi * br;
+        }
+    }
+    let i_rms: Vec<f64> = re
+        .iter()
+        .zip(&im)
+        .map(|(r, i)| std::f64::consts::SQRT_2 * r.hypot(*i) / period)
+        .collect();
+    let ac: f64 = i_rms.iter().map(|x| x * x).sum();
+    let spectrum = CurrentSpectrum {
+        f_0: 1.0 / period,
+        i_dc,
+        tail_rms_sq: (ms - i_dc * i_dc - ac).max(0.0),
+        i_rms,
+    };
+    if spectrum.i_rms.iter().all(|x| x.is_finite()) && spectrum.tail_rms_sq.is_finite() {
+        Ok(spectrum)
+    } else {
+        Err(Error::NonFinite("periodic current spectrum (A)".into()))
+    }
+}
+
+/// Inductor losses from a periodic current waveform, with the operating point the Steinmetz
+/// fit range is checked at.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InductorWaveformLosses {
+    /// Core and winding losses in W.
+    pub losses: InductorLosses,
+    /// Fundamental frequency f_0 = 1/T of the waveform in Hz.
+    pub f_0: f64,
+    /// Peak flux density B̂ = (B_max − B_min)/2 in T (AC part; DC bias not modelled).
+    pub b_peak: f64,
+    /// RMS inductor current in A (exact for the piecewise-linear waveform).
+    pub i_rms: f64,
+    /// Fit-range warnings (empty without a fit range or inside it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<LossWarning>,
+}
+
+impl InductorParams {
+    /// Inductor losses in W of one period of a simulated inductor current: times `t` in s and
+    /// currents `i` in A as for [`periodic_current_spectrum`], inductance `l` in H (finite,
+    /// > 0), winding temperature `t_winding` in °C, `n_harmonics` (≥ 1) listed harmonics.
+    ///
+    /// - Winding: [`super::WindingResistance::loss`] of [`periodic_current_spectrum`]; the
+    ///   Parseval tail above harmonic N is charged at F_R((N+1)·f_0), so with F_R ≡ 1 the loss
+    ///   is `I_rms²·R_dc(T)` exactly for every N.
+    /// - Core: iGSE ([`super::SteinmetzParams::p_v_piecewise_linear`], Venkatachalam 2002,
+    ///   eq. (13)) of `B(t) = L·i(t)/(N·A_e)` (linear inductor, λ = L·i = N·A_e·B) on the
+    ///   corner points of the current, times V_e. DC bias is not modelled. The inductor
+    ///   current is continuous, so the core loss assumes no jumps: at a repeated time point
+    ///   only the right limit is used (a jump, or an end value ≠ start value, is closed by a
+    ///   linear segment instead of the infinite dB/dt the iGSE would give it).
+    /// - Warnings: [`SteinmetzFitRange::check`] at f_0, B̂ and `t_winding` when `fit` is given.
+    ///
+    /// For a CCM buck the triangular current gives the analytic
+    /// [`crate::topology::BuckOperatingPoint::inductor_losses`]; in DCM the zero-current
+    /// interval changes both parts.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for invalid parameters, waveform, `l`, `fit` or
+    /// temperature; [`Error::NonFinite`] on overflow.
+    pub fn losses_from_current_waveform(
+        &self,
+        l: f64,
+        t: &[f64],
+        i: &[f64],
+        t_winding: f64,
+        n_harmonics: usize,
+        fit: Option<&SteinmetzFitRange>,
+    ) -> Result<InductorWaveformLosses> {
+        self.prepare_waveform(l, t, i, n_harmonics)?
+            .at(self, t_winding, fit)
+    }
+
+    /// [`Self::losses_from_current_waveform`] with the winding temperature from one thermal
+    /// resistance `r_th` in K/W (finite, ≥ 0) to a reference node at `t_ref` in °C:
+    /// `T_L = T_ref + R_th·(P_core + P_winding(T_L))` (lumped inductor, core loss independent
+    /// of temperature), solved by [`crate::coupling::solve_junction_temperature`] (tolerance
+    /// 1e-6 K, at most 500 iterations), like
+    /// [`crate::topology::BuckOperatingPoint::inductor_losses_coupled`]. The fit range is
+    /// checked at the final winding temperature.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::losses_from_current_waveform`]; [`Error::InvalidParameter`] for an invalid
+    /// `r_th` or `t_ref`, [`Error::NoConvergence`] for thermal runaway.
+    #[allow(clippy::too_many_arguments)]
+    pub fn losses_from_current_waveform_coupled(
+        &self,
+        l: f64,
+        t: &[f64],
+        i: &[f64],
+        r_th: f64,
+        t_ref: f64,
+        n_harmonics: usize,
+        fit: Option<&SteinmetzFitRange>,
+    ) -> Result<InductorWaveformThermalResult> {
+        use crate::coupling::{check_thermal_inputs, solve_junction_temperature};
+        check_thermal_inputs(r_th, t_ref)?;
+        let prep = self.prepare_waveform(l, t, i, n_harmonics)?;
+        prep.at(self, t_ref, None)?;
+        let res = solve_junction_temperature(
+            |tw| {
+                prep.at(self, tw, None)
+                    .map(|x| x.losses.total())
+                    .unwrap_or(f64::NAN)
+            },
+            r_th,
+            t_ref,
+            1e-6,
+            500,
+        )?;
+        Ok(InductorWaveformThermalResult {
+            losses: prep.at(self, res.t_j, fit)?,
+            t_winding: res.t_j,
+            iterations: res.iterations,
+        })
+    }
+
+    fn prepare_waveform(
+        &self,
+        l: f64,
+        t: &[f64],
+        i: &[f64],
+        n_harmonics: usize,
+    ) -> Result<PreparedWaveform> {
+        self.validate()?;
+        if !(l.is_finite() && l > 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "inductance l = {l} H must be finite and > 0"
+            )));
+        }
+        let spectrum = periodic_current_spectrum(t, i, n_harmonics)?;
+        let c = Corners::new(t, i)?;
+        let period = c.period();
+        let scale = l / (f64::from(self.turns) * self.a_e);
+        let n = c.segments();
+        let b: Vec<f64> = c.right[..n].iter().map(|&x| scale * x).collect();
+        let p_core = self
+            .core
+            .core_loss_piecewise_linear(period, &c.t[..n], &b, self.v_e)?
+            .p;
+        let b_max = b.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let b_min = b.iter().copied().fold(f64::INFINITY, f64::min);
+        let b_peak = 0.5 * (b_max - b_min);
+        if !b_peak.is_finite() {
+            return Err(Error::NonFinite("flux density (T)".into()));
+        }
+        Ok(PreparedWaveform {
+            spectrum,
+            p_core,
+            b_peak,
+        })
+    }
+}
+
+/// Temperature-independent part of a waveform loss evaluation.
+struct PreparedWaveform {
+    spectrum: CurrentSpectrum,
+    p_core: f64,
+    b_peak: f64,
+}
+
+impl PreparedWaveform {
+    fn at(
+        &self,
+        p: &InductorParams,
+        t_winding: f64,
+        fit: Option<&SteinmetzFitRange>,
+    ) -> Result<InductorWaveformLosses> {
+        let w = p.winding.loss(&self.spectrum, t_winding)?;
+        let f_0 = self.spectrum.f_0;
+        let warnings = match fit {
+            Some(r) => r.check(f_0, self.b_peak, t_winding)?,
+            None => Vec::new(),
+        };
+        Ok(InductorWaveformLosses {
+            losses: InductorLosses {
+                p_core: self.p_core,
+                p_winding: w.p,
+                p_winding_extrapolated: w.p_extrapolated,
+                winding_extrapolated: w.extrapolated,
+            },
+            f_0,
+            b_peak: self.b_peak,
+            i_rms: self.spectrum.i_rms_total(),
+            warnings,
+        })
+    }
+}
+
+/// Result of [`InductorParams::losses_from_current_waveform_coupled`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InductorWaveformThermalResult {
+    /// Losses in W (and warnings) at the winding temperature `t_winding`.
+    pub losses: InductorWaveformLosses,
+    /// Inductor (winding) temperature in °C.
+    pub t_winding: f64,
+    /// Number of fixed-point iterations.
+    pub iterations: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn square_wave_with_jumps_closed_form() {
+        // ±1 A square wave, duty 0.5: c_k peak 4/(πk) for odd k (Fourier series of a square).
+        let t = [0.0, 0.5, 0.5, 1.0];
+        let i = [1.0, 1.0, -1.0, -1.0];
+        let s = periodic_current_spectrum(&t, &i, 5).unwrap();
+        assert!(s.i_dc.abs() < 1e-15);
+        for k in [1usize, 3, 5] {
+            let want = 4.0 / (PI * k as f64) / std::f64::consts::SQRT_2;
+            assert!(((s.i_rms[k - 1] - want) / want).abs() < 1e-12, "{k}");
+        }
+        assert!(s.i_rms[1] < 1e-14);
+        assert!((s.i_rms_total() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn invalid_waveforms() {
+        assert!(periodic_current_spectrum(&[0.0], &[1.0], 1).is_err());
+        assert!(periodic_current_spectrum(&[0.0, 0.0], &[1.0, 2.0], 1).is_err());
+        assert!(periodic_current_spectrum(&[1.0, 0.0], &[1.0, 2.0], 1).is_err());
+        assert!(periodic_current_spectrum(&[0.0, 1.0], &[1.0, f64::NAN], 1).is_err());
+        assert!(periodic_current_spectrum(&[0.0, 1.0], &[1.0, 1.0], 0).is_err());
+    }
+}
