@@ -47,16 +47,23 @@ pub enum TemplateDevice {
     /// Bidirectional resistive switch with on-state resistance `r_on` in Ω (finite, ≥ 0; 0 is
     /// ideal). Loss: conduction r_on·∫i² dt / T only, no switching energy. No antiparallel
     /// diode, so it needs t_dead = 0.
-    Resistive { r_on: f64 },
+    Resistive {
+        /// On-state resistance in Ω.
+        r_on: f64,
+    },
     /// MOSFET (bidirectional channel, R_DS(on)(T_j)), switching energies scaled linearly like
     /// [`MosfetParams::switching_loss`], optional body diode (needed for dead time).
     Mosfet {
+        /// Channel: R_DS(on)(T_j) and switching energies.
         params: MosfetParams,
+        /// Body diode (V_F0(T_j) + r_F(T_j)·i, recovery energy), `None` for none.
         body_diode: Option<DiodeParams>,
     },
     /// IGBT ([`ElementKind::Igbt`], forward only) with antiparallel freewheeling diode.
     Igbt {
+        /// IGBT: V_CE0(T_j) + r_CE(T_j)·i and E_on/E_off.
         igbt: IgbtParams,
+        /// Antiparallel freewheeling diode.
         diode: DiodeParams,
     },
     /// Diode only, no gate (buck low side: asynchronous buck, which can enter DCM).

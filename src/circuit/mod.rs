@@ -108,9 +108,13 @@ pub enum ElementKind {
     /// turns it off. Reverse current needs an antiparallel [`ElementKind::Diode`]. Only
     /// [`Circuit::switching_transient`] simulates it.
     Igbt {
+        /// On-state slope resistance r_on in Ω.
         r_on: f64,
+        /// Off-state resistance r_off in Ω.
         r_off: f64,
+        /// On-state threshold voltage V_CE0 in V.
         v_ce0: f64,
+        /// Gate signal.
         gate: Pwm,
     },
 }
