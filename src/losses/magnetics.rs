@@ -341,8 +341,10 @@ impl DowellWinding {
 /// layers and normalised conductor thickness `delta` = h/δ (Dowell 1966, eq. (16)).
 ///
 /// Evaluated without cancellation: `cosh 2Δ − cos 2Δ = 2·(sinh²Δ + sin²Δ)`, and for Δ < 1 the
-/// numerator of φ2 by its series `sinh Δ − sin Δ = 2·Σ_{n≥0} Δ^(4n+3)/(4n+3)!`. For Δ > 20 the
-/// hyperbolic ratios equal 1 to machine precision (φ1 = φ2 = Δ). F_R → 1 for Δ → 0.
+/// numerator of φ2 by its series `sinh Δ − sin Δ = 2·Σ_{n≥0} Δ^(4n+3)/(4n+3)!`. For Δ > 40 the
+/// hyperbolic ratios equal 1 to machine precision (φ1 = φ2 = Δ): the ratio of φ2 differs from 1
+/// by about 2·√2·e^(−Δ) (1e-17 at Δ = 40, but 6e-9 at Δ = 20), the ratio of φ1 by about
+/// 2·e^(−2Δ). F_R → 1 for Δ → 0.
 ///
 /// # Errors
 ///
@@ -364,7 +366,7 @@ fn dowell_phi(d: f64) -> (f64, f64) {
     if d == 0.0 {
         return (1.0, 0.0);
     }
-    if d > 20.0 {
+    if d > 40.0 {
         return (d, d);
     }
     let (sh, s) = (d.sinh(), d.sin());

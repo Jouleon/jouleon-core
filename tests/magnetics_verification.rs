@@ -107,7 +107,7 @@ fn dowell_direct(m: f64, d: f64) -> f64 {
 #[test]
 fn dowell_matches_phi1_phi2_formula() {
     for m in [1u32, 2, 5, 10] {
-        for d in [0.3, 0.8, 1.0, 1.5, 2.0, 5.0, 12.0] {
+        for d in [0.3, 0.8, 1.0, 1.5, 2.0, 5.0, 12.0, 20.5, 25.0, 39.0] {
             let got = dowell_factor(m, d).unwrap();
             let expected = dowell_direct(f64::from(m), d);
             assert!(
@@ -274,4 +274,43 @@ fn buck_core_loss_closed_form() {
         l.p_core,
         p_v * 3e-6
     );
+}
+
+/// Inductor temperature fixed point with the copper TC, F_R ≡ 1: P_w(T) = A·(1 + α_T·(T − 20 °C))
+/// with A = (I_out² + ΔI²/12)·R_dc,20 is affine in T, so T_L = T_ref + R_th·(P_core + P_w(T_L))
+/// has the closed form T_L = (T_ref + R_th·(P_core + A·(1 − 20·α_T))) / (1 − R_th·A·α_T).
+/// P_core from the closed-form triangle iGSE at α = 2 (as `buck_core_loss_closed_form`).
+/// Tolerance abs 1e-5 K: the iteration stops at an increment below 1e-6 K and contracts with
+/// q = R_th·A·α_T ≈ 0.063, so the remaining error is ≤ 1e-6·q/(1 − q) K, plus rounding.
+#[test]
+fn inductor_temperature_fixed_point_closed_form() {
+    let op = BuckOperatingPoint {
+        v_in: 48.0,
+        v_out: 12.0,
+        i_out: 20.0,
+        i_ripple: 6.0,
+        f_sw: 200e3,
+    };
+    // V_e = 3 mm³ keeps P_core ≈ 0.7 W (the shared helper's 3 cm³ would give 677 W).
+    let ind = InductorParams {
+        v_e: 3e-9,
+        ..inductor(AcResistanceFactor::None, 2.0)
+    };
+    let (k, beta, d, f): (f64, f64, f64, f64) = (4.0, 2.5, 0.25, 200e3);
+    let db = 36.0 * d / (f * 8.0 * 40e-6);
+    let k_i = k / (2.0 * PI * 2f64.powf(beta - 2.0) * PI);
+    let p_core = k_i * db.powf(beta) * f * f * (1.0 / d + 1.0 / (1.0 - d)) * 3e-9;
+    let a = (400.0 + 36.0 / 12.0) * 4e-3;
+    let (r_th, t_ref) = (10.0, 45.0);
+    let t_l =
+        (t_ref + r_th * (p_core + a * (1.0 - 20.0 * COPPER_TC))) / (1.0 - r_th * a * COPPER_TC);
+    let r = op.inductor_losses_coupled(&ind, r_th, t_ref).unwrap();
+    assert!((r.t_winding - t_l).abs() < 1e-5, "{} vs {t_l}", r.t_winding);
+    let p_w = a * (1.0 + COPPER_TC * (t_l - 20.0));
+    assert!(
+        rel(r.losses.p_winding, p_w) < 1e-6,
+        "{} vs {p_w}",
+        r.losses.p_winding
+    );
+    assert!(rel(r.losses.p_core, p_core) < 1e-12);
 }
