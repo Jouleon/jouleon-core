@@ -11,7 +11,8 @@
 //!   thermal networks today and is the seed of the MNA solver for electrical circuits.
 //! - [`thermal`]: Foster and Cauer thermal models (Z_th, Foster ↔ Cauer conversion) and
 //!   steady-state thermal networks (several devices on a shared heat sink).
-//! - [`losses`]: conduction and switching loss models for MOSFETs.
+//! - [`losses`]: conduction and switching loss models for MOSFETs and IGBTs, and inductor
+//!   losses (iGSE core loss, winding loss with R_ac(f) and Dowell).
 //! - [`topology`]: analytic operating-point calculations (buck converter).
 //! - [`coupling`]: electro-thermal fixed-point iteration (losses ↔ junction temperature),
 //!   for one device or several devices in one thermal network.
