@@ -959,9 +959,33 @@ impl BuckOperatingPoint {
         }
     }
 
+    /// Validity warnings of the analytic CCM model itself: a
+    /// [`LossWarning::BuckDiscontinuousConduction`] when `i_ripple/2 > i_out` (A), i.e. the
+    /// triangular inductor current has its valley `I_out − ΔI/2` below zero (CCM/DCM boundary
+    /// `ΔI = 2·I_out`, Erickson & Maksimović, 3rd ed., §5.1). Applies equally to points from
+    /// [`Self::from_inductance`] and [`Self::from_ripple_or_inductance`]. Empty at and below
+    /// the boundary.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point ([`Self::validate`]).
+    pub fn model_warnings(&self) -> Result<Vec<LossWarning>> {
+        self.validate()?;
+        let half_ripple = 0.5 * self.i_ripple;
+        Ok(if half_ripple > self.i_out {
+            vec![LossWarning::BuckDiscontinuousConduction {
+                i_out: self.i_out,
+                half_ripple,
+            }]
+        } else {
+            Vec::new()
+        })
+    }
+
     /// Steinmetz fit-range warnings ([`SteinmetzFitRange::check`]) of the buck inductor at
     /// f = f_sw in Hz, B̂ = ΔB/2 in T ([`Self::inductor_flux_swing`]; DC bias not modelled)
-    /// and core temperature `t_core` in °C.
+    /// and core temperature `t_core` in °C (the inductor is one lumped thermal node, so pass
+    /// the winding temperature).
     ///
     /// # Errors
     ///
@@ -980,7 +1004,9 @@ impl BuckOperatingPoint {
     /// high side, low side, in °C) plus inductor core and winding loss
     /// ([`Self::inductor_losses`] at `t_winding` in °C), summed by [`LossTotal::new`], with the
     /// fit-range warnings of [`Self::inductor_fit_warnings`] (at `t_winding`) when `fit` is
-    /// given. The values are returned also when a warning is present.
+    /// given (core temperature = winding temperature `t_winding`, one lumped node), and the
+    /// model warnings of [`Self::model_warnings`] (DCM). The values are returned also when a
+    /// warning is present.
     ///
     /// # Errors
     ///
@@ -996,10 +1022,10 @@ impl BuckOperatingPoint {
     ) -> Result<BuckTotalLosses> {
         let devices = self.losses(hs, ls, t_j)?;
         let l = self.inductor_losses(inductor, t_winding)?;
-        let warnings = match fit {
-            Some(r) => self.inductor_fit_warnings(inductor, r, t_winding)?,
-            None => Vec::new(),
-        };
+        let mut warnings = self.model_warnings()?;
+        if let Some(r) = fit {
+            warnings.extend(self.inductor_fit_warnings(inductor, r, t_winding)?);
+        }
         Ok(BuckTotalLosses {
             devices,
             inductor: l,

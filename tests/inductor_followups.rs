@@ -141,8 +141,9 @@ fn fit_range_warning_just_outside_absent_inside() {
     ] {
         let w = op.inductor_fit_warnings(&ind, &range, 100.0).unwrap();
         assert_eq!(w.len(), 1, "{quantity:?}");
-        let LossWarning::OutsideSteinmetzFitRange { quantity: q, .. } = w[0];
-        assert_eq!(q, quantity);
+        assert!(
+            matches!(w[0], LossWarning::OutsideSteinmetzFitRange { quantity: q, .. } if q == quantity)
+        );
         let t = op
             .losses_with_inductor(&fet, &fet, (25.0, 25.0), &ind, Some(&range), 100.0)
             .unwrap();
@@ -343,4 +344,37 @@ fn mode3_dcm_inductor_losses_differ_from_ccm_model() {
         "analytic {ana:?} vs simulated {:?}",
         sim.losses
     );
+}
+
+/// CCM/DCM boundary of the analytic buck model: ΔI = 2·I_out. With 48 V → 12 V, 10 µH,
+/// 200 kHz the ripple is ΔI = 4.5 A (closed form above), so the boundary is I_out = 2.25 A:
+/// no warning at 2.25 A, a DCM warning just below (2.2 A) with ΔI/2 = 2.25 A.
+#[test]
+fn dcm_warning_at_ccm_boundary() {
+    let at = BuckOperatingPoint::from_inductance(48.0, 12.0, 2.25, 10e-6, 200e3).unwrap();
+    assert!(at.model_warnings().unwrap().is_empty());
+    let below = BuckOperatingPoint::from_inductance(48.0, 12.0, 2.2, 10e-6, 200e3).unwrap();
+    let w = below.model_warnings().unwrap();
+    assert_eq!(w.len(), 1);
+    match w[0] {
+        LossWarning::BuckDiscontinuousConduction { i_out, half_ripple } => {
+            assert_eq!(i_out, 2.2);
+            assert_rel("ΔI/2", half_ripple, 2.25, 1e-12);
+        }
+        other => panic!("unexpected warning {other:?}"),
+    }
+    let fet = MosfetParams {
+        r_ds_on_25: 0.01,
+        r_ds_on_tc: 0.0,
+        e_on_ref: 0.0,
+        e_off_ref: 0.0,
+        i_ref: 1.0,
+        v_ref: 1.0,
+    };
+    let ind = inductor(quadratic_core(), AcResistanceFactor::None);
+    let t = below
+        .losses_with_inductor(&fet, &fet, (25.0, 25.0), &ind, None, 20.0)
+        .unwrap();
+    assert_eq!(t.total.warnings, w);
+    assert!(t.total.total > 0.0);
 }

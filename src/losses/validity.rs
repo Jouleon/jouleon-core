@@ -30,10 +30,12 @@ pub struct SteinmetzFitRange {
     /// Highest fitted peak flux density B̂ in T (≥ 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub b_peak_max: Option<f64>,
-    /// Lowest fitted core temperature in °C (> −273.15).
+    /// Lowest fitted core temperature in °C (> −273.15); compared with the winding
+    /// temperature of the lumped inductor node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t_min: Option<f64>,
-    /// Highest fitted core temperature in °C (> −273.15).
+    /// Highest fitted core temperature in °C (> −273.15); compared with the winding
+    /// temperature of the lumped inductor node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t_max: Option<f64>,
 }
@@ -45,7 +47,8 @@ pub enum FitQuantity {
     Frequency,
     /// Peak flux density B̂ in T (half the peak-to-peak swing; DC bias not modelled).
     FluxDensityPeak,
-    /// Core temperature in °C.
+    /// Core temperature in °C. The inductor is one lumped thermal node, so this is the
+    /// winding temperature of the loss model (`t_winding`).
     Temperature,
 }
 
@@ -62,6 +65,12 @@ pub enum LossWarning {
         min: Option<f64>,
         max: Option<f64>,
     },
+    /// The analytic CCM buck model ([`crate::topology::BuckOperatingPoint`]) was used at a
+    /// point with `half_ripple = ΔI/2 > i_out` (both in A): the triangular current reaches
+    /// below zero. A synchronous buck then runs in forced CCM (negative valley), which the
+    /// model covers; an asynchronous (diode) buck enters DCM, which it does not (use the
+    /// simulated current of mode 2/3 instead).
+    BuckDiscontinuousConduction { i_out: f64, half_ripple: f64 },
 }
 
 impl SteinmetzFitRange {
@@ -94,7 +103,8 @@ impl SteinmetzFitRange {
     }
 
     /// Warnings for the operating point frequency `f` in Hz, peak flux density `b_peak` in T
-    /// and core temperature `t` in °C (all finite): one [`LossWarning`] per quantity below its
+    /// and core temperature `t` in °C (all finite; the winding temperature of the lumped
+    /// inductor node): one [`LossWarning`] per quantity below its
     /// `min` or above its `max` (bounds inclusive); empty inside the range.
     ///
     /// # Errors
