@@ -263,6 +263,34 @@ impl SteinmetzParams {
     ) -> Result<CoreLoss> {
         CoreLoss::new(self.p_v_piecewise_linear(period, t, b)?, v_e)
     }
+
+    /// Core loss in W of one closed period of a piecewise-linear flux given with its closing
+    /// point: corner times `t` in s (strictly increasing, at least 3 points) and flux densities
+    /// `b` in T with `b[last] = b[0]`; the period is `t[last] − t[0]`. The closing point is
+    /// dropped and the rest evaluated by [`Self::core_loss_piecewise_linear`] with effective
+    /// volume `v_e` in m³ (finite, ≥ 0).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for different lengths, fewer than 3 points or an open
+    /// period (`b[last] ≠ b[0]`); otherwise as [`Self::core_loss_piecewise_linear`].
+    pub fn core_loss_closed_period(&self, t: &[f64], b: &[f64], v_e: f64) -> Result<CoreLoss> {
+        if t.len() != b.len() || t.len() < 3 {
+            return Err(Error::InvalidParameter(format!(
+                "closed piecewise-linear flux needs t and b of equal length ≥ 3, got {} and {}",
+                t.len(),
+                b.len()
+            )));
+        }
+        let n = t.len() - 1;
+        if b[n] != b[0] {
+            return Err(Error::InvalidParameter(format!(
+                "piecewise-linear flux period must be closed: b[last] = {} T ≠ b[0] = {} T",
+                b[n], b[0]
+            )));
+        }
+        self.core_loss_piecewise_linear(t[n] - t[0], &t[..n], &b[..n], v_e)
+    }
 }
 
 /// Core loss of a magnetic core: density and total.
@@ -690,8 +718,8 @@ impl WindingResistance {
     }
 
     /// Winding of a conductor with DC resistance per length `r_dc_20_per_m` in Ω/m at 20 °C
-    /// (finite, ≥ 0; e.g. R'_dc of a 2D field solution) and length `length` in m (finite,
-    /// > 0): `R_dc,20 = R'_dc,20 · l` (uniform cross-section along the length, end effects
+    /// (finite, ≥ 0; e.g. R'_dc of a 2D field solution) and length `length` in m (finite and
+    /// above 0): `R_dc,20 = R'_dc,20 · l` (uniform cross-section along the length, end effects
     /// neglected as in a 2D model).
     ///
     /// # Errors
@@ -1105,6 +1133,16 @@ mod tests {
             .core_loss_piecewise_linear(1e-3, &[0.0, 0.5e-3], &[-0.05, 0.05], v_e)
             .unwrap();
         assert!(rel(c.p, want * v_e) < 1e-13);
+        let c = s
+            .core_loss_closed_period(&[2e-3, 2.5e-3, 3e-3], &[-0.05, 0.05, -0.05], v_e)
+            .unwrap();
+        assert!(rel(c.p, want * v_e) < 1e-12);
+        assert!(s
+            .core_loss_closed_period(&[0.0, 1e-3, 2e-3], &[0.0, 0.1, 0.05], v_e)
+            .is_err());
+        assert!(s
+            .core_loss_closed_period(&[0.0, 1e-3], &[0.0, 0.0], v_e)
+            .is_err());
         // Ranges.
         assert!(s.p_v_triangle(f, db, 0.0).is_err());
         assert!(s.p_v_triangle(f, db, 1.0).is_err());
