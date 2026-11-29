@@ -640,6 +640,8 @@ impl BuckOperatingPoint {
     /// It depends only on the voltages, not on `i_ripple`; the two agree for an inductance
     /// `L = (V_in − V_out)·D/(f_sw·ΔI)`.
     ///
+    /// Valid in continuous conduction mode (`i_ripple/2 ≤ i_out`), like the mode-1 buck model.
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidParameter`] for an invalid operating point, `turns = 0` or an invalid
@@ -668,6 +670,8 @@ impl BuckOperatingPoint {
     ///   [`Self::inductor_current_spectrum`] with N chosen so that the remainder bound is at
     ///   most 1e-6 of the ripple mean square (N ≤ 10 000); the remainder itself is charged at
     ///   F_R((N+1)·f_sw), so with F_R ≡ 1 the loss is `(I_out² + ΔI²/12)·R_dc(T)`.
+    ///
+    /// Assumes continuous conduction mode (triangular inductor current, `i_ripple/2 ≤ i_out`).
     ///
     /// # Errors
     ///
