@@ -1,0 +1,172 @@
+//! Dense LU factorisation with partial (row) pivoting.
+//!
+//! Algorithm: Doolittle elimination with partial pivoting, P·A = L·U (Golub & Van Loan,
+//! *Matrix Computations*, 4th ed., Alg. 3.4.1). The factors are kept so that several right-hand
+//! sides can be solved with one factorisation (transient steps with unchanged step size and
+//! topology).
+//!
+//! MNA entries mix units (S, dimensionless ±1 couplings, Ω for inductor companions), so the
+//! matrix is first equilibrated: D_r·A·D_c with row scales D_r = 1/max_j|a_ij| and then column
+//! scales D_c = 1/max_i|(D_r·A)_ij| (Golub & Van Loan, §3.5.2). The scales are rounded to powers
+//! of two, so scaling adds no round-off. The singularity test then compares each pivot with
+//! `n · ε` times the largest scaled entry (≤ 2), which no longer depends on the units.
+
+use crate::{Error, Result};
+
+/// LU factors of a square matrix (dimensionless storage; units are those of the system).
+#[derive(Debug, Clone)]
+pub(crate) struct Lu {
+    n: usize,
+    /// Row-major packed L (unit diagonal, below) and U (on and above the diagonal).
+    lu: Vec<f64>,
+    /// Row permutation: row `k` of P·A is row `perm[k]` of A.
+    perm: Vec<usize>,
+    /// Row scales D_r (powers of two).
+    row_scale: Vec<f64>,
+    /// Column scales D_c (powers of two).
+    col_scale: Vec<f64>,
+}
+
+/// 1/m rounded to a power of two (m > 0, finite).
+fn inv_pow2(m: f64) -> f64 {
+    2f64.powi(-(m.log2().round() as i32))
+}
+
+impl Lu {
+    /// Factorises the row-major `n × n` matrix `a`.
+    ///
+    /// Returns [`Error::NonFinite`] for a non-finite entry and [`Error::SingularMatrix`] for a
+    /// zero row or column, or when a pivot of the equilibrated matrix is below
+    /// `n · ε · max|scaled a_ij|` (ε = machine epsilon).
+    pub(crate) fn factor(mut a: Vec<f64>, n: usize) -> Result<Self> {
+        debug_assert_eq!(a.len(), n * n);
+        if a.iter().any(|v| !v.is_finite()) {
+            return Err(Error::NonFinite("MNA matrix entry".into()));
+        }
+        let max_abs = |it: &mut dyn Iterator<Item = f64>| it.fold(0.0_f64, |m, v| m.max(v.abs()));
+        let mut row_scale = Vec::with_capacity(n);
+        for i in 0..n {
+            let m = max_abs(&mut a[i * n..(i + 1) * n].iter().copied());
+            if m == 0.0 {
+                return Err(Error::SingularMatrix);
+            }
+            let r = inv_pow2(m);
+            a[i * n..(i + 1) * n].iter_mut().for_each(|v| *v *= r);
+            row_scale.push(r);
+        }
+        let mut col_scale = Vec::with_capacity(n);
+        for j in 0..n {
+            let m = max_abs(&mut (0..n).map(|i| a[i * n + j]));
+            if m == 0.0 {
+                return Err(Error::SingularMatrix);
+            }
+            let c = inv_pow2(m);
+            (0..n).for_each(|i| a[i * n + j] *= c);
+            col_scale.push(c);
+        }
+        let scale = max_abs(&mut a.iter().copied());
+        let tol = scale * f64::EPSILON * n as f64;
+        let mut perm: Vec<usize> = (0..n).collect();
+        for k in 0..n {
+            // Pivot: largest |a_ik| for i >= k; the first one wins on ties (deterministic).
+            let mut p = k;
+            for i in k + 1..n {
+                if a[i * n + k].abs() > a[p * n + k].abs() {
+                    p = i;
+                }
+            }
+            if a[p * n + k].abs() <= tol {
+                return Err(Error::SingularMatrix);
+            }
+            if p != k {
+                for j in 0..n {
+                    a.swap(k * n + j, p * n + j);
+                }
+                perm.swap(k, p);
+            }
+            let pivot = a[k * n + k];
+            for i in k + 1..n {
+                let m = a[i * n + k] / pivot;
+                a[i * n + k] = m;
+                if m != 0.0 {
+                    for j in k + 1..n {
+                        a[i * n + j] -= m * a[k * n + j];
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            n,
+            lu: a,
+            perm,
+            row_scale,
+            col_scale,
+        })
+    }
+
+    /// Solves A·x = b with the stored factors. Non-finite results give [`Error::NonFinite`].
+    pub(crate) fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
+        let n = self.n;
+        // D_r·A·D_c·y = D_r·b, x = D_c·y.
+        let mut x: Vec<f64> = self
+            .perm
+            .iter()
+            .map(|&p| b[p] * self.row_scale[p])
+            .collect();
+        for i in 0..n {
+            let s: f64 = (0..i).map(|j| self.lu[i * n + j] * x[j]).sum();
+            x[i] -= s;
+        }
+        for i in (0..n).rev() {
+            let s: f64 = (i + 1..n).map(|j| self.lu[i * n + j] * x[j]).sum();
+            x[i] = (x[i] - s) / self.lu[i * n + i];
+        }
+        x.iter_mut().zip(&self.col_scale).for_each(|(v, c)| *v *= c);
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(Error::NonFinite("MNA solution".into()));
+        }
+        Ok(x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solves_with_pivoting() {
+        // [0 1; 2 3] x = [1; 8] -> x = [2.5, 1] (needs a row swap).
+        let lu = Lu::factor(vec![0.0, 1.0, 2.0, 3.0], 2).unwrap();
+        assert_eq!(lu.solve(&[1.0, 8.0]).unwrap(), vec![2.5, 1.0]);
+        // Factor reuse with a second right-hand side: [1; 2] -> x = [-0.5, 1].
+        assert_eq!(lu.solve(&[1.0, 2.0]).unwrap(), vec![-0.5, 1.0]);
+    }
+
+    #[test]
+    fn badly_scaled_but_regular() {
+        // diag(1e-7, 2e9) with a unit coupling: [1e-7 0; 1 -2e9] x = [1e-7; 1 - 2e9]
+        // -> x = [1, 1]. A global n·ε·max|a| test (8.9e-7) would reject the 1e-7 pivot.
+        let lu = Lu::factor(vec![1e-7, 0.0, 1.0, -2e9], 2).unwrap();
+        let x = lu.solve(&[1e-7, 1.0 - 2e9]).unwrap();
+        assert!(
+            (x[0] - 1.0).abs() < 1e-12 && (x[1] - 1.0).abs() < 1e-12,
+            "{x:?}"
+        );
+    }
+
+    #[test]
+    fn singular_and_non_finite() {
+        assert_eq!(
+            Lu::factor(vec![1.0, 0.0, 0.0, 0.0], 2).unwrap_err(),
+            Error::SingularMatrix
+        );
+        assert_eq!(
+            Lu::factor(vec![1.0, 2.0, 2.0, 4.0], 2).unwrap_err(),
+            Error::SingularMatrix
+        );
+        assert!(matches!(
+            Lu::factor(vec![f64::NAN, 0.0, 0.0, 1.0], 2),
+            Err(Error::NonFinite(_))
+        ));
+    }
+}
