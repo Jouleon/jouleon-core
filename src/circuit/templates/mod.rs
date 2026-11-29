@@ -35,7 +35,10 @@ use super::losses::{
 use super::shooting::{periodic_steady_state_observed, PeriodicOptions, PeriodicSolution};
 use super::{Circuit, Control, ElementKind, NodeId, Progress, Pwm, SwitchingResult};
 use crate::coupling::{solve_network_coupled, FixedPointOptions};
-use crate::losses::{DiodeParams, IgbtParams, MosfetParams};
+use crate::losses::{
+    DiodeParams, IgbtParams, InductorParams, InductorWaveformLosses, InductorWaveformThermalResult,
+    MosfetParams, SteinmetzFitRange,
+};
 use crate::thermal::ThermalNetwork;
 use crate::{Error, Result};
 
@@ -308,6 +311,10 @@ pub struct ElementPower {
     pub p: f64,
 }
 
+/// Harmonics listed by [`PeriodicResult::inductor_losses`] (the rest is the Parseval tail,
+/// charged at F_R of the next harmonic).
+pub const WAVEFORM_HARMONICS: usize = 1000;
+
 /// Result of [`simulate_periodic`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeriodicResult {
@@ -347,6 +354,69 @@ impl PeriodicResult {
         let n = self.template.circuit.node(name)?;
         let w = &self.solution.waveforms;
         Some(SignalStats::of(w, &w.voltage(n), self.solution.period))
+    }
+
+    /// Inductor losses in W from the simulated current of the inductor element `name`
+    /// (simulation modes 2/3): [`InductorParams::losses_from_current_waveform`] with the
+    /// element's inductance L (H), the steady-state period's time points and current, the
+    /// winding temperature `t_winding` in °C, [`WAVEFORM_HARMONICS`] listed harmonics and
+    /// the optional Steinmetz fit range.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] when `name` is not an inductor of the circuit; otherwise as
+    /// [`InductorParams::losses_from_current_waveform`].
+    pub fn inductor_losses(
+        &self,
+        name: &str,
+        inductor: &InductorParams,
+        t_winding: f64,
+        fit: Option<&SteinmetzFitRange>,
+    ) -> Result<InductorWaveformLosses> {
+        let (l, i) = self.inductor_waveform(name)?;
+        let t = &self.solution.waveforms.times;
+        inductor.losses_from_current_waveform(l, t, i, t_winding, WAVEFORM_HARMONICS, fit)
+    }
+
+    /// [`Self::inductor_losses`] with the winding temperature from `r_th` in K/W to `t_ref` in
+    /// °C: [`InductorParams::losses_from_current_waveform_coupled`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::inductor_losses`] and
+    /// [`InductorParams::losses_from_current_waveform_coupled`].
+    pub fn inductor_losses_coupled(
+        &self,
+        name: &str,
+        inductor: &InductorParams,
+        r_th: f64,
+        t_ref: f64,
+        fit: Option<&SteinmetzFitRange>,
+    ) -> Result<InductorWaveformThermalResult> {
+        let (l, i) = self.inductor_waveform(name)?;
+        let t = &self.solution.waveforms.times;
+        inductor.losses_from_current_waveform_coupled(l, t, i, r_th, t_ref, WAVEFORM_HARMONICS, fit)
+    }
+
+    /// Inductance (H) and current waveform (A) of the inductor element `name`.
+    fn inductor_waveform(&self, name: &str) -> Result<(f64, &[f64])> {
+        let c = &self.template.circuit;
+        let l = c
+            .elements
+            .iter()
+            .find_map(|e| match e.kind {
+                ElementKind::Inductor { l, .. } if e.name == name => Some(l),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                Error::InvalidParameter(format!("no inductor element called \"{name}\""))
+            })?;
+        let i = self
+            .solution
+            .waveforms
+            .current(c, name)
+            .ok_or_else(|| Error::InvalidParameter(format!("no element called \"{name}\"")))?;
+        Ok((l, i))
     }
 
     /// Average absorbed power (W) of the element called `name`.
