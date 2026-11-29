@@ -133,12 +133,12 @@ fn element(c: &Circuit, name: &str, diode: bool) -> Result<usize> {
         .position(|e| e.name == name)
         .ok_or_else(|| Error::InvalidParameter(format!("device element {name} not found")))?;
     let ok = match c.elements[j].kind {
-        ElementKind::Switch { .. } => !diode,
+        ElementKind::Switch { .. } | ElementKind::Igbt { .. } => !diode,
         ElementKind::Diode { .. } => diode,
         _ => false,
     };
     if !ok {
-        let want = if diode { "a diode" } else { "a switch" };
+        let want = if diode { "a diode" } else { "a switch or IGBT" };
         return Err(Error::InvalidParameter(format!("{name} must be {want}")));
     }
     Ok(j)
@@ -216,6 +216,7 @@ fn prepare(
             ElementKind::VoltageSource(_) | ElementKind::CurrentSource(_) => p_src -= p,
             ElementKind::Resistor { .. }
             | ElementKind::Switch { .. }
+            | ElementKind::Igbt { .. }
             | ElementKind::Diode { .. } => p_diss += p,
             ElementKind::Capacitor { c, .. } => {
                 e_a += 0.5 * c * res.value_at(&v, t_a).powi(2);

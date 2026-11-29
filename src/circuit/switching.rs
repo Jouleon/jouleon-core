@@ -53,24 +53,46 @@ pub const MAX_SWITCHING_STEPS: usize = 20_000_000;
 /// Maximum number of retakes to locate one diode sign change inside a step.
 pub const MAX_EVENT_REFINEMENTS: usize = 6;
 
-/// Pulse-width-modulated gate signal of a [`ElementKind::Switch`].
+/// Pulse-width-modulated gate signal of a [`ElementKind::Switch`] or [`ElementKind::Igbt`].
 ///
 /// Period T = 1/`f_sw`, period start t_p = `phase`·T + k·T. The reference signal is high for the
-/// first `duty`·T of each period. A normal switch is on during [t_p + `t_dead`, t_p + D·T), a
-/// `complementary` one during [t_p + D·T + `t_dead`, t_p + T): the dead time delays each turn-on
-/// edge, so two complementary switches with the same `Pwm` form a phase leg with dead time.
+/// first d_k·T of period k. A normal switch is on during [t_p + `t_dead`, t_p + d_k·T), a
+/// `complementary` one during [t_p + d_k·T + `t_dead`, t_p + T): the dead time delays each
+/// turn-on edge, so two complementary switches with the same `Pwm` form a phase leg with dead
+/// time. Without `sine` the duty is constant, d_k = `duty`; with `sine` it is regular-sampled
+/// sine PWM, d_k = `duty` + a·sin(2π·f_m·(t_p + T/2) + φ) ([`SineModulation`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pwm {
-    /// Switching frequency f_sw in Hz (finite, > 0).
+    /// Switching (carrier) frequency f_sw in Hz (finite, > 0).
     pub f_sw: f64,
-    /// Duty cycle D of the reference signal (dimensionless, 0 < D < 1).
+    /// Duty cycle D of the reference signal (dimensionless, 0 < D < 1); the mean duty with
+    /// `sine`.
     pub duty: f64,
     /// Start of the period as a fraction of T (dimensionless, 0 ≤ phase < 1).
     pub phase: f64,
-    /// Dead time in s (0, or in [1e-6·T, on-time)): delay of each turn-on edge.
+    /// Dead time in s (0, or in [1e-6·T, shortest on-time)): delay of each turn-on edge.
     pub t_dead: f64,
     /// Inverted (low-side) signal.
     pub complementary: bool,
+    /// Sinusoidal modulation of the duty cycle (sine PWM), `None` for a constant duty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sine: Option<SineModulation>,
+}
+
+/// Regular-sampled sinusoidal duty modulation of a [`Pwm`]: in the carrier period starting at
+/// t_p the duty is d = D + `amplitude`·sin(2π·`f_m`·(t_p + T/2) + `angle`), sampled at the
+/// period centre (symmetric regular sampling; Holmes & Lipo, *Pulse Width Modulation for Power
+/// Converters*, IEEE Press 2003, §3.6). The period average of the leg voltage then follows
+/// the sampled sine, so a phase leg with D = 1/2 and `amplitude` = m/2 gives the fundamental
+/// m·V_dc/2 of sine PWM in the linear range (f_sw ≫ f_m).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SineModulation {
+    /// Duty amplitude a (dimensionless, finite, ≥ 0, D ± a inside (0, 1)).
+    pub amplitude: f64,
+    /// Modulation (output) frequency f_m in Hz (finite, > 0).
+    pub f_m: f64,
+    /// Phase angle φ of the modulation in rad (finite).
+    pub angle: f64,
 }
 
 impl Pwm {
@@ -82,6 +104,21 @@ impl Pwm {
             phase: 0.0,
             t_dead: 0.0,
             complementary: false,
+            sine: None,
+        }
+    }
+
+    /// Sine PWM of a phase leg: carrier `f_sw` (Hz), modulation index `m` (dimensionless,
+    /// 0 ≤ m < 1), output frequency `f_out` (Hz) and phase `angle` (rad):
+    /// d_k = (1 + m·sin(2π·f_out·t_c + angle))/2 at the period centres t_c.
+    pub fn sine(f_sw: f64, m: f64, f_out: f64, angle: f64) -> Self {
+        Self {
+            sine: Some(SineModulation {
+                amplitude: 0.5 * m,
+                f_m: f_out,
+                angle,
+            }),
+            ..Self::new(f_sw, 0.5)
         }
     }
 
@@ -110,34 +147,65 @@ impl Pwm {
         if !(self.phase >= 0.0 && self.phase < 1.0) {
             return bad("phase must be in [0, 1)");
         }
+        let a = match &self.sine {
+            None => 0.0,
+            Some(s) => {
+                if !(s.f_m.is_finite() && s.f_m > 0.0 && s.angle.is_finite()) {
+                    return bad("sine: f_m must be finite and > 0 Hz, angle finite (rad)");
+                }
+                if !(s.amplitude.is_finite()
+                    && s.amplitude >= 0.0
+                    && self.duty - s.amplitude > 0.0
+                    && self.duty + s.amplitude < 1.0)
+                {
+                    return bad("sine.amplitude must be >= 0 with duty ± amplitude in (0, 1)");
+                }
+                s.amplitude
+            }
+        };
         let t = self.period();
         let on_time = if self.complementary {
-            (1.0 - self.duty) * t
+            (1.0 - self.duty - a) * t
         } else {
-            self.duty * t
+            (self.duty - a) * t
         };
         let td = self.t_dead;
         if !(td == 0.0 || (td >= 1e-6 * t && td < on_time)) {
-            return bad("t_dead must be 0 or in [1e-6·T, on-time) s");
+            return bad("t_dead must be 0 or in [1e-6·T, shortest on-time) s");
         }
         Ok(())
     }
 
-    /// (turn-on, turn-off) offsets in s within the period; the on-interval is cyclic.
-    fn offsets(&self) -> (f64, f64) {
+    /// Duty cycle (dimensionless) of the carrier period starting at `t_p` (s).
+    fn duty_at(&self, t_p: f64) -> f64 {
+        match &self.sine {
+            None => self.duty,
+            Some(s) => {
+                let t_c = t_p + 0.5 * self.period();
+                self.duty + s.amplitude * (std::f64::consts::TAU * s.f_m * t_c + s.angle).sin()
+            }
+        }
+    }
+
+    /// (turn-on, turn-off) offsets in s within the period starting at `t_p` (s); the
+    /// on-interval is cyclic (complementary: off at the next period start, offset 0).
+    fn offsets(&self, t_p: f64) -> (f64, f64) {
         let t = self.period();
+        let d = self.duty_at(t_p);
         if self.complementary {
-            (self.duty * t + self.t_dead, 0.0)
+            (d * t + self.t_dead, 0.0)
         } else {
-            (self.t_dead, self.duty * t)
+            (self.t_dead, d * t)
         }
     }
 
     /// Gate state at time `t` (s): true while on.
     pub fn is_on(&self, t: f64) -> bool {
         let period = self.period();
-        let rel = (t - self.phase * period).rem_euclid(period);
-        let (on, off) = self.offsets();
+        let k = ((t - self.phase * period) / period).floor();
+        let t_p = self.phase * period + k * period;
+        let rel = (t - t_p).clamp(0.0, period);
+        let (on, off) = self.offsets(t_p);
         if on < off {
             rel >= on && rel < off
         } else {
@@ -148,13 +216,14 @@ impl Pwm {
     /// The first gate edge strictly after `t` (s), more than 1e-9·T later.
     pub fn next_edge(&self, t: f64) -> f64 {
         let period = self.period();
-        let t_p = self.phase * period;
-        let (on, off) = self.offsets();
+        let t_0 = self.phase * period;
+        let k = ((t - t_0) / period).floor() - 1.0;
         let mut best = f64::INFINITY;
-        for o in [on, off] {
-            let k = ((t - t_p - o) / period).floor();
-            for dk in 0..3 {
-                let e = t_p + (k + dk as f64) * period + o;
+        for dk in 0..4 {
+            let t_p = t_0 + (k + dk as f64) * period;
+            let (on, off) = self.offsets(t_p);
+            for o in [on, off] {
+                let e = t_p + o;
                 if e > t + 1e-9 * period && e < best {
                     best = e;
                 }
@@ -424,10 +493,11 @@ impl Engine<'_> {
         Ok(sol)
     }
 
-    /// Settles the diode states at `t` (module docs). With `reset` all diodes start off.
+    /// Settles the diode and IGBT states at `t` (module docs). With `reset` all diodes and
+    /// IGBTs start off. An IGBT may only turn on while its gate is high.
     fn settle(&self, t: f64, x: &[f64], on: &mut [bool], reset: bool) -> Result<Sol> {
         let diodes: Vec<usize> = (0..on.len())
-            .filter(|&j| matches!(self.c.elements[j].kind, ElementKind::Diode { .. }))
+            .filter(|&j| self.forward_drop(j).is_some())
             .collect();
         if reset {
             diodes.iter().for_each(|&j| on[j] = false);
@@ -438,15 +508,12 @@ impl Engine<'_> {
             let (mut off_j, mut off_i) = (None, -self.abs_tol);
             let (mut on_j, mut on_v) = (None, self.abs_tol);
             for &j in &diodes {
-                let v_f0 = match self.c.elements[j].kind {
-                    ElementKind::Diode { v_f0, .. } => v_f0,
-                    _ => 0.0,
-                };
+                let v_f0 = self.forward_drop(j).unwrap_or(0.0);
                 if on[j] && sol.i[j] < off_i {
                     (off_j, off_i) = (Some(j), sol.i[j]);
                 }
                 let over = self.ev(&sol, j) - v_f0;
-                if !on[j] && over > on_v {
+                if !on[j] && over > on_v && self.gate_allows(t, j) {
                     (on_j, on_v) = (Some(j), over);
                 }
             }
@@ -460,25 +527,48 @@ impl Engine<'_> {
         })
     }
 
-    /// Diode sign-change indicator of element `j` in its current state: positive while the
-    /// state is consistent (on: i + abs_tol, off: v_f0 + abs_tol − v_ak).
-    fn indicator(&self, sol: &Sol, j: usize, on: bool) -> Option<f64> {
+    /// Forward drop (V) of a sign-switched element: `v_f0` of a diode, `v_ce0` of an IGBT;
+    /// `None` for other kinds.
+    fn forward_drop(&self, j: usize) -> Option<f64> {
         match self.c.elements[j].kind {
-            ElementKind::Diode { v_f0, .. } => Some(if on {
-                sol.i[j] + self.abs_tol
-            } else {
-                v_f0 + self.abs_tol - self.ev(sol, j)
-            }),
+            ElementKind::Diode { v_f0, .. } => Some(v_f0),
+            ElementKind::Igbt { v_ce0, .. } => Some(v_ce0),
             _ => None,
         }
     }
 
-    /// Earliest diode sign change in a step from `s0` to `s1`: (fraction of the step, element).
-    fn crossing(&self, s0: &Sol, s1: &Sol, on: &[bool]) -> Option<(f64, usize)> {
+    /// False for an IGBT whose gate is low on the step starting at `t` (s).
+    fn gate_allows(&self, t: f64, j: usize) -> bool {
+        match &self.c.elements[j].kind {
+            ElementKind::Igbt { gate, .. } => gate.is_on(t + 1e-7 * gate.period()),
+            _ => true,
+        }
+    }
+
+    /// Sign-change indicator of diode or IGBT `j` in its current state on the step starting
+    /// at `t` (s): positive while the state is consistent (on: i + abs_tol, off:
+    /// v_f0 + abs_tol − v_ak). `None` for other kinds and for an IGBT with its gate low.
+    fn indicator(&self, t: f64, sol: &Sol, j: usize, on: bool) -> Option<f64> {
+        let v_f0 = self.forward_drop(j)?;
+        if !on && !self.gate_allows(t, j) {
+            return None;
+        }
+        Some(if on {
+            sol.i[j] + self.abs_tol
+        } else {
+            v_f0 + self.abs_tol - self.ev(sol, j)
+        })
+    }
+
+    /// Earliest diode/IGBT sign change in a step from `s0` (at `t`, s) to `s1`: (fraction of
+    /// the step, element).
+    fn crossing(&self, t: f64, s0: &Sol, s1: &Sol, on: &[bool]) -> Option<(f64, usize)> {
         let mut best: Option<(f64, usize)> = None;
         for (j, &st) in on.iter().enumerate() {
-            let (Some(g0), Some(g1)) = (self.indicator(s0, j, st), self.indicator(s1, j, st))
-            else {
+            let (Some(g0), Some(g1)) = (
+                self.indicator(t, s0, j, st),
+                self.indicator(t, s1, j, st),
+            ) else {
                 continue;
             };
             if g1 < 0.0 {
@@ -491,10 +581,16 @@ impl Engine<'_> {
         best
     }
 
+    /// Switches follow their gate; an IGBT with its gate low turns off (with the gate high
+    /// [`Self::settle`] decides).
     fn set_gates(&self, t: f64, on: &mut [bool]) {
         for (j, e) in self.c.elements.iter().enumerate() {
-            if let ElementKind::Switch { gate, .. } = &e.kind {
-                on[j] = gate.is_on(t + 1e-7 * gate.period());
+            match &e.kind {
+                ElementKind::Switch { gate, .. } => on[j] = gate.is_on(t + 1e-7 * gate.period()),
+                ElementKind::Igbt { gate, .. } if !gate.is_on(t + 1e-7 * gate.period()) => {
+                    on[j] = false
+                }
+                _ => {}
             }
         }
     }
@@ -503,10 +599,7 @@ impl Engine<'_> {
         self.c
             .elements
             .iter()
-            .filter_map(|e| match &e.kind {
-                ElementKind::Switch { gate, .. } => Some(gate.next_edge(t)),
-                _ => None,
-            })
+            .filter_map(|e| e.gate().map(|g| g.next_edge(t)))
             .fold(f64::INFINITY, f64::min)
     }
 
@@ -735,7 +828,7 @@ impl Circuit {
             // Diode sign change inside the step: retake the step up to the crossing.
             let refinements = pending.map_or(0, |(_, n)| n);
             let mut flips: Vec<usize> = Vec::new();
-            if let Some((frac, j)) = eng.crossing(&sol, &new, &on) {
+            if let Some((frac, j)) = eng.crossing(t, &sol, &new, &on) {
                 let at_pending = pending.is_some_and(|(te, _)| te == t1);
                 if frac * ht <= 1e-9 * ht.max(opts.h_min) {
                     // Crossing at the step start: flip now, without a step.
@@ -767,7 +860,7 @@ impl Circuit {
             } else if pending.is_some_and(|(te, _)| te == t1) {
                 // Reached the located instant without a sign change: the indicator is within
                 // the interpolation error of 0, change the state here.
-                let d = eng.diode_nearest_zero(&new, &on);
+                let d = eng.diode_nearest_zero(t, &new, &on);
                 flips.extend(d);
             }
             if !flips.is_empty() && refinements >= MAX_EVENT_REFINEMENTS {
@@ -857,8 +950,9 @@ impl Engine<'_> {
         for (j, e) in self.c.elements.iter().enumerate() {
             let hs = self.state_of[j].map_or(&none, |k| &hist[k]);
             e.stamp_rhs(sys, self.map[j], t1, ht, method, hs);
-            // Right-hand side of an on-diode: v_f0 (stamp_switched, matrix done above).
-            if let (Some(br), ElementKind::Diode { v_f0, .. }) = (self.map[j], &e.kind) {
+            // Right-hand side of an on-diode or IGBT: v_f0 / v_ce0 (stamp_switched, matrix
+            // done above).
+            if let (Some(br), Some(v_f0)) = (self.map[j], self.forward_drop(j)) {
                 if on[j] {
                     let k = sys.branch_row(br);
                     sys.b[k] += v_f0;
@@ -902,9 +996,9 @@ impl Engine<'_> {
 
     /// The diode whose indicator is closest to zero (used when a located event instant is
     /// reached without a sign change).
-    fn diode_nearest_zero(&self, sol: &Sol, on: &[bool]) -> Option<usize> {
+    fn diode_nearest_zero(&self, t: f64, sol: &Sol, on: &[bool]) -> Option<usize> {
         (0..on.len())
-            .filter_map(|j| self.indicator(sol, j, on[j]).map(|g| (g.abs(), j)))
+            .filter_map(|j| self.indicator(t, sol, j, on[j]).map(|g| (g.abs(), j)))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, j)| j)
     }
