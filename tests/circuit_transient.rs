@@ -3,6 +3,21 @@
 //! Error metric for the step responses: e(h) = max over all time points of
 //! |x_sim − x_exact| / X_final, normalised to the final value because the pointwise relative
 //! error is undefined at t = 0 where x_exact = 0.
+//!
+//! Error estimates behind the tolerances (a = h/τ, step amplitude V):
+//! - The backward-Euler start step has the local error ≈ (a²/2)·V (Taylor: BE local truncation
+//!   error h²/2·x''(0) with x''(0) = V/τ²). This error then decays with e^(−t/τ), so it bounds
+//!   e(h) ≈ a²/2. The later trapezoidal steps add a global error ≈ (a²/12)·(t/τ)·e^(−t/τ)·V
+//!   (LTE h³/12·x'''), at most a²/(12e) at t = τ; for BDF2 the LTE constant is 2/9 instead of
+//!   1/12. At h = τ/1000 that gives e ≈ 5e-7 (measured 5.0e-7 TR, 7.4e-7 BDF2), so the 1e-4
+//!   acceptance limit has a margin of more than 100×.
+//! - Order: both error parts are exactly O(h²), with an O(h³) correction of relative size ~a.
+//!   At a = 1/50…1/200 that moves log2(e(h)/e(h/2)) by a few 0.01 (measured 1.93…1.99), well
+//!   inside the ±0.15 acceptance band.
+//! - Ring-down at ω_d·h = 2π/2000: the trapezoidal phase error is (ω_d h)²/12 ≈ 8e-7; the BDF2
+//!   frequency and numerical-damping errors are of order (ω_d h)² as well. Linear zero-crossing
+//!   interpolation and three-point peak refinement add O((ω_d h)²) ≈ 1e-5. The 1e-3 acceptance
+//!   limit is therefore about 100× the expected error.
 
 mod common;
 
@@ -200,5 +215,71 @@ fn deterministic_and_factorisation_reuse() {
         assert_eq!(a.factorizations, 2);
         assert_eq!(a.times.len(), 2001);
         assert!(a.node_voltages.iter().flatten().all(|v| v.is_finite()));
+    }
+}
+
+/// RC step against the exact discrete recurrences (separates TR from BDF2). With e_n = v_n − V,
+/// a = h/τ, the circuit gives τ·de/dt = −e, and the companion models reduce to:
+/// - BE start step: (e_1 − e_0)/h = −e_1/τ ⇒ e_1 = e_0/(1 + a).
+/// - TR: (e_(n+1) − e_n)/h = −(e_(n+1) + e_n)/(2τ) ⇒ e_(n+1) = z·e_n, z = (1 − a/2)/(1 + a/2),
+///   so e_n = e_1·z^(n−1) for n ≥ 1.
+/// - BDF2: (3e_(n+1) − 4e_n + e_(n−1))/(2h) = −e_(n+1)/τ ⇒ (3 + 2a)e_(n+1) − 4e_n + e_(n−1) = 0.
+///   Characteristic roots r_(1,2) = (2 ± √(1 − 2a))/(3 + 2a) (real for a < 1/2), so
+///   e_n = A·r_1^n + B·r_2^n with A + B = e_0 and A·r_1 + B·r_2 = e_1:
+///   A = (e_1 − e_0·r_2)/(r_1 − r_2), B = e_0 − A.
+///
+/// Tolerance 1e-12 V on a 10 V step: the simulation and the formula differ only by round-off
+/// (~1e-16 relative per step over 500 steps).
+#[test]
+fn rc_matches_exact_discrete_recurrences() {
+    let (tau, v_inf, a): (f64, f64, f64) = (1e-3, 10.0, 0.01);
+    let h = a * tau;
+    let mut c = Circuit::new();
+    let (vin, out) = (c.add_node("in"), c.add_node("out"));
+    c.voltage_source("V1", vin, GND, step10())
+        .resistor("R1", vin, out, 1e3)
+        .capacitor("C1", out, GND, 1e-6, 0.0);
+    let e0 = 0.0 - v_inf;
+    let e1 = e0 / (1.0 + a);
+    let z = (1.0 - a / 2.0) / (1.0 + a / 2.0);
+    let sq = (1.0 - 2.0 * a).sqrt();
+    let (r1, r2) = ((2.0 + sq) / (3.0 + 2.0 * a), (2.0 - sq) / (3.0 + 2.0 * a));
+    let big_a = (e1 - e0 * r2) / (r1 - r2);
+    let big_b = e0 - big_a;
+    for m in METHODS {
+        let v = c.transient(&opts(5.0 * tau, h, m)).unwrap().voltage(out);
+        assert_eq!(v.len(), 501);
+        for (n, &vn) in v.iter().enumerate().skip(1) {
+            let e = match m {
+                IntegrationMethod::Trapezoidal => e1 * z.powi(n as i32 - 1),
+                IntegrationMethod::Bdf2 => big_a * r1.powi(n as i32) + big_b * r2.powi(n as i32),
+            };
+            assert!(
+                (vn - (v_inf + e)).abs() < 1e-12,
+                "{m:?} n = {n}: {vn} vs {}",
+                v_inf + e
+            );
+        }
+    }
+}
+
+/// Regression (physics review of PR #127): mixed-scale MNA entries must not give a false
+/// SingularMatrix. V1 = 1 V across L1 = 1 H at h = 1 ns (companion 2e9 Ω) plus a separate node
+/// with I1 = 1 µA into R2 = 10 MΩ (conductance 1e-7 S). Exact: v_x = I·R = 10 V, and
+/// L·di/dt = V gives i_L(t) = t·V/L, which BE and TR reproduce exactly for constant V.
+#[test]
+fn mixed_scale_circuit_is_not_singular() {
+    let mut c = Circuit::new();
+    let (n1, x) = (c.add_node("n1"), c.add_node("x"));
+    c.voltage_source("V1", n1, GND, Waveform::Dc { value: 1.0 })
+        .inductor("L1", n1, GND, 1.0, 0.0)
+        .current_source("I1", GND, x, Waveform::Dc { value: 1e-6 })
+        .resistor("R2", x, GND, 10e6);
+    let r = c
+        .transient(&opts(10e-9, 1e-9, IntegrationMethod::Trapezoidal))
+        .unwrap();
+    for (k, (&t, &i)) in r.times.iter().zip(r.current("L1").unwrap()).enumerate() {
+        assert_close(i, t * 1.0 / 1.0, 1e-9, 1e-24);
+        assert_close(r.node_voltages[1][k], 10.0, 1e-12, 0.0);
     }
 }
