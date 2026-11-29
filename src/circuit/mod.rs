@@ -44,7 +44,7 @@ mod shooting;
 mod stamp;
 mod switching;
 pub mod templates;
-mod waveform;
+pub mod waveform;
 
 use serde::{Deserialize, Serialize};
 
