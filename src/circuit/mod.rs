@@ -33,6 +33,7 @@
 //! has a negative branch current (SPICE convention).
 
 mod analysis;
+pub mod losses;
 mod lu;
 mod stamp;
 mod switching;
