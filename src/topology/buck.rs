@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use super::commutation::HardSwitchedCurrents;
 use crate::coupling::FixedPointOptions;
 use crate::losses::magnetics::{triangle_current_spectrum, triangle_remainder_bound};
-use crate::losses::{CurrentSpectrum, InductorLosses, InductorParams, Losses, MosfetParams};
+use crate::losses::{
+    CurrentSpectrum, InductorLosses, InductorParams, LossTotal, LossWarning, Losses, MosfetParams,
+    SteinmetzFitRange,
+};
 use crate::thermal::{SharedHeatsink, SharedHeatsinkTemperatures};
 use crate::{Error, Result};
 
@@ -801,5 +804,206 @@ mod inductor_tests {
         assert_eq!(r.losses.p_core, cold.p_core);
         assert!(op().inductor_losses_coupled(&ind, -1.0, 40.0).is_err());
         assert!(op().inductor_losses_coupled(&ind, 1.0, f64::NAN).is_err());
+    }
+}
+
+/// Relative tolerance of [`BuckOperatingPoint::from_ripple_or_inductance`] when both the
+/// ripple and the inductance are given (dimensionless): `|ΔI_given − ΔI(L)| ≤ 1e-3·ΔI(L)`.
+pub const RIPPLE_INDUCTANCE_REL_TOL: f64 = 1e-3;
+
+/// Result of [`BuckOperatingPoint::losses_with_inductor`]: device and inductor losses and
+/// their sum.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuckTotalLosses {
+    /// Switch losses in W.
+    pub devices: BuckLosses,
+    /// Inductor losses in W.
+    pub inductor: InductorLosses,
+    /// Sum in W (devices + core + winding) with the validity warnings.
+    pub total: LossTotal,
+}
+
+impl BuckLosses {
+    /// Sum of these switch losses and the inductor losses `inductor` (if any), all in W, with
+    /// `warnings`: [`LossTotal::new`] with `p_devices = self.total()`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LossTotal::new`].
+    pub fn total_with_inductor(
+        &self,
+        inductor: Option<&InductorLosses>,
+        warnings: Vec<LossWarning>,
+    ) -> Result<LossTotal> {
+        LossTotal::new(self.total(), inductor, warnings)
+    }
+}
+
+impl BuckOperatingPoint {
+    /// Peak-to-peak inductor ripple in A of an ideal CCM buck from the inductance `l` in H
+    /// (finite, > 0): on-time volt-seconds `L·ΔI = (V_in − V_out)·D/f_sw` with D = V_out/V_in
+    /// (Erickson & Maksimović, *Fundamentals of Power Electronics*, 3rd ed., ch. 2), i.e.
+    /// `ΔI = (V_in − V_out)·D/(L·f_sw)`. Inputs in V, V, H, Hz.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] unless `0 < v_out < v_in`, `f_sw > 0`, `l > 0`, all finite;
+    /// [`Error::NonFinite`] on overflow.
+    pub fn ripple_from_inductance(v_in: f64, v_out: f64, l: f64, f_sw: f64) -> Result<f64> {
+        let op = Self {
+            v_in,
+            v_out,
+            i_out: 0.0,
+            i_ripple: 0.0,
+            f_sw,
+        };
+        op.validate()?;
+        if !(l.is_finite() && l > 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "inductance l = {l} H must be finite and > 0"
+            )));
+        }
+        let di = (v_in - v_out) * op.duty() / (l * f_sw);
+        if di.is_finite() {
+            Ok(di)
+        } else {
+            Err(Error::NonFinite("buck ripple from inductance (A)".into()))
+        }
+    }
+
+    /// Operating point from the inductance `l` in H instead of the ripple: voltages in V,
+    /// output current in A, `f_sw` in Hz; `i_ripple` from [`Self::ripple_from_inductance`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ripple_from_inductance`] and [`Self::validate`].
+    pub fn from_inductance(v_in: f64, v_out: f64, i_out: f64, l: f64, f_sw: f64) -> Result<Self> {
+        let op = Self {
+            v_in,
+            v_out,
+            i_out,
+            i_ripple: Self::ripple_from_inductance(v_in, v_out, l, f_sw)?,
+            f_sw,
+        };
+        op.validate()?;
+        Ok(op)
+    }
+
+    /// Operating point from either the ripple `i_ripple` in A or the inductance `l` in H (or
+    /// both): with only `l`, [`Self::from_inductance`]; with only `i_ripple`, that ripple;
+    /// with both, `i_ripple` must agree with ΔI(L) within [`RIPPLE_INDUCTANCE_REL_TOL`]
+    /// (relative) and is used. Voltages in V, `i_out` in A, `f_sw` in Hz.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] when neither is given, when both are given and disagree,
+    /// or for invalid values ([`Self::validate`], [`Self::ripple_from_inductance`]).
+    pub fn from_ripple_or_inductance(
+        v_in: f64,
+        v_out: f64,
+        i_out: f64,
+        f_sw: f64,
+        i_ripple: Option<f64>,
+        l: Option<f64>,
+    ) -> Result<Self> {
+        let i_ripple = match (i_ripple, l) {
+            (None, None) => {
+                return Err(Error::InvalidParameter(
+                    "buck operating point needs i_ripple (A) or inductance l (H)".into(),
+                ))
+            }
+            (Some(di), None) => di,
+            (di, Some(l)) => {
+                let from_l = Self::ripple_from_inductance(v_in, v_out, l, f_sw)?;
+                match di {
+                    Some(di) if (di - from_l).abs() > RIPPLE_INDUCTANCE_REL_TOL * from_l => {
+                        return Err(Error::InvalidParameter(format!(
+                            "i_ripple = {di} A disagrees with ΔI = {from_l} A from l = {l} H \
+                             (relative tolerance {RIPPLE_INDUCTANCE_REL_TOL})"
+                        )))
+                    }
+                    Some(di) => di,
+                    None => from_l,
+                }
+            }
+        };
+        let op = Self {
+            v_in,
+            v_out,
+            i_out,
+            i_ripple,
+            f_sw,
+        };
+        op.validate()?;
+        Ok(op)
+    }
+
+    /// Inductance in H that gives this ripple in an ideal CCM buck:
+    /// `L = (V_in − V_out)·D/(ΔI·f_sw)` (inverse of [`Self::ripple_from_inductance`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point or `i_ripple = 0`.
+    pub fn inductance(&self) -> Result<f64> {
+        self.validate()?;
+        if self.i_ripple <= 0.0 {
+            return Err(Error::InvalidParameter(
+                "inductance needs i_ripple > 0 A".into(),
+            ));
+        }
+        let l = (self.v_in - self.v_out) * self.duty() / (self.i_ripple * self.f_sw);
+        if l.is_finite() {
+            Ok(l)
+        } else {
+            Err(Error::NonFinite("buck inductance (H)".into()))
+        }
+    }
+
+    /// Steinmetz fit-range warnings ([`SteinmetzFitRange::check`]) of the buck inductor at
+    /// f = f_sw in Hz, B̂ = ΔB/2 in T ([`Self::inductor_flux_swing`]; DC bias not modelled)
+    /// and core temperature `t_core` in °C.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::inductor_flux_swing`] and [`SteinmetzFitRange::check`].
+    pub fn inductor_fit_warnings(
+        &self,
+        inductor: &InductorParams,
+        fit: &SteinmetzFitRange,
+        t_core: f64,
+    ) -> Result<Vec<LossWarning>> {
+        let db = self.inductor_flux_swing(inductor.turns, inductor.a_e)?;
+        fit.check(self.f_sw, 0.5 * db, t_core)
+    }
+
+    /// Total buck loss in W: switch losses ([`Self::losses`] at junction temperatures `t_j`,
+    /// high side, low side, in °C) plus inductor core and winding loss
+    /// ([`Self::inductor_losses`] at `t_winding` in °C), summed by [`LossTotal::new`], with the
+    /// fit-range warnings of [`Self::inductor_fit_warnings`] (at `t_winding`) when `fit` is
+    /// given. The values are returned also when a warning is present.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::losses`], [`Self::inductor_losses`] and [`Self::inductor_fit_warnings`].
+    pub fn losses_with_inductor(
+        &self,
+        hs: &MosfetParams,
+        ls: &MosfetParams,
+        t_j: (f64, f64),
+        inductor: &InductorParams,
+        fit: Option<&SteinmetzFitRange>,
+        t_winding: f64,
+    ) -> Result<BuckTotalLosses> {
+        let devices = self.losses(hs, ls, t_j)?;
+        let l = self.inductor_losses(inductor, t_winding)?;
+        let warnings = match fit {
+            Some(r) => self.inductor_fit_warnings(inductor, r, t_winding)?,
+            None => Vec::new(),
+        };
+        Ok(BuckTotalLosses {
+            devices,
+            inductor: l,
+            total: devices.total_with_inductor(Some(&l), warnings)?,
+        })
     }
 }
