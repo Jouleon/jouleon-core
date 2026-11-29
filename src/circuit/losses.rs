@@ -1,0 +1,366 @@
+//! Device losses from switched-circuit waveforms (simulation mode 3).
+//!
+//! A [`DeviceSpec`] maps a semiconductor (MOSFET, IGBT, diode) to the circuit elements that
+//! carry its current: a [`ElementKind::Switch`] and/or an antiparallel [`ElementKind::Diode`]
+//! (body diode or freewheeling diode). The circuit elements set the waveforms (their r_on may be
+//! 0, an ideal switch); the datasheet model is evaluated on the simulated current, as mode 1
+//! evaluates it on analytic currents:
+//!
+//! - **Conduction** over the on-segments of the window [t_a, t_b], T = t_b − t_a:
+//!   P = (1/T)·∫ v_model(i)·i dt with v_model = R_DS(on)(T_j)·i (MOSFET), V_CE0(T_j) + r_CE(T_j)·i
+//!   (IGBT), V_F0(T_j) + r_F(T_j)·i (diode), i.e. P = (V₀·∫i dt + r·∫i² dt)/T; both integrals are
+//!   exact for a current linear between the accepted points ([`SwitchingResult::integrate`]).
+//! - **Switching** at each [`super::SwitchingEvent`] in [t_a, t_b): E_on (switch turn-on) and E_off
+//!   (turn-off) at the event current and voltage, E_rec at a diode turn-off at its forward
+//!   current and the reverse voltage after it. An event counts only with current and
+//!   blocking voltage above the run's `abs_tol` in the device's forward direction; a turn-on into a conducting
+//!   antiparallel diode (v ≤ 0) or a turn-off of a reverse (third-quadrant) current is
+//!   zero-voltage switched. This reproduces the mode-1 hard/soft rule of
+//!   [`crate::topology::HardSwitchedCurrents`] (issue #42). MOSFET energies scale linearly,
+//!   E = E_ref·(I/I_ref)·(V/V_ref) like [`MosfetParams::switching_loss`]; IGBT and diode
+//!   energies use their [`crate::losses::EnergyScaling`].
+//!
+//! The energy balance ([`PowerBalance`]) is computed from the circuit elements themselves:
+//! sources deliver = resistors, switches and diodes dissipate + stored energy change / T.
+
+use serde::{Deserialize, Serialize};
+
+use super::{Circuit, ElementKind, SwitchingResult};
+use crate::coupling::{solve_network_coupled, FixedPointOptions};
+use crate::losses::{DiodeParams, IgbtParams, Losses, MosfetParams};
+use crate::thermal::ThermalNetwork;
+use crate::{Error, Result};
+
+/// Datasheet model of a controlled switch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SwitchModel {
+    /// MOSFET: R_DS(on)(T_j) and linearly scaled E_on/E_off.
+    Mosfet(MosfetParams),
+    /// IGBT: V_CE0 + r_CE·I and scaled E_on/E_off.
+    Igbt(IgbtParams),
+}
+
+/// One semiconductor device and the circuit elements it is made of.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceSpec {
+    /// Device name (for the result).
+    pub name: String,
+    /// Switch element name and its model.
+    pub switch: Option<(String, SwitchModel)>,
+    /// Diode element name (body or freewheeling diode) and its model.
+    pub diode: Option<(String, DiodeParams)>,
+}
+
+/// Losses of one device, period averages in W.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceLosses {
+    /// Device name from the [`DeviceSpec`].
+    pub name: String,
+    /// Conduction (switch + diode) and switching (E_on + E_off + E_rec) loss in W.
+    pub losses: Losses,
+}
+
+/// Power balance of the circuit over the window, averages in W.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PowerBalance {
+    /// Power delivered by the independent sources in W: −(1/T)∫ v·i dt summed over sources.
+    pub p_sources: f64,
+    /// Power dissipated in resistors, switches and diodes of the circuit in W.
+    pub p_dissipated: f64,
+    /// Stored-energy change per time in W: (E(t_b) − E(t_a))/T with E = Σ ½Cv² + Σ ½Li².
+    pub p_stored: f64,
+    /// `p_sources − p_dissipated − p_stored` in W (0 for an exact integration).
+    pub residual: f64,
+}
+
+/// Result of [`circuit_losses`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CircuitLosses {
+    /// Averaging window length T = t_b − t_a in s.
+    pub period: f64,
+    /// Device losses in the order of the specs.
+    pub devices: Vec<DeviceLosses>,
+    /// Energy balance of the circuit elements.
+    pub power: PowerBalance,
+}
+
+impl CircuitLosses {
+    /// Total device loss in W.
+    pub fn total(&self) -> f64 {
+        self.devices.iter().map(|d| d.losses.total()).sum()
+    }
+}
+
+/// Result of [`circuit_losses_coupled`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CircuitThermalResult {
+    /// Losses at the junction temperatures below.
+    pub losses: CircuitLosses,
+    /// Junction temperature per device in °C.
+    pub t_j: Vec<f64>,
+    /// Fixed-point iterations.
+    pub iterations: usize,
+}
+
+/// T_j-independent waveform data of one element over the window.
+#[derive(Debug, Clone, Copy, Default)]
+struct Part {
+    /// ∫ i dt over the on-segments (A·s).
+    q: f64,
+    /// ∫ i² dt over the on-segments (A²·s).
+    i2t: f64,
+    /// Most negative current on an on-segment in the window (A, ≤ 0).
+    i_min: f64,
+}
+
+/// Hard-switched (current A, voltage V) pairs of one element: (turn-on, turn-off).
+type HardEvents = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+
+/// Per device: spec, switch part, switch hard events, diode part, diode hard turn-offs.
+type PreparedDevice = (DeviceSpec, Part, HardEvents, Part, Vec<(f64, f64)>);
+
+struct Prepared {
+    period: f64,
+    abs_tol: f64,
+    devices: Vec<PreparedDevice>,
+    power: PowerBalance,
+}
+
+fn element(c: &Circuit, name: &str, diode: bool) -> Result<usize> {
+    let j = c
+        .elements
+        .iter()
+        .position(|e| e.name == name)
+        .ok_or_else(|| Error::InvalidParameter(format!("device element {name} not found")))?;
+    let ok = match c.elements[j].kind {
+        ElementKind::Switch { .. } => !diode,
+        ElementKind::Diode { .. } => diode,
+        _ => false,
+    };
+    if !ok {
+        let want = if diode { "a diode" } else { "a switch" };
+        return Err(Error::InvalidParameter(format!("{name} must be {want}")));
+    }
+    Ok(j)
+}
+
+fn prepare(
+    c: &Circuit,
+    res: &SwitchingResult,
+    window: (f64, f64),
+    devices: &[DeviceSpec],
+) -> Result<Prepared> {
+    let (t_a, t_b) = window;
+    let (first, last) = match (res.times.first(), res.times.last()) {
+        (Some(f), Some(l)) => (*f, *l),
+        _ => return Err(Error::InvalidParameter("empty switching result".into())),
+    };
+    if !(t_a.is_finite() && t_b.is_finite() && first <= t_a && t_a < t_b && t_b <= last) {
+        return Err(Error::InvalidParameter(format!(
+            "window [{t_a}, {t_b}] s must lie in the recorded range [{first}, {last}] s"
+        )));
+    }
+    let period = t_b - t_a;
+    let part = |j: usize| {
+        let i = &res.element_currents[j];
+        let on = &res.on_states[j];
+        let in_window = |k: usize| on[k] && res.times[k] > t_a && res.times[k - 1] < t_b;
+        let i_min = (1..i.len())
+            .filter(|&k| in_window(k))
+            .map(|k| i[k].min(i[k - 1]))
+            .fold(0.0, f64::min);
+        Part {
+            q: res.integrate_where(i, None, t_a, t_b, |k| on[k]),
+            i2t: res.integrate_where(i, Some(i), t_a, t_b, |k| on[k]),
+            i_min,
+        }
+    };
+    let events = |j: usize, sign_v: f64| {
+        let mut hard: HardEvents = (Vec::new(), Vec::new());
+        for e in res.events.iter().filter(|e| e.element == j) {
+            let v = sign_v * e.voltage;
+            let tol = res.abs_tol;
+            if e.t >= t_a && e.t < t_b && e.current > tol && v > tol {
+                if e.on { &mut hard.0 } else { &mut hard.1 }.push((e.current, v));
+            }
+        }
+        hard
+    };
+    let mut out = Vec::new();
+    for d in devices {
+        let (sp, se) = match &d.switch {
+            Some((n, _)) => {
+                let j = element(c, n, false)?;
+                (part(j), events(j, 1.0))
+            }
+            None => Default::default(),
+        };
+        let (dp, de) = match &d.diode {
+            Some((n, _)) => {
+                let j = element(c, n, true)?;
+                // Reverse recovery at turn-off: blocking voltage is −v_ak.
+                (part(j), events(j, -1.0).1)
+            }
+            None => Default::default(),
+        };
+        out.push((d.clone(), sp, se, dp, de));
+    }
+
+    // Power balance.
+    let (mut p_src, mut p_diss, mut e_a, mut e_b) = (0.0, 0.0, 0.0, 0.0);
+    for (j, e) in c.elements.iter().enumerate() {
+        let v = res.element_voltage(c, j);
+        let i = &res.element_currents[j];
+        let p = res.integrate(&v, Some(i), t_a, t_b) / period;
+        match e.kind {
+            ElementKind::VoltageSource(_) | ElementKind::CurrentSource(_) => p_src -= p,
+            ElementKind::Resistor { .. }
+            | ElementKind::Switch { .. }
+            | ElementKind::Diode { .. } => p_diss += p,
+            ElementKind::Capacitor { c, .. } => {
+                e_a += 0.5 * c * res.value_at(&v, t_a).powi(2);
+                e_b += 0.5 * c * res.value_at(&v, t_b).powi(2);
+            }
+            ElementKind::Inductor { l, .. } => {
+                e_a += 0.5 * l * res.value_at(i, t_a).powi(2);
+                e_b += 0.5 * l * res.value_at(i, t_b).powi(2);
+            }
+        }
+    }
+    let p_stored = (e_b - e_a) / period;
+    let power = PowerBalance {
+        p_sources: p_src,
+        p_dissipated: p_diss,
+        p_stored,
+        residual: p_src - p_diss - p_stored,
+    };
+    Ok(Prepared {
+        period,
+        abs_tol: res.abs_tol,
+        devices: out,
+        power,
+    })
+}
+
+impl Prepared {
+    fn evaluate(&self, t_j: &[f64]) -> Result<CircuitLosses> {
+        if t_j.len() != self.devices.len() {
+            return Err(Error::InvalidParameter(format!(
+                "t_j needs {} junction temperatures (°C)",
+                self.devices.len()
+            )));
+        }
+        let tp = self.period;
+        let mut devices = Vec::new();
+        for ((spec, sp, se, dp, de), &t) in self.devices.iter().zip(t_j) {
+            let mut l = Losses::default();
+            match &spec.switch {
+                Some((_, SwitchModel::Mosfet(m))) => {
+                    m.validate()?;
+                    l.conduction += m.r_ds_on_checked(t)? * sp.i2t / tp;
+                    let lin =
+                        |e_ref: f64, (i, v): &(f64, f64)| e_ref * (i / m.i_ref) * (v / m.v_ref);
+                    let e: f64 = se.0.iter().map(|x| lin(m.e_on_ref, x)).sum::<f64>()
+                        + se.1.iter().map(|x| lin(m.e_off_ref, x)).sum::<f64>();
+                    l.switching += e / tp;
+                }
+                Some((n, SwitchModel::Igbt(g))) => {
+                    // V_CE0·∫i would count reverse current as a negative loss; an IGBT does
+                    // not conduct in reverse, its antiparallel diode must be its own element.
+                    if sp.i_min < -self.abs_tol {
+                        return Err(Error::InvalidParameter(format!(
+                            "IGBT {n} conducts reverse current {} A; add the antiparallel \
+                             diode as a separate Diode element",
+                            sp.i_min
+                        )));
+                    }
+                    l.conduction += (g.v_ce0(t)? * sp.q + g.r_ce(t)? * sp.i2t) / tp;
+                    let mut e = 0.0;
+                    for (i, v) in &se.0 {
+                        e += g.e_on(*i, *v, t)?;
+                    }
+                    for (i, v) in &se.1 {
+                        e += g.e_off(*i, *v, t)?;
+                    }
+                    l.switching += e / tp;
+                }
+                None => {}
+            }
+            if let Some((_, dm)) = &spec.diode {
+                l.conduction += (dm.v_f0(t)? * dp.q + dm.r_f(t)? * dp.i2t) / tp;
+                let mut e = 0.0;
+                for (i, v) in de {
+                    e += dm.e_rec(*i, *v, t)?;
+                }
+                l.switching += e / tp;
+            }
+            if !(l.conduction.is_finite() && l.switching.is_finite()) {
+                return Err(Error::NonFinite(format!("losses of {}", spec.name)));
+            }
+            devices.push(DeviceLosses {
+                name: spec.name.clone(),
+                losses: l,
+            });
+        }
+        Ok(CircuitLosses {
+            period: tp,
+            devices,
+            power: self.power,
+        })
+    }
+}
+
+/// Device losses (W) over the window `(t_a, t_b)` (s) of a switching transient `res` of `c`
+/// at junction temperatures `t_j` (°C, one per device); see the module docs. Use one period
+/// in periodic steady state for period averages.
+///
+/// Errors: [`Error::InvalidParameter`] for a window outside the recorded range, an unknown or
+/// wrong-kind element name, a `t_j` of the wrong length or invalid device parameters;
+/// [`Error::NonFinite`] for an overflow.
+pub fn circuit_losses(
+    c: &Circuit,
+    res: &SwitchingResult,
+    window: (f64, f64),
+    devices: &[DeviceSpec],
+    t_j: &[f64],
+) -> Result<CircuitLosses> {
+    prepare(c, res, window, devices)?.evaluate(t_j)
+}
+
+/// [`circuit_losses`] with the junction temperatures from the electro-thermal fixed point
+/// T_j = T_a + Z·P(T_j) of [`solve_network_coupled`] (same damping, runaway detection and
+/// errors as the mode-1 coupled calculations). Device k heats node `device_nodes[k]` of
+/// `network`; `t_ambient` in °C. The waveforms are not re-simulated: the circuit's switch
+/// resistances fix them, only the device models depend on T_j.
+#[allow(clippy::too_many_arguments)]
+pub fn circuit_losses_coupled(
+    c: &Circuit,
+    res: &SwitchingResult,
+    window: (f64, f64),
+    devices: &[DeviceSpec],
+    network: &ThermalNetwork,
+    device_nodes: &[usize],
+    t_ambient: f64,
+    options: &FixedPointOptions,
+) -> Result<CircuitThermalResult> {
+    let prep = prepare(c, res, window, devices)?;
+    let r = solve_network_coupled(
+        network,
+        device_nodes,
+        |t| {
+            Ok(prep
+                .evaluate(t)?
+                .devices
+                .iter()
+                .map(|d| d.losses.total())
+                .collect())
+        },
+        t_ambient,
+        options,
+    )?;
+    Ok(CircuitThermalResult {
+        losses: prep.evaluate(&r.t_j)?,
+        t_j: r.t_j,
+        iterations: r.iterations,
+    })
+}

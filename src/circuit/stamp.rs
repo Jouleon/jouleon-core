@@ -224,3 +224,62 @@ impl Element {
         }
     }
 }
+
+impl Element {
+    /// Matrix and right-hand side of a switch or diode with branch `br` in state `on`
+    /// (piecewise-linear model, branch current a → b):
+    /// - on: v_a − v_b − r_on·i = v_f0 (v_f0 = 0 for a switch); r_on = 0 is an exact short;
+    /// - off: (v_a − v_b)/r_off − i = 0.
+    ///
+    /// Does nothing for other kinds.
+    pub(crate) fn stamp_switched(&self, sys: &mut MnaSystem, br: usize, on: bool) {
+        let (r_on, r_off, v_f0) = match &self.kind {
+            ElementKind::Switch { r_on, r_off, .. } => (*r_on, *r_off, 0.0),
+            ElementKind::Diode { r_on, r_off, v_f0 } => (*r_on, *r_off, *v_f0),
+            _ => return,
+        };
+        let (a, b) = (self.a, self.b);
+        let k = Some(sys.branch_row(br));
+        sys.branch_kcl(br, a, b);
+        if on {
+            sys.add_a(k, row(a), 1.0);
+            sys.add_a(k, row(b), -1.0);
+            sys.add_a(k, k, -r_on);
+            sys.branch_rhs(br, v_f0);
+        } else {
+            sys.add_a(k, row(a), 1.0 / r_off);
+            sys.add_a(k, row(b), -1.0 / r_off);
+            sys.add_a(k, k, -1.0);
+        }
+    }
+
+    /// Stamp of the consistent (algebraic) solution at time `t` (s) for given reactive states:
+    /// a capacitor is a voltage source `state` (V, needs a branch `br`), an inductor a current
+    /// source `state` (A); switches and diodes in state `on`; other kinds as in DC.
+    pub(crate) fn stamp_consistent(
+        &self,
+        sys: &mut MnaSystem,
+        br: Option<usize>,
+        t: f64,
+        state: f64,
+        on: bool,
+    ) {
+        let (a, b) = (self.a, self.b);
+        match (&self.kind, br) {
+            (ElementKind::Capacitor { .. }, Some(br)) => {
+                sys.branch(br, a, b);
+                sys.branch_rhs(br, state);
+            }
+            (ElementKind::Inductor { .. }, Some(br)) => {
+                let k = sys.branch_row(br);
+                sys.branch_kcl(br, a, b);
+                sys.a[k * sys.dim + k] = 1.0;
+                sys.b[k] = state;
+            }
+            (ElementKind::Switch { .. } | ElementKind::Diode { .. }, Some(br)) => {
+                self.stamp_switched(sys, br, on)
+            }
+            _ => self.stamp_dc(sys, br, t, DcMode::OperatingPoint),
+        }
+    }
+}

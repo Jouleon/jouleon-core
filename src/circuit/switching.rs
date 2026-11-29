@@ -1,0 +1,1018 @@
+//! Adaptive-step transient analysis of switched circuits (simulation mode 3).
+//!
+//! **Switch states.** Controlled switches follow their [`Pwm`] gate; every gate edge is a
+//! breakpoint, so steps land exactly on it. Diodes change state by sign: on → off when the
+//! current falls below zero, off → on when v_ak rises above V_F0 (both with the hysteresis
+//! `abs_tol`). A sign change inside a step is located by linear interpolation of the indicator
+//! (current or v_ak − V_F0) and the step is retaken to that instant (up to
+//! [`MAX_EVENT_REFINEMENTS`] times).
+//!
+//! **Events.** At an event instant t_e the left-limit solution is stored, the switch states are
+//! updated and a consistent right-limit solution is solved with the capacitor voltages and
+//! inductor currents held (they are continuous): capacitors as voltage sources, inductors as
+//! current sources. Diode states are then settled one change at a time (turn the most negative
+//! current off, else the largest forward voltage on) until no diode violates its condition.
+//! At a gate edge all diodes start from off, so that a commutation such as "high side on while
+//! the low-side body diode conducts" never assembles a short loop. Both limits are stored at
+//! t_e (two points with the same time). Integration restarts from that right limit with the
+//! trapezoidal rule. No backward-Euler step is needed: trapezoidal ringing comes from an
+//! inconsistent derivative at a discontinuity, and the right limit carries the consistent
+//! capacitor currents and inductor voltages (Vlach & Singhal ch. 13); a BE start step would
+//! instead leave its first-order secant derivative as an undamped trapezoidal alternation.
+//!
+//! **Ideal elements.** r_on = 0 is exact: the on-state is the branch equation v_a − v_b = V_F0
+//! (no 1/r_on conductance), so "r_on = 0 means ideal switch" needs no tiny substitute value.
+//! The off state keeps a finite r_off, so that no node floats and the consistent solve stays
+//! regular; its leakage V/r_off is part of the result. An ideal switch or on-diode in a loop
+//! with only voltage sources or capacitors is a short and gives [`Error::SingularMatrix`].
+//!
+//! **Step control.** The local truncation error (LTE) of each state x (capacitor voltage,
+//! inductor current) is estimated from divided differences of the accepted points since the
+//! last event: trapezoidal LTE = h³/12·|x‴| with x‴ = 6·f[t₀,…,t₃] (third divided
+//! difference; Hermite form f[t₀,t₀,t₁,t₂] with the exact x′₀ of the right limit on the second
+//! step after an event). The first step after an event has no x‴ estimate yet; its LTE is
+//! estimated by step doubling, 4/3·|x(two h/2 steps) − x(one h step)| (Richardson
+//! extrapolation for order 2; Hairer, Nørsett & Wanner I, §II.4). A
+//! step is accepted when LTE ≤ `abs_tol + rel_tol·max|x|` (max over the run) for every state;
+//! the next step is h·min(2, max(0.2, 0.9·r^(−1/(p+1)))) with r the worst ratio and p the order.
+//! A rejected step that would need h < `h_min` returns [`Error::StepTooSmall`]. Steps cut short
+//! by a breakpoint or an event may be shorter than `h_min`. Source: Vlach & Singhal, *Computer
+//! Methods for Circuit Analysis and Design*, 2nd ed., ch. 13 (LTE of BE/TR, divided
+//! differences); Hairer, Nørsett & Wanner, *Solving ODEs I*, §II.4 (step-size factor).
+
+use serde::{Deserialize, Serialize};
+
+use super::lu::Lu;
+use super::stamp::{alpha, beta, History, MnaSystem, StepMethod};
+use super::{Circuit, ElementKind, NodeId};
+use crate::{Error, Result};
+
+/// Upper limit of accepted plus rejected steps per [`Circuit::switching_transient`] run.
+pub const MAX_SWITCHING_STEPS: usize = 20_000_000;
+
+/// Maximum number of retakes to locate one diode sign change inside a step.
+pub const MAX_EVENT_REFINEMENTS: usize = 6;
+
+/// Pulse-width-modulated gate signal of a [`ElementKind::Switch`].
+///
+/// Period T = 1/`f_sw`, period start t_p = `phase`·T + k·T. The reference signal is high for the
+/// first `duty`·T of each period. A normal switch is on during [t_p + `t_dead`, t_p + D·T), a
+/// `complementary` one during [t_p + D·T + `t_dead`, t_p + T): the dead time delays each turn-on
+/// edge, so two complementary switches with the same `Pwm` form a phase leg with dead time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pwm {
+    /// Switching frequency f_sw in Hz (finite, > 0).
+    pub f_sw: f64,
+    /// Duty cycle D of the reference signal (dimensionless, 0 < D < 1).
+    pub duty: f64,
+    /// Start of the period as a fraction of T (dimensionless, 0 ≤ phase < 1).
+    pub phase: f64,
+    /// Dead time in s (0, or in [1e-6·T, on-time)): delay of each turn-on edge.
+    pub t_dead: f64,
+    /// Inverted (low-side) signal.
+    pub complementary: bool,
+}
+
+impl Pwm {
+    /// Non-complementary PWM without dead time: on for D·T from the period start.
+    pub fn new(f_sw: f64, duty: f64) -> Self {
+        Self {
+            f_sw,
+            duty,
+            phase: 0.0,
+            t_dead: 0.0,
+            complementary: false,
+        }
+    }
+
+    /// The same signal inverted (complementary switch of a phase leg).
+    pub fn complement(&self) -> Self {
+        Self {
+            complementary: !self.complementary,
+            ..self.clone()
+        }
+    }
+
+    /// Period T = 1/f_sw in s.
+    pub fn period(&self) -> f64 {
+        1.0 / self.f_sw
+    }
+
+    /// Checks the ranges documented on the fields ([`Error::InvalidParameter`]).
+    pub fn validate(&self, name: &str) -> Result<()> {
+        let bad = |m: &str| Err(Error::InvalidParameter(format!("{name}.gate.{m}")));
+        if !(self.f_sw.is_finite() && self.f_sw > 0.0) {
+            return bad("f_sw must be finite and > 0 Hz");
+        }
+        if !(self.duty > 0.0 && self.duty < 1.0) {
+            return bad("duty must be in (0, 1)");
+        }
+        if !(self.phase >= 0.0 && self.phase < 1.0) {
+            return bad("phase must be in [0, 1)");
+        }
+        let t = self.period();
+        let on_time = if self.complementary {
+            (1.0 - self.duty) * t
+        } else {
+            self.duty * t
+        };
+        let td = self.t_dead;
+        if !(td == 0.0 || (td >= 1e-6 * t && td < on_time)) {
+            return bad("t_dead must be 0 or in [1e-6·T, on-time) s");
+        }
+        Ok(())
+    }
+
+    /// (turn-on, turn-off) offsets in s within the period; the on-interval is cyclic.
+    fn offsets(&self) -> (f64, f64) {
+        let t = self.period();
+        if self.complementary {
+            (self.duty * t + self.t_dead, 0.0)
+        } else {
+            (self.t_dead, self.duty * t)
+        }
+    }
+
+    /// Gate state at time `t` (s): true while on.
+    pub fn is_on(&self, t: f64) -> bool {
+        let period = self.period();
+        let rel = (t - self.phase * period).rem_euclid(period);
+        let (on, off) = self.offsets();
+        if on < off {
+            rel >= on && rel < off
+        } else {
+            rel >= on || rel < off
+        }
+    }
+
+    /// The first gate edge strictly after `t` (s), more than 1e-9·T later.
+    pub fn next_edge(&self, t: f64) -> f64 {
+        let period = self.period();
+        let t_p = self.phase * period;
+        let (on, off) = self.offsets();
+        let mut best = f64::INFINITY;
+        for o in [on, off] {
+            let k = ((t - t_p - o) / period).floor();
+            for dk in 0..3 {
+                let e = t_p + (k + dk as f64) * period + o;
+                if e > t + 1e-9 * period && e < best {
+                    best = e;
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Settings of [`Circuit::switching_transient`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SwitchingOptions {
+    /// Start time in s (finite). The gate signals are evaluated in absolute time.
+    pub t_start: f64,
+    /// End time in s (finite, > `t_start`).
+    pub t_stop: f64,
+    /// Largest step in s (finite, > 0).
+    pub h_max: f64,
+    /// Smallest step the error control may ask for, in s (finite, 0 < h_min ≤ h_max).
+    pub h_min: f64,
+    /// Relative LTE tolerance (dimensionless, finite, > 0).
+    pub rel_tol: f64,
+    /// Absolute LTE tolerance and switching hysteresis, in V for capacitor voltages and diode
+    /// voltages, in A for inductor and diode currents (finite, > 0).
+    pub abs_tol: f64,
+    /// Waveforms and events are stored only for t ≥ `record_from` (s); earlier points are
+    /// integrated but not kept (long brute-force runs to a periodic steady state).
+    pub record_from: f64,
+}
+
+impl SwitchingOptions {
+    /// Options from `t_start` = 0 to `t_stop` (s) with largest step `h_max` (s):
+    /// h_min = 1e-9·h_max, rel_tol = 1e-4, abs_tol = 1e-9, everything recorded.
+    pub fn new(t_stop: f64, h_max: f64) -> Self {
+        Self {
+            t_start: 0.0,
+            t_stop,
+            h_max,
+            h_min: 1e-9 * h_max,
+            rel_tol: 1e-4,
+            abs_tol: 1e-9,
+            record_from: f64::NEG_INFINITY,
+        }
+    }
+
+    /// Checks the ranges documented on the fields ([`Error::InvalidParameter`]).
+    pub fn validate(&self) -> Result<()> {
+        let ok = self.t_start.is_finite()
+            && self.t_stop.is_finite()
+            && self.t_stop > self.t_start
+            && self.h_max.is_finite()
+            && self.h_max > 0.0
+            && self.h_min > 0.0
+            && self.h_min <= self.h_max
+            && self.rel_tol.is_finite()
+            && self.rel_tol > 0.0
+            && self.abs_tol.is_finite()
+            && self.abs_tol > 0.0
+            && !self.record_from.is_nan();
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::InvalidParameter(format!(
+                "switching options {self:?}: need finite t_start < t_stop (s), \
+                 0 < h_min <= h_max (s), rel_tol > 0, abs_tol > 0"
+            )))
+        }
+    }
+}
+
+/// A state change of a switch or diode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchingEvent {
+    /// Event time in s.
+    pub t: f64,
+    /// Index of the element in [`Circuit::elements`].
+    pub element: usize,
+    /// New state: true = turned on.
+    pub on: bool,
+    /// Commutated on-state current in A (a → b): right after a turn-on, right before a
+    /// turn-off.
+    pub current: f64,
+    /// Off-state voltage v_a − v_b in V: right before a turn-on, right after a turn-off (a
+    /// blocking diode has a negative value).
+    pub voltage: f64,
+}
+
+/// Waveforms of [`Circuit::switching_transient`] on the accepted time points.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchingResult {
+    /// Time points in s, non-decreasing. An event time appears twice: left limit, then right
+    /// limit.
+    pub times: Vec<f64>,
+    /// `node_voltages[j][k]`: voltage (V) of `NodeId(j + 1)` at `times[k]`.
+    pub node_voltages: Vec<Vec<f64>>,
+    /// `element_currents[j][k]`: current (A) of element j (a → b) at `times[k]`.
+    pub element_currents: Vec<Vec<f64>>,
+    /// `on_states[j][k]`: state of switch/diode j on the segment (`times[k−1]`, `times[k]`]
+    /// (for k = 0 the start state); empty for other elements.
+    pub on_states: Vec<Vec<bool>>,
+    /// State changes in time order.
+    pub events: Vec<SwitchingEvent>,
+    /// Element indices of the state variables: capacitors and inductors in element order.
+    pub state_elements: Vec<usize>,
+    /// State at `t_stop`: capacitor voltage (V) or inductor current (A) per `state_elements`.
+    /// Pass it as `x0` to continue from `t_stop` (e.g. one period of a shooting method).
+    pub final_state: Vec<f64>,
+    /// Number of accepted steps.
+    pub steps_accepted: usize,
+    /// Number of rejected steps (LTE or event location).
+    pub steps_rejected: usize,
+    /// Number of diode events applied after [`MAX_EVENT_REFINEMENTS`] retakes without the
+    /// sign change being located (the state changed at the end of the last retaken step, up
+    /// to that step late). 0 in a well-resolved run.
+    pub late_events: usize,
+    /// The `abs_tol` of the run (V or A): switching hysteresis, also the threshold below
+    /// which an event current or voltage counts as zero in [`super::losses`].
+    pub abs_tol: f64,
+}
+
+impl SwitchingResult {
+    /// Voltage waveform (V) of node `n` against ground.
+    pub fn voltage(&self, n: NodeId) -> Vec<f64> {
+        match n.0.checked_sub(1) {
+            Some(k) => self.node_voltages[k].clone(),
+            None => vec![0.0; self.times.len()],
+        }
+    }
+
+    /// Voltage waveform v_a − v_b (V) of element `j` of `c`.
+    pub fn element_voltage(&self, c: &Circuit, j: usize) -> Vec<f64> {
+        let (a, b) = (self.voltage(c.elements[j].a), self.voltage(c.elements[j].b));
+        a.iter().zip(&b).map(|(x, y)| x - y).collect()
+    }
+
+    /// Current waveform (A) of the element called `name` in `c`.
+    pub fn current<'a>(&'a self, c: &Circuit, name: &str) -> Option<&'a [f64]> {
+        let j = c.elements.iter().position(|e| e.name == name)?;
+        Some(&self.element_currents[j])
+    }
+
+    /// ∫ u·w dt over [t_a, t_b] (s) for waveforms `u`, `w` on [`Self::times`], both linear
+    /// between points: per segment (s₁ − s₀)/6·(2u₀w₀ + u₀w₁ + u₁w₀ + 2u₁w₁) (exact for
+    /// piecewise-linear waveforms). Pass `w` = `None` for ∫ u dt. Unit: that of u·w times s.
+    pub fn integrate(&self, u: &[f64], w: Option<&[f64]>, t_a: f64, t_b: f64) -> f64 {
+        self.integrate_where(u, w, t_a, t_b, |_| true)
+    }
+
+    /// Like [`Self::integrate`], only over the segments k (ending at `times[k]`) where
+    /// `keep(k)` is true.
+    pub(crate) fn integrate_where(
+        &self,
+        u: &[f64],
+        w: Option<&[f64]>,
+        t_a: f64,
+        t_b: f64,
+        keep: impl Fn(usize) -> bool,
+    ) -> f64 {
+        let t = &self.times;
+        let mut sum = 0.0;
+        for k in 1..t.len() {
+            let (t0, t1) = (t[k - 1], t[k]);
+            let (s0, s1) = (t0.max(t_a), t1.min(t_b));
+            if s1 <= s0 || !keep(k) {
+                continue;
+            }
+            let at = |y: &[f64], s: f64| y[k - 1] + (y[k] - y[k - 1]) * (s - t0) / (t1 - t0);
+            let (u0, u1) = (at(u, s0), at(u, s1));
+            let (w0, w1) = match w {
+                Some(w) => (at(w, s0), at(w, s1)),
+                None => (1.0, 1.0),
+            };
+            sum += (s1 - s0) / 6.0 * (2.0 * u0 * w0 + u0 * w1 + u1 * w0 + 2.0 * u1 * w1);
+        }
+        sum
+    }
+
+    /// Value of waveform `y` at time `t` (s), linear between points; the right limit at an
+    /// event time; clamped to the first/last point outside the range.
+    pub fn value_at(&self, y: &[f64], t: f64) -> f64 {
+        let ts = &self.times;
+        let k = ts.partition_point(|&s| s <= t);
+        if k == 0 {
+            return y[0];
+        }
+        if k == ts.len() {
+            return y[k - 1];
+        }
+        let (t0, t1) = (ts[k - 1], ts[k]);
+        y[k - 1] + (y[k] - y[k - 1]) * (t - t0) / (t1 - t0)
+    }
+}
+
+/// Node voltages (V) and element currents (A) at one instant.
+#[derive(Debug, Clone)]
+struct Sol {
+    v: Vec<f64>,
+    i: Vec<f64>,
+}
+
+impl Sol {
+    fn volt(&self, n: NodeId) -> f64 {
+        n.0.checked_sub(1).map_or(0.0, |k| self.v[k])
+    }
+}
+
+/// Precomputed layouts of one circuit.
+struct Engine<'c> {
+    c: &'c Circuit,
+    n_nodes: usize,
+    /// Branch per element in the step system (sources, inductors, switches, diodes).
+    map: Vec<Option<usize>>,
+    nb: usize,
+    /// Branch per element in the consistent system (also capacitors).
+    map_c: Vec<Option<usize>>,
+    nb_c: usize,
+    /// State index per element (capacitors and inductors).
+    state_of: Vec<Option<usize>>,
+    abs_tol: f64,
+}
+
+fn layout(c: &Circuit, with_caps: bool) -> (Vec<Option<usize>>, usize) {
+    let mut n = 0;
+    let map = c
+        .elements
+        .iter()
+        .map(|e| {
+            let has = e.has_branch_current()
+                || e.is_switched()
+                || (with_caps && matches!(e.kind, ElementKind::Capacitor { .. }));
+            has.then(|| {
+                n += 1;
+                n - 1
+            })
+        })
+        .collect();
+    (map, n)
+}
+
+impl Engine<'_> {
+    fn ev(&self, sol: &Sol, j: usize) -> f64 {
+        let e = &self.c.elements[j];
+        sol.volt(e.a) - sol.volt(e.b)
+    }
+
+    /// Consistent solution at `t` for states `x` and switch states `on`.
+    fn consistent(&self, t: f64, x: &[f64], on: &[bool]) -> Result<Sol> {
+        let mut sys = MnaSystem::new(self.n_nodes, self.nb_c);
+        for (j, e) in self.c.elements.iter().enumerate() {
+            let s = self.state_of[j].map_or(0.0, |k| x[k]);
+            e.stamp_consistent(&mut sys, self.map_c[j], t, s, on[j]);
+        }
+        let x_sol = Lu::factor(sys.a.clone(), sys.dim)?.solve(&sys.b)?;
+        let v = x_sol[..self.n_nodes].to_vec();
+        let mut sol = Sol {
+            v,
+            i: vec![0.0; self.c.elements.len()],
+        };
+        for (j, e) in self.c.elements.iter().enumerate() {
+            sol.i[j] = match (&e.kind, self.map_c[j]) {
+                (ElementKind::Resistor { r }, _) => self.ev(&sol, j) / r,
+                (ElementKind::CurrentSource(w), _) => w.value(t),
+                (_, Some(br)) => x_sol[sys.branch_row(br)],
+                _ => 0.0,
+            };
+        }
+        Ok(sol)
+    }
+
+    /// Settles the diode states at `t` (module docs). With `reset` all diodes start off.
+    fn settle(&self, t: f64, x: &[f64], on: &mut [bool], reset: bool) -> Result<Sol> {
+        let diodes: Vec<usize> = (0..on.len())
+            .filter(|&j| matches!(self.c.elements[j].kind, ElementKind::Diode { .. }))
+            .collect();
+        if reset {
+            diodes.iter().for_each(|&j| on[j] = false);
+        }
+        let max_iter = 4 * diodes.len() + 4;
+        for _ in 0..max_iter {
+            let sol = self.consistent(t, x, on)?;
+            let (mut off_j, mut off_i) = (None, -self.abs_tol);
+            let (mut on_j, mut on_v) = (None, self.abs_tol);
+            for &j in &diodes {
+                let v_f0 = match self.c.elements[j].kind {
+                    ElementKind::Diode { v_f0, .. } => v_f0,
+                    _ => 0.0,
+                };
+                if on[j] && sol.i[j] < off_i {
+                    (off_j, off_i) = (Some(j), sol.i[j]);
+                }
+                let over = self.ev(&sol, j) - v_f0;
+                if !on[j] && over > on_v {
+                    (on_j, on_v) = (Some(j), over);
+                }
+            }
+            match off_j.or(on_j) {
+                Some(j) => on[j] = !on[j],
+                None => return Ok(sol),
+            }
+        }
+        Err(Error::NoConvergence {
+            iterations: max_iter,
+        })
+    }
+
+    /// Diode sign-change indicator of element `j` in its current state: positive while the
+    /// state is consistent (on: i + abs_tol, off: v_f0 + abs_tol − v_ak).
+    fn indicator(&self, sol: &Sol, j: usize, on: bool) -> Option<f64> {
+        match self.c.elements[j].kind {
+            ElementKind::Diode { v_f0, .. } => Some(if on {
+                sol.i[j] + self.abs_tol
+            } else {
+                v_f0 + self.abs_tol - self.ev(sol, j)
+            }),
+            _ => None,
+        }
+    }
+
+    /// Earliest diode sign change in a step from `s0` to `s1`: (fraction of the step, element).
+    fn crossing(&self, s0: &Sol, s1: &Sol, on: &[bool]) -> Option<(f64, usize)> {
+        let mut best: Option<(f64, usize)> = None;
+        for (j, &st) in on.iter().enumerate() {
+            let (Some(g0), Some(g1)) = (self.indicator(s0, j, st), self.indicator(s1, j, st))
+            else {
+                continue;
+            };
+            if g1 < 0.0 {
+                let frac = if g0 > 0.0 { g0 / (g0 - g1) } else { 0.0 };
+                if best.is_none_or(|(f, _)| frac < f) {
+                    best = Some((frac, j));
+                }
+            }
+        }
+        best
+    }
+
+    fn set_gates(&self, t: f64, on: &mut [bool]) {
+        for (j, e) in self.c.elements.iter().enumerate() {
+            if let ElementKind::Switch { gate, .. } = &e.kind {
+                on[j] = gate.is_on(t + 1e-7 * gate.period());
+            }
+        }
+    }
+
+    fn next_gate_edge(&self, t: f64) -> f64 {
+        self.c
+            .elements
+            .iter()
+            .filter_map(|e| match &e.kind {
+                ElementKind::Switch { gate, .. } => Some(gate.next_edge(t)),
+                _ => None,
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    fn reactive_k(&self, j: usize) -> f64 {
+        match self.c.elements[j].kind {
+            ElementKind::Capacitor { c, .. } => c,
+            ElementKind::Inductor { l, .. } => l,
+            _ => 1.0,
+        }
+    }
+
+    /// y = k·dx/dt of a reactive element from a solution: capacitor current or inductor
+    /// voltage.
+    fn y_of(&self, sol: &Sol, j: usize) -> f64 {
+        match self.c.elements[j].kind {
+            ElementKind::Inductor { .. } => self.ev(sol, j),
+            _ => sol.i[j],
+        }
+    }
+}
+
+/// LU cache key: method, step bits and switch states.
+type LuKey = (StepMethod, u64, Vec<bool>);
+
+impl Circuit {
+    /// Adaptive-step transient of a circuit that may contain switches and diodes, from
+    /// `opts.t_start` to `opts.t_stop` (s); see the module `switching` docs for events and step
+    /// control.
+    ///
+    /// `x0` is the initial state per [`SwitchingResult::state_elements`] (capacitor voltages in
+    /// V, inductor currents in A); `None` takes `v0`/`i0` of the elements. Diode states at the
+    /// start are settled from all-off; no event is reported at `t_start`.
+    ///
+    /// Errors: [`Error::InvalidParameter`] for invalid circuit, options or `x0` length, or more
+    /// than [`MAX_SWITCHING_STEPS`] steps; [`Error::StepTooSmall`] when the error control needs
+    /// h < `h_min`; [`Error::SingularMatrix`] (e.g. a capacitor loop with voltage sources or
+    /// ideal switches); [`Error::NonFinite`]; [`Error::NoConvergence`] if diode states do not
+    /// settle at an event.
+    pub fn switching_transient(
+        &self,
+        opts: &SwitchingOptions,
+        x0: Option<&[f64]>,
+    ) -> Result<SwitchingResult> {
+        self.validate()?;
+        opts.validate()?;
+        let ne = self.elements.len();
+        let (map, nb) = layout(self, false);
+        let (map_c, nb_c) = layout(self, true);
+        let mut state_elements = Vec::new();
+        let state_of: Vec<Option<usize>> = self
+            .elements
+            .iter()
+            .enumerate()
+            .map(|(j, e)| {
+                matches!(
+                    e.kind,
+                    ElementKind::Capacitor { .. } | ElementKind::Inductor { .. }
+                )
+                .then(|| {
+                    state_elements.push(j);
+                    state_elements.len() - 1
+                })
+            })
+            .collect();
+        let eng = Engine {
+            c: self,
+            n_nodes: self.node_count(),
+            map,
+            nb,
+            map_c,
+            nb_c,
+            state_of,
+            abs_tol: opts.abs_tol,
+        };
+        let ns = state_elements.len();
+        let mut x: Vec<f64> = match x0 {
+            Some(x0) if x0.len() == ns && x0.iter().all(|v| v.is_finite()) => x0.to_vec(),
+            Some(_) => {
+                return Err(Error::InvalidParameter(format!(
+                    "x0 must have {ns} finite entries (V or A)"
+                )))
+            }
+            None => state_elements
+                .iter()
+                .map(|&j| match self.elements[j].kind {
+                    ElementKind::Capacitor { v0, .. } => v0,
+                    ElementKind::Inductor { i0, .. } => i0,
+                    _ => 0.0,
+                })
+                .collect(),
+        };
+
+        let mut t = opts.t_start;
+        let mut on = vec![false; ne];
+        eng.set_gates(t, &mut on);
+        let mut sol = eng.settle(t, &x, &mut on, true)?;
+        let mut res = SwitchingResult {
+            times: Vec::new(),
+            node_voltages: vec![Vec::new(); eng.n_nodes],
+            element_currents: vec![Vec::new(); ne],
+            on_states: vec![Vec::new(); ne],
+            events: Vec::new(),
+            state_elements: state_elements.clone(),
+            final_state: Vec::new(),
+            steps_accepted: 0,
+            steps_rejected: 0,
+            late_events: 0,
+            abs_tol: opts.abs_tol,
+        };
+        let record = |res: &mut SwitchingResult, t: f64, sol: &Sol, on: &[bool]| {
+            if t < opts.record_from {
+                return;
+            }
+            res.times.push(t);
+            for (w, v) in res.node_voltages.iter_mut().zip(&sol.v) {
+                w.push(*v);
+            }
+            for (j, (w, i)) in res.element_currents.iter_mut().zip(&sol.i).enumerate() {
+                w.push(*i);
+                if self.elements[j].is_switched() {
+                    res.on_states[j].push(on[j]);
+                }
+            }
+        };
+        record(&mut res, t, &sol, &on);
+
+        // Integration history and LTE data of the current segment (since the last event).
+        let mut hist: Vec<History> = Vec::new();
+        let mut seg: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut d0: Vec<f64> = Vec::new();
+        let restart = |sol: &Sol,
+                       x: &[f64],
+                       t: f64,
+                       hist: &mut Vec<History>,
+                       seg: &mut Vec<Vec<(f64, f64)>>,
+                       d0: &mut Vec<f64>| {
+            *hist = state_elements
+                .iter()
+                .enumerate()
+                .map(|(k, &j)| History {
+                    x: x[k],
+                    x_prev: x[k],
+                    y: eng.y_of(sol, j),
+                })
+                .collect();
+            *seg = x.iter().map(|&v| vec![(t, v)]).collect();
+            *d0 = state_elements
+                .iter()
+                .map(|&j| eng.y_of(sol, j) / eng.reactive_k(j))
+                .collect();
+        };
+        restart(&sol, &x, t, &mut hist, &mut seg, &mut d0);
+        let mut scale: Vec<f64> = x.iter().map(|v| v.abs()).collect();
+
+        let mut lu_cache: Option<(LuKey, Lu)> = None;
+        let mut h = opts.h_max;
+        // Located diode event: (time, refinements so far).
+        let mut pending: Option<(f64, usize)> = None;
+        // Consecutive state flips at the step start without a step (guard against a loop).
+        let mut zero_flips = 0;
+        let mut sys = MnaSystem::new(eng.n_nodes, eng.nb);
+        while t < opts.t_stop {
+            if res.steps_accepted + res.steps_rejected >= MAX_SWITCHING_STEPS {
+                return Err(Error::InvalidParameter(format!(
+                    "more than {MAX_SWITCHING_STEPS} steps: raise h_max or shorten the run"
+                )));
+            }
+            let gate_bp = eng.next_gate_edge(t);
+            let mut bp = gate_bp.min(opts.t_stop);
+            if let Some((te, _)) = pending {
+                bp = bp.min(te);
+            }
+            let first = seg.first().is_none_or(|s| s.len() == 1);
+            let mut t1 = t + h.min(opts.h_max);
+            if t1 >= bp - 0.01 * (t1 - t) {
+                t1 = bp;
+            }
+            let ht = t1 - t;
+
+            let (new, x1, y1) = eng.step(&mut sys, &mut lu_cache, t1, ht, &hist, &on)?;
+            // First step after an event: no x‴ estimate from the segment yet; estimate the
+            // LTE by step doubling (two half steps, Richardson: LTE ≈ 4/3·|x_h/2 − x_h| for a
+            // second-order method).
+            let x_half = if first && ns > 0 {
+                let tm = t + 0.5 * ht;
+                let (_, xm, ym) = eng.step(&mut sys, &mut lu_cache, tm, tm - t, &hist, &on)?;
+                let hm: Vec<History> = xm
+                    .iter()
+                    .zip(&ym)
+                    .zip(&hist)
+                    .map(|((&x, &y), h0)| History { x, x_prev: h0.x, y })
+                    .collect();
+                Some(eng.step(&mut sys, &mut lu_cache, t1, t1 - tm, &hm, &on)?.1)
+            } else {
+                None
+            };
+
+            // Local truncation error.
+            let mut r: f64 = 0.0;
+            for k in 0..ns {
+                let s = &seg[k];
+                let lte = if let Some(xh) = &x_half {
+                    (xh[k] - x1[k]).abs() * 4.0 / 3.0
+                } else {
+                    ht.powi(3) / 12.0 * (6.0 * dd3(s, (t1, x1[k]), d0[k])).abs()
+                };
+                let sc = scale[k].max(x1[k].abs());
+                r = r.max(lte / (opts.abs_tol + opts.rel_tol * sc));
+            }
+            let p = 2.0;
+            let fac = if r > 0.0 {
+                (0.9 * r.powf(-1.0 / (p + 1.0))).clamp(0.2, 2.0)
+            } else {
+                2.0
+            };
+            if r > 1.0 {
+                res.steps_rejected += 1;
+                let h_new = ht * fac;
+                if h_new < opts.h_min {
+                    return Err(Error::StepTooSmall { t, h: h_new });
+                }
+                h = h_new;
+                continue;
+            }
+
+            // Diode sign change inside the step: retake the step up to the crossing.
+            let refinements = pending.map_or(0, |(_, n)| n);
+            let mut flips: Vec<usize> = Vec::new();
+            if let Some((frac, j)) = eng.crossing(&sol, &new, &on) {
+                let at_pending = pending.is_some_and(|(te, _)| te == t1);
+                if frac * ht <= 1e-9 * ht.max(opts.h_min) {
+                    // Crossing at the step start: flip now, without a step.
+                    res.steps_rejected += 1;
+                    zero_flips += 1;
+                    if zero_flips > 4 * ne + 4 {
+                        return Err(Error::NoConvergence {
+                            iterations: zero_flips,
+                        });
+                    }
+                    pending = None;
+                    let before = sol.clone();
+                    let before_on = on.clone();
+                    on[j] = !on[j];
+                    sol = eng.settle(t, &x, &mut on, false)?;
+                    if on != before_on {
+                        push_events(&mut res, &eng, t, &before, &before_on, &sol, &on, opts);
+                        record(&mut res, t, &sol, &on);
+                        restart(&sol, &x, t, &mut hist, &mut seg, &mut d0);
+                    }
+                    continue;
+                }
+                if refinements < MAX_EVENT_REFINEMENTS && !(at_pending && frac > 1.0 - 1e-9) {
+                    res.steps_rejected += 1;
+                    pending = Some((t + frac * ht, refinements + 1));
+                    continue;
+                }
+                flips.push(j);
+            } else if pending.is_some_and(|(te, _)| te == t1) {
+                // Reached the located instant without a sign change: the indicator is within
+                // the interpolation error of 0, change the state here.
+                let d = eng.diode_nearest_zero(&new, &on);
+                flips.extend(d);
+            }
+            if !flips.is_empty() && refinements >= MAX_EVENT_REFINEMENTS {
+                res.late_events += 1;
+            }
+            pending = None;
+
+            // Accept.
+            res.steps_accepted += 1;
+            for k in 0..ns {
+                let s = &mut seg[k];
+                s.push((t1, x1[k]));
+                if s.len() > 4 {
+                    s.remove(1);
+                }
+                scale[k] = scale[k].max(x1[k].abs());
+                hist[k] = History {
+                    x: x1[k],
+                    x_prev: hist[k].x,
+                    y: y1[k],
+                };
+            }
+            let shortened = t1 == bp;
+            h = if shortened { h.max(ht * fac) } else { ht * fac }.min(opts.h_max);
+            zero_flips = 0;
+            t = t1;
+            x = x1;
+            sol = new;
+            record(&mut res, t, &sol, &on);
+            if t >= opts.t_stop {
+                break;
+            }
+
+            let gate_event = t == gate_bp;
+            if gate_event || !flips.is_empty() {
+                let before = sol.clone();
+                let before_on = on.clone();
+                if gate_event {
+                    eng.set_gates(t, &mut on);
+                }
+                for j in flips {
+                    on[j] = !on[j];
+                }
+                sol = eng.settle(t, &x, &mut on, gate_event)?;
+                if on != before_on {
+                    push_events(&mut res, &eng, t, &before, &before_on, &sol, &on, opts);
+                    record(&mut res, t, &sol, &on);
+                    restart(&sol, &x, t, &mut hist, &mut seg, &mut d0);
+                } else {
+                    sol = before;
+                }
+            }
+        }
+        res.final_state = x;
+        Ok(res)
+    }
+}
+
+impl Engine<'_> {
+    /// One trapezoidal step to `t1` (s) of length `ht` (s) from the histories `hist` with
+    /// switch states `on`. Returns the solution and the new states x and y = k·dx/dt. The LU
+    /// factors are cached per (step, states).
+    fn step(
+        &self,
+        sys: &mut MnaSystem,
+        lu_cache: &mut Option<(LuKey, Lu)>,
+        t1: f64,
+        ht: f64,
+        hist: &[History],
+        on: &[bool],
+    ) -> Result<(Sol, Vec<f64>, Vec<f64>)> {
+        let method = StepMethod::Trapezoidal;
+        let (ne, ns) = (self.c.elements.len(), hist.len());
+        let key: LuKey = (method, ht.to_bits(), on.to_vec());
+        if lu_cache.as_ref().map(|(k, _)| k) != Some(&key) {
+            sys.a.iter_mut().for_each(|v| *v = 0.0);
+            for (j, e) in self.c.elements.iter().enumerate() {
+                e.stamp_transient(sys, self.map[j], ht, method);
+                if let Some(br) = self.map[j].filter(|_| e.is_switched()) {
+                    e.stamp_switched(sys, br, on[j]);
+                }
+            }
+            *lu_cache = Some((key, Lu::factor(sys.a.clone(), sys.dim)?));
+        }
+        sys.b.iter_mut().for_each(|v| *v = 0.0);
+        let none = History::default();
+        for (j, e) in self.c.elements.iter().enumerate() {
+            let hs = self.state_of[j].map_or(&none, |k| &hist[k]);
+            e.stamp_rhs(sys, self.map[j], t1, ht, method, hs);
+            // Right-hand side of an on-diode: v_f0 (stamp_switched, matrix done above).
+            if let (Some(br), ElementKind::Diode { v_f0, .. }) = (self.map[j], &e.kind) {
+                if on[j] {
+                    let k = sys.branch_row(br);
+                    sys.b[k] += v_f0;
+                }
+            }
+        }
+        let xs = lu_cache
+            .as_ref()
+            .map(|(_, f)| f.solve(&sys.b))
+            .expect("factorised")?;
+        let mut new = Sol {
+            v: xs[..self.n_nodes].to_vec(),
+            i: vec![0.0; ne],
+        };
+        let mut x1 = vec![0.0; ns];
+        let mut y1 = vec![0.0; ns];
+        for (j, e) in self.c.elements.iter().enumerate() {
+            let v = new.volt(e.a) - new.volt(e.b);
+            new.i[j] = match (&e.kind, self.map[j]) {
+                (ElementKind::Resistor { r }, _) => v / r,
+                (ElementKind::CurrentSource(w), _) => w.value(t1),
+                (ElementKind::Capacitor { c, .. }, _) => {
+                    let k = self.state_of[j].expect("state");
+                    x1[k] = v;
+                    y1[k] = alpha(method, *c, ht) * v - beta(method, *c, ht, &hist[k]);
+                    y1[k]
+                }
+                (ElementKind::Inductor { .. }, Some(br)) => {
+                    let k = self.state_of[j].expect("state");
+                    x1[k] = xs[sys.branch_row(br)];
+                    y1[k] = v;
+                    x1[k]
+                }
+                (_, Some(br)) => xs[sys.branch_row(br)],
+                _ => 0.0,
+            };
+        }
+
+        Ok((new, x1, y1))
+    }
+
+    /// The diode whose indicator is closest to zero (used when a located event instant is
+    /// reached without a sign change).
+    fn diode_nearest_zero(&self, sol: &Sol, on: &[bool]) -> Option<usize> {
+        (0..on.len())
+            .filter_map(|j| self.indicator(sol, j, on[j]).map(|g| (g.abs(), j)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, j)| j)
+    }
+}
+
+/// Appends the state changes between `before_on` and `on` at time `t` (s).
+#[allow(clippy::too_many_arguments)]
+fn push_events(
+    res: &mut SwitchingResult,
+    eng: &Engine,
+    t: f64,
+    before: &Sol,
+    before_on: &[bool],
+    after: &Sol,
+    on: &[bool],
+    opts: &SwitchingOptions,
+) {
+    if t < opts.record_from {
+        return;
+    }
+    for j in 0..on.len() {
+        if on[j] == before_on[j] {
+            continue;
+        }
+        let (current, voltage) = if on[j] {
+            (after.i[j], eng.ev(before, j))
+        } else {
+            (before.i[j], eng.ev(after, j))
+        };
+        res.events.push(SwitchingEvent {
+            t,
+            element: j,
+            on: on[j],
+            current,
+            voltage,
+        });
+    }
+}
+
+/// Third divided difference f[t₀,…,t₃] of the segment points `s` (oldest first, at most 4
+/// kept, the first one is the segment start) plus the candidate point `p`. With only three
+/// points (segment start, one step, candidate) the Hermite form f[t₀,t₀,t₁,t₂] uses the exact
+/// derivative `d0` at the segment start.
+fn dd3(s: &[(f64, f64)], p: (f64, f64), d0: f64) -> f64 {
+    let mut pts: Vec<(f64, f64)> = s.to_vec();
+    pts.push(p);
+    let n = pts.len();
+    if n >= 4 {
+        let q = &pts[n - 4..];
+        let d1 = |a: (f64, f64), b: (f64, f64)| (b.1 - a.1) / (b.0 - a.0);
+        let (a, b, c) = (d1(q[0], q[1]), d1(q[1], q[2]), d1(q[2], q[3]));
+        let (ab, bc) = ((b - a) / (q[2].0 - q[0].0), (c - b) / (q[3].0 - q[1].0));
+        (bc - ab) / (q[3].0 - q[0].0)
+    } else {
+        // n == 3: nodes t0, t0, t1, t2.
+        let (t0, t1, t2) = (pts[0].0, pts[1].0, pts[2].0);
+        let f01 = (pts[1].1 - pts[0].1) / (t1 - t0);
+        let f12 = (pts[2].1 - pts[1].1) / (t2 - t1);
+        let f001 = (f01 - d0) / (t1 - t0);
+        let f012 = (f12 - f01) / (t2 - t0);
+        (f012 - f001) / (t2 - t0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pwm_edges_and_states() {
+        // T = 10 µs, D = 0.3, dead time 1 µs: high side on [1, 3) µs, low side on [4, 10) µs.
+        let hs = Pwm {
+            t_dead: 1e-6,
+            ..Pwm::new(1e5, 0.3)
+        };
+        let ls = hs.complement();
+        assert!(!hs.is_on(0.5e-6) && hs.is_on(2e-6) && !hs.is_on(3.5e-6));
+        assert!(!ls.is_on(3.5e-6) && ls.is_on(5e-6) && !ls.is_on(10.5e-6));
+        assert!((hs.next_edge(0.0) - 1e-6).abs() < 1e-18);
+        assert!((hs.next_edge(1e-6) - 3e-6).abs() < 1e-18);
+        assert!((ls.next_edge(3e-6) - 4e-6).abs() < 1e-18);
+        assert!((ls.next_edge(4e-6) - 10e-6).abs() < 1e-18);
+        assert!(hs.validate("S").is_ok());
+        let bad = Pwm {
+            t_dead: 3e-6,
+            ..hs.clone()
+        };
+        assert!(bad.validate("S").is_err());
+    }
+
+    #[test]
+    fn fixed_step_analyses_reject_switches() {
+        let mut c = Circuit::new();
+        let a = c.add_node("a");
+        c.resistor("R", a, NodeId::GROUND, 1.0)
+            .diode("D", a, NodeId::GROUND, 0.0, 1e6, 0.7);
+        assert!(matches!(
+            c.dc_operating_point(),
+            Err(Error::InvalidParameter(_))
+        ));
+    }
+
+    #[test]
+    fn dd3_of_cubic() {
+        // x = t³: third divided difference 1 on any nodes; Hermite with x'(0) = 0 too.
+        let f = |t: f64| t * t * t;
+        let s = [(0.0, 0.0), (0.5, f(0.5)), (1.2, f(1.2))];
+        assert!((dd3(&s, (2.0, f(2.0)), 0.0) - 1.0).abs() < 1e-12);
+        assert!((dd3(&s[..2], (1.2, f(1.2)), 0.0) - 1.0).abs() < 1e-12);
+    }
+}
