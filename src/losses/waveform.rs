@@ -203,7 +203,10 @@ impl InductorParams {
     ///   is `I_rms²·R_dc(T)` exactly for every N.
     /// - Core: iGSE ([`super::SteinmetzParams::p_v_piecewise_linear`], Venkatachalam 2002,
     ///   eq. (13)) of `B(t) = L·i(t)/(N·A_e)` (linear inductor, λ = L·i = N·A_e·B) on the
-    ///   corner points of the current, times V_e. DC bias is not modelled.
+    ///   corner points of the current, times V_e. DC bias is not modelled. The inductor
+    ///   current is continuous, so the core loss assumes no jumps: at a repeated time point
+    ///   only the right limit is used (a jump, or an end value ≠ start value, is closed by a
+    ///   linear segment instead of the infinite dB/dt the iGSE would give it).
     /// - Warnings: [`SteinmetzFitRange::check`] at f_0, B̂ and `t_winding` when `fit` is given.
     ///
     /// For a CCM buck the triangular current gives the analytic

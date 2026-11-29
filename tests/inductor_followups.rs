@@ -251,8 +251,10 @@ fn general_core() -> SteinmetzParams {
 /// Mode 3, CCM: ideal switches, current-sink load and a large output capacitor give a
 /// triangular inductor current, so the losses from the simulated current equal the analytic
 /// operating-point model (iGSE of the triangle, harmonic winding loss with F_R(f) from a
-/// table) within 1 % (acceptance of #146; the residual is the 200 mV-order output ripple and
-/// the finite number of listed harmonics).
+/// table). Acceptance of #146 is 1 %; the test uses rel 1e-3. Reason: the only modelled
+/// deviation from the ideal triangle is the output-voltage ripple ΔV ≈ ΔI/(8·f·C) =
+/// 4.09/(8·1e5·1e-3) ≈ 5 mV (4e-4 of V_out), which changes the ramp slopes by the same order;
+/// the observed deviation is ≤ 2e-4 (core), the harmonic truncation is covered by the tail.
 #[test]
 fn mode3_ccm_inductor_losses_match_analytic() {
     let op = BuckOperatingPoint::from_inductance(48.0, 12.0, 10.0, 22e-6, 100e3).unwrap();
@@ -274,9 +276,9 @@ fn mode3_ccm_inductor_losses_match_analytic() {
     let ind = inductor(general_core(), ac_table());
     let sim = r.inductor_losses("L", &ind, 60.0, None).unwrap();
     let ana = op.inductor_losses(&ind, 60.0).unwrap();
-    assert_rel("p_core", sim.losses.p_core, ana.p_core, 1e-2);
-    assert_rel("p_winding", sim.losses.p_winding, ana.p_winding, 1e-2);
-    assert_rel("total", sim.losses.total(), ana.total(), 1e-2);
+    assert_rel("p_core", sim.losses.p_core, ana.p_core, 1e-3);
+    assert_rel("p_winding", sim.losses.p_winding, ana.p_winding, 1e-3);
+    assert_rel("total", sim.losses.total(), ana.total(), 1e-3);
     assert!(r.inductor_losses("C", &ind, 60.0, None).is_err());
     let c = r
         .inductor_losses_coupled("L", &ind, 10.0, 40.0, None)
