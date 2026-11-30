@@ -81,7 +81,8 @@ pub enum LossWarning {
     BuckDiscontinuousConduction { i_out: f64, half_ripple: f64 },
     /// The inductor core carries a DC flux density `b_dc` in T (signed, `B_dc = L·I_dc/(N·A_e)`)
     /// with `|b_dc|` above [`DC_BIAS_RATIO_THRESHOLD`] times half the peak-to-peak AC swing
-    /// `delta_b` in T (> 0): the flux is unipolar. The Steinmetz / iGSE core loss is evaluated
+    /// `delta_b` in T (> 0): the mean flux lies above half the swing (unipolar flux for waveforms
+    /// symmetric about their mean, such as the CCM triangle). The Steinmetz / iGSE core loss is evaluated
     /// from the AC swing only, as if `b_dc` were 0; under DC bias the real loss is typically
     /// higher (Mühlethaler et al., IEEE TPEL 27(2), 2012), so the core loss is not covered by
     /// the model. See [`dc_bias_warnings`].
@@ -105,7 +106,8 @@ pub enum LossWarning {
 /// in general towards higher loss. The size of that change depends on H_dc and the material,
 /// which the model does not have; so no literature value gives a sharp limit, and this ratio is
 /// an engineering threshold. 1 is the point where the flux becomes unipolar
-/// (`|B_dc| > ΔB/2` ⇔ B(t) never changes sign): the minor loop then lies entirely on one side
+/// for waveforms symmetric about their mean (`|B_dc| > ΔB/2` ⇔ B(t) never changes sign; a DCM
+/// waveform is unipolar with a mean below its midpoint and is not flagged): the minor loop then lies entirely on one side
 /// of the B–H curve, qualitatively outside the conditions of the fit. For a linear inductor
 /// `B_dc/(ΔB/2) = 2·I_dc/ΔI`, so in a CCM buck the warning appears whenever
 /// `I_out > ΔI/2`, i.e. at every CCM point away from the CCM/DCM boundary.
