@@ -83,15 +83,18 @@ fn ripple_from_inductance_closed_form() {
     assert!(BuckOperatingPoint::ripple_from_inductance(12.0, 48.0, 1e-6, 200e3).is_err());
 }
 
-/// B̂ = ΔB/2 with ΔB = (V_in − V_out)·D/(f_sw·N·A_e) = 9/(200e3·10·50e-6) = 0.09 T. A warning
-/// appears just outside each bound and none just inside; the loss value is still returned.
+/// B̂ = ΔB/2 with ΔB = (V_in − V_out)·D/(f_sw·N·A_e) = 9/(200e3·10·50e-6) = 0.09 T. The
+/// frequency is checked at the iGSE equivalent frequencies of the two flux ramps
+/// (P6-CORE-01): D = 12/48 = 0.25, T = 5 µs, on-time 1.25 µs → 1/(2·1.25 µs) = 400 kHz,
+/// off-time 3.75 µs → 1/(2·3.75 µs) = 133.33 kHz. A warning appears just outside each bound
+/// and none just inside; the loss value is still returned.
 #[test]
 fn fit_range_warning_just_outside_absent_inside() {
     let op = BuckOperatingPoint::from_inductance(48.0, 12.0, 20.0, 10e-6, 200e3).unwrap();
     let ind = inductor(quadratic_core(), AcResistanceFactor::None);
     let inside = SteinmetzFitRange {
-        f_min: Some(199e3),
-        f_max: Some(201e3),
+        f_min: Some(133.3e3),
+        f_max: Some(400.1e3),
         b_peak_min: Some(0.0449),
         b_peak_max: Some(0.0451),
         t_min: Some(99.0),
@@ -113,14 +116,14 @@ fn fit_range_warning_just_outside_absent_inside() {
         (
             FitQuantity::Frequency,
             SteinmetzFitRange {
-                f_max: Some(199.9e3),
+                f_max: Some(399.9e3),
                 ..inside
             },
         ),
         (
             FitQuantity::Frequency,
             SteinmetzFitRange {
-                f_min: Some(200.1e3),
+                f_min: Some(133.4e3),
                 ..inside
             },
         ),

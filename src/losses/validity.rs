@@ -4,11 +4,19 @@
 //! (frequency, peak flux density, temperature). [`SteinmetzFitRange`] states that range;
 //! [`SteinmetzFitRange::check`] returns a [`LossWarning`] for every quantity outside it. The
 //! loss value is still computed and returned; the warning tells the caller it is extrapolated.
+//! For triangular and piecewise-linear flux ([`SteinmetzFitRange::check_triangle`],
+//! [`SteinmetzFitRange::check_piecewise_linear`]) the frequency checked is the iGSE equivalent
+//! frequency of each linear segment.
 
 use serde::{Deserialize, Serialize};
 
-use super::igbt::check_finite;
+use super::igbt::{check_finite, check_non_negative};
+use super::magnetics::{
+    check_closed_period, piecewise_linear_equivalent_frequencies, triangle_equivalent_frequencies,
+};
 use super::InductorLosses;
+#[cfg(doc)]
+use super::SteinmetzParams;
 use crate::{Error, Result};
 
 /// Fit range of a set of Steinmetz parameters ([`super::SteinmetzParams`]): the measured
@@ -125,20 +133,163 @@ impl SteinmetzFitRange {
         ];
         let mut out = Vec::new();
         for (quantity, value, min, max) in items {
-            check_finite("fit-range operating point", value)?;
-            let below = min.is_some_and(|m| value < m);
-            let above = max.is_some_and(|m| value > m);
-            if below || above {
-                out.push(LossWarning::OutsideSteinmetzFitRange {
-                    quantity,
-                    value,
-                    min,
-                    max,
-                });
-            }
+            push_if_outside(&mut out, quantity, value, min, max)?;
         }
         Ok(out)
     }
+
+    /// Warnings for a triangular flux density of frequency `f` in Hz (finite, > 0),
+    /// peak-to-peak swing `delta_b` in T (finite, ≥ 0) and rise fraction `duty`
+    /// (dimensionless, 0 < D < 1), as in [`SteinmetzParams::p_v_triangle`], at core temperature
+    /// `t` in °C (finite; the winding temperature of the lumped inductor node).
+    ///
+    /// The frequency bounds are compared with the iGSE equivalent frequency of each ramp,
+    /// `f/(2D)` (rise) and `f/(2(1 − D))` (fall)
+    /// ([`triangle_equivalent_frequencies`]; Sullivan 2010, Mühlethaler
+    /// 2012), not with f; the peak flux bounds with B̂ = ΔB/2; the temperature bounds with `t`.
+    /// The result has the type of [`Self::check`], at most one
+    /// [`LossWarning::OutsideSteinmetzFitRange`] per bound: the highest ramp frequency if it
+    /// is above `f_max`, the lowest if it is below `f_min`, then B̂, then temperature. A zero
+    /// swing (no core loss) is not frequency-checked.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid range ([`Self::validate`]) or inputs,
+    /// [`Error::NonFinite`] on overflow.
+    pub fn check_triangle(
+        &self,
+        f: f64,
+        delta_b: f64,
+        duty: f64,
+        t: f64,
+    ) -> Result<Vec<LossWarning>> {
+        check_non_negative("flux swing delta_b (T)", delta_b)?;
+        let f_eq = triangle_equivalent_frequencies(f, duty)?;
+        let f_eq: &[f64] = if delta_b == 0.0 { &[] } else { &f_eq };
+        self.check_segments(f_eq, 0.5 * delta_b, t)
+    }
+
+    /// Warnings for a periodic piecewise-linear flux density (inputs as
+    /// [`SteinmetzParams::p_v_piecewise_linear`]: `period` in s, corner times `t_points` in s,
+    /// flux densities `b_points` in T) at core temperature `t` in °C (finite; the winding
+    /// temperature of the lumped inductor node).
+    ///
+    /// The frequency bounds are compared with the iGSE equivalent frequency
+    /// `f_eq,k = |ΔB_k|/(2·ΔB·Δt_k)` of every flux ramp (monotonic run between turning points;
+    /// [`piecewise_linear_equivalent_frequencies`], which also says how noise and idle
+    /// intervals are handled; Venkatachalam 2002 eq. (11), Sullivan 2010, Mühlethaler 2012),
+    /// the peak flux bounds with B̂ = ΔB/2 (ΔB = max b − min b, DC bias not modelled), the
+    /// temperature bounds with `t`. A sampled sine of frequency f gives f_eq ≈ f (within +0.5 %). Result as
+    /// [`Self::check`], at most one [`LossWarning::OutsideSteinmetzFitRange`] per bound: the
+    /// highest ramp frequency if it is above `f_max`, the lowest if it is below `f_min`, then
+    /// B̂, then temperature.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid range or waveform, [`Error::NonFinite`] on
+    /// overflow.
+    pub fn check_piecewise_linear(
+        &self,
+        period: f64,
+        t_points: &[f64],
+        b_points: &[f64],
+        t: f64,
+    ) -> Result<Vec<LossWarning>> {
+        let f_eq = piecewise_linear_equivalent_frequencies(period, t_points, b_points)?;
+        let b_max = b_points.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let b_min = b_points.iter().copied().fold(f64::INFINITY, f64::min);
+        self.check_segments(&f_eq, 0.5 * (b_max - b_min), t)
+    }
+
+    /// As [`Self::check_piecewise_linear`] for one closed period given with its closing point,
+    /// like [`SteinmetzParams::core_loss_closed_period`]: corner times `t_points` in s
+    /// (strictly increasing, at least 3), flux densities `b_points` in T with
+    /// `b[last] = b[0]`, period `t[last] − t[0]`; core temperature `t` in °C.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for different lengths, fewer than 3 points or an open
+    /// period; otherwise as [`Self::check_piecewise_linear`].
+    pub fn check_closed_period(
+        &self,
+        t_points: &[f64],
+        b_points: &[f64],
+        t: f64,
+    ) -> Result<Vec<LossWarning>> {
+        let n = check_closed_period(t_points, b_points)?;
+        self.check_piecewise_linear(t_points[n] - t_points[0], &t_points[..n], &b_points[..n], t)
+    }
+
+    /// Fit-range warnings for ramp equivalent frequencies `f_eq` in Hz (the highest if
+    /// above `f_max`, then the lowest if below `f_min`), peak flux density `b_peak` in T and
+    /// core temperature `t` in °C.
+    fn check_segments(&self, f_eq: &[f64], b_peak: f64, t: f64) -> Result<Vec<LossWarning>> {
+        self.validate()?;
+        let mut out = Vec::new();
+        for &f in f_eq {
+            check_finite("ramp equivalent frequency (Hz)", f)?;
+        }
+        if let Some(f_hi) = f_eq.iter().copied().reduce(f64::max) {
+            if self.f_max.is_some_and(|m| f_hi > m) {
+                push_if_outside(
+                    &mut out,
+                    FitQuantity::Frequency,
+                    f_hi,
+                    self.f_min,
+                    self.f_max,
+                )?;
+            }
+        }
+        if let Some(f_lo) = f_eq.iter().copied().reduce(f64::min) {
+            if self.f_min.is_some_and(|m| f_lo < m) {
+                push_if_outside(
+                    &mut out,
+                    FitQuantity::Frequency,
+                    f_lo,
+                    self.f_min,
+                    self.f_max,
+                )?;
+            }
+        }
+        push_if_outside(
+            &mut out,
+            FitQuantity::FluxDensityPeak,
+            b_peak,
+            self.b_peak_min,
+            self.b_peak_max,
+        )?;
+        push_if_outside(
+            &mut out,
+            FitQuantity::Temperature,
+            t,
+            self.t_min,
+            self.t_max,
+        )?;
+        Ok(out)
+    }
+}
+
+/// Pushes a [`LossWarning::OutsideSteinmetzFitRange`] when `value` (finite, unit of
+/// `quantity`) is below `min` or above `max` (inclusive bounds, `None` = not stated).
+fn push_if_outside(
+    out: &mut Vec<LossWarning>,
+    quantity: FitQuantity,
+    value: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+) -> Result<()> {
+    check_finite("fit-range operating point", value)?;
+    let below = min.is_some_and(|m| value < m);
+    let above = max.is_some_and(|m| value > m);
+    if below || above {
+        out.push(LossWarning::OutsideSteinmetzFitRange {
+            quantity,
+            value,
+            min,
+            max,
+        });
+    }
+    Ok(())
 }
 
 /// Summed losses of a converter in W: semiconductors plus inductor, with the warnings of the

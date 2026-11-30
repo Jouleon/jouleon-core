@@ -156,38 +156,12 @@ impl SteinmetzParams {
     /// period; [`Error::NonFinite`] on overflow.
     pub fn p_v_piecewise_linear(&self, period: f64, t: &[f64], b: &[f64]) -> Result<f64> {
         let k_i = self.k_i()?;
-        check_positive("period (s)", period)?;
-        if t.len() != b.len() || t.len() < 2 {
-            return Err(Error::InvalidParameter(format!(
-                "piecewise-linear flux needs t and b of equal length ≥ 2, got {} and {}",
-                t.len(),
-                b.len()
-            )));
-        }
-        for (&tj, &bj) in t.iter().zip(b) {
-            check_finite("time point t (s)", tj)?;
-            check_finite("flux density b (T)", bj)?;
-        }
-        if t.windows(2).any(|w| w[1] <= w[0]) || t[t.len() - 1] - t[0] >= period {
-            return Err(Error::InvalidParameter(
-                "time points t (s) must be strictly increasing and span less than one period"
-                    .into(),
-            ));
-        }
-        let b_max = b.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let b_min = b.iter().copied().fold(f64::INFINITY, f64::min);
-        let delta_b = b_max - b_min;
+        let (segments, delta_b) = piecewise_linear_segments(period, t, b)?;
         if delta_b == 0.0 {
             return Ok(0.0);
         }
-        let n = t.len();
         let mut sum = 0.0;
-        for j in 0..n {
-            let (dt, db) = if j + 1 < n {
-                (t[j + 1] - t[j], b[j + 1] - b[j])
-            } else {
-                (t[0] + period - t[n - 1], b[0] - b[n - 1])
-            };
+        for (dt, db) in segments {
             if db != 0.0 {
                 sum += db.abs().powf(self.alpha) * dt.powf(1.0 - self.alpha);
             }
@@ -275,22 +249,213 @@ impl SteinmetzParams {
     /// [`Error::InvalidParameter`] for different lengths, fewer than 3 points or an open
     /// period (`b[last] ≠ b[0]`); otherwise as [`Self::core_loss_piecewise_linear`].
     pub fn core_loss_closed_period(&self, t: &[f64], b: &[f64], v_e: f64) -> Result<CoreLoss> {
-        if t.len() != b.len() || t.len() < 3 {
-            return Err(Error::InvalidParameter(format!(
-                "closed piecewise-linear flux needs t and b of equal length ≥ 3, got {} and {}",
-                t.len(),
-                b.len()
-            )));
-        }
-        let n = t.len() - 1;
-        if b[n] != b[0] {
-            return Err(Error::InvalidParameter(format!(
-                "piecewise-linear flux period must be closed: b[last] = {} T ≠ b[0] = {} T",
-                b[n], b[0]
-            )));
-        }
+        let n = check_closed_period(t, b)?;
         self.core_loss_piecewise_linear(t[n] - t[0], &t[..n], &b[..n], v_e)
     }
+}
+
+/// Linear segments `(Δt_j, ΔB_j)` (s, T) of a periodic piecewise-linear flux density and its
+/// peak-to-peak swing `ΔB = max b − min b` in T, with the input rules of
+/// [`SteinmetzParams::p_v_piecewise_linear`]: `period` in s (> 0), corner points `(t[j], b[j])`
+/// (t in s strictly increasing and spanning less than one period, b in T finite, equal
+/// lengths ≥ 2), closed by the segment from the last point back to `(t[0] + period, b[0])`.
+fn piecewise_linear_segments(period: f64, t: &[f64], b: &[f64]) -> Result<(Vec<(f64, f64)>, f64)> {
+    check_positive("period (s)", period)?;
+    if t.len() != b.len() || t.len() < 2 {
+        return Err(Error::InvalidParameter(format!(
+            "piecewise-linear flux needs t and b of equal length ≥ 2, got {} and {}",
+            t.len(),
+            b.len()
+        )));
+    }
+    for (&tj, &bj) in t.iter().zip(b) {
+        check_finite("time point t (s)", tj)?;
+        check_finite("flux density b (T)", bj)?;
+    }
+    if t.windows(2).any(|w| w[1] <= w[0]) || t[t.len() - 1] - t[0] >= period {
+        return Err(Error::InvalidParameter(
+            "time points t (s) must be strictly increasing and span less than one period".into(),
+        ));
+    }
+    let b_max = b.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let b_min = b.iter().copied().fold(f64::INFINITY, f64::min);
+    let n = t.len();
+    let segments = (0..n)
+        .map(|j| {
+            if j + 1 < n {
+                (t[j + 1] - t[j], b[j + 1] - b[j])
+            } else {
+                (t[0] + period - t[n - 1], b[0] - b[n - 1])
+            }
+        })
+        .collect();
+    Ok((segments, b_max - b_min))
+}
+
+/// Smallest flux reversal that starts a new ramp in [`piecewise_linear_equivalent_frequencies`],
+/// as a fraction of the period's swing ΔB (dimensionless). Smaller reversals (solver noise,
+/// e.g. |i| ~ 1e-6·Î in a DCM idle interval) stay inside the ramp they occur in; their iGSE loss
+/// is below ~(1e-3)^α of the ramp's.
+pub const RAMP_REVERSAL_FRACTION: f64 = 1e-3;
+
+/// Segments of a ramp slower than this fraction of the ramp's flux-weighted mean slope
+/// (dimensionless) do not count towards the ramp duration in
+/// [`piecewise_linear_equivalent_frequencies`]: they are idle intervals (DCM zero current, a
+/// flat top), whose iGSE loss share is below ~(1e-2)^α.
+pub const RAMP_IDLE_SLOPE_FRACTION: f64 = 1e-2;
+
+/// iGSE equivalent frequency in Hz of every flux ramp of a periodic piecewise-linear flux
+/// density (inputs as [`SteinmetzParams::p_v_piecewise_linear`]: `period` in s, corner times
+/// `t` in s, flux densities `b` in T), in the time order of the ramps' starts.
+///
+/// A ramp k is a monotonic run of B(t) from one turning point to the next (rise or fall);
+/// reversals smaller than [`RAMP_REVERSAL_FRACTION`]·ΔB are not turning points, so sampled or
+/// noisy waveforms are not split into spurious ramps. With the ramp's flux change ΔB_k in T,
+/// its duration Δt_k in s (the sum of its segments, without the idle ones slower than
+/// [`RAMP_IDLE_SLOPE_FRACTION`] of its flux-weighted mean slope Σ|ΔB_j|·|ΔB_j/Δt_j| / Σ|ΔB_j|)
+/// and the swing ΔB of the period:
+///
+/// ```text
+/// f_eq,k = |ΔB_k| / (2 · ΔB · Δt_k)          (Hz)
+/// ```
+///
+/// A linear ramp spanning the full swing has `f_eq = 1/(2·Δt)`: it is half a period of the
+/// symmetric triangle of frequency f_eq, and its iGSE integrand `k_i·|dB/dt|^α·ΔB^(β−α)`
+/// (Venkatachalam 2002, eq. (11)) equals that triangle's, slope `2·f_eq·ΔB` (composite
+/// waveform hypothesis, C. R. Sullivan, J. H. Harris, E. Herbert, "Core loss predictions for
+/// general PWM waveforms from a simplified set of measured data", IEEE APEC 2010;
+/// J. Mühlethaler et al., "Improved core-loss calculation for magnetic components employed in
+/// power electronic systems", IEEE Trans. Power Electron. 27(2), 2012). A triangle of
+/// frequency f with rise fraction D thus has f/(2D) and f/(2(1 − D)).
+///
+/// Why ramps and not segments: the Steinmetz fit range is measured with sines. A sine of
+/// frequency f has two ramps of duration T/2 and so f_eq ≈ f (exact for coarse sampling; up to
+/// +0.5 % for very fine sampling, where the idle rule drops the flat tips near the peaks),
+/// whereas its single segments span 0 … (π/2)·f (flat near the peaks, steep at the zero
+/// crossings) and would warn although the sine is inside the range. Segments of a DCM idle
+/// interval carry no flux change and no loss; they are excluded from the duration, so the
+/// ramps keep their own frequency. Limitation: a ramp whose slope changes is checked at its
+/// mean slope; the iGSE loss of its steep part (∝ slope^α) is not checked separately.
+///
+/// These are the frequencies to compare with the frequency range of a Steinmetz fit
+/// ([`super::SteinmetzFitRange::check_piecewise_linear`]). A constant flux (ΔB = 0) gives an
+/// empty list.
+///
+/// # Errors
+///
+/// As [`SteinmetzParams::p_v_piecewise_linear`] for the waveform; [`Error::NonFinite`] when a
+/// frequency overflows (ramp too short).
+pub fn piecewise_linear_equivalent_frequencies(
+    period: f64,
+    t: &[f64],
+    b: &[f64],
+) -> Result<Vec<f64>> {
+    let (segments, delta_b) = piecewise_linear_segments(period, t, b)?;
+    if delta_b == 0.0 {
+        return Ok(Vec::new());
+    }
+    let n = b.len();
+    let h = RAMP_REVERSAL_FRACTION * delta_b;
+    // Turning points by a zigzag with hysteresis h, starting at the (first) global maximum.
+    let m = (0..n).fold(0, |a, i| if b[i] > b[a] { i } else { a });
+    let mut turns = vec![m];
+    let (mut rising, mut extreme, mut at) = (false, b[m], m);
+    for k in 1..=n {
+        let i = (m + k) % n;
+        let v = b[i];
+        if (rising && v > extreme) || (!rising && v < extreme) {
+            (extreme, at) = (v, i);
+        } else if (v - extreme).abs() > h {
+            turns.push(at);
+            (rising, extreme, at) = (!rising, v, i);
+        }
+    }
+    // The walk ends at the global maximum after a rise: `turns` holds m, then alternately a
+    // minimum and a maximum; the last ramp closes back to m.
+    let mut ramps: Vec<(usize, f64)> = Vec::with_capacity(turns.len());
+    for r in 0..turns.len() {
+        let (start, end) = (turns[r], turns[(r + 1) % turns.len()]);
+        let seg: Vec<(f64, f64)> = std::iter::successors(Some(start), |&j| {
+            let next = (j + 1) % n;
+            (next != end).then_some(next)
+        })
+        .map(|j| segments[j])
+        .collect();
+        let flux: f64 = seg.iter().map(|&(_, db)| db.abs()).sum();
+        if flux == 0.0 {
+            continue;
+        }
+        let mean_slope = seg.iter().map(|&(dt, db)| db * db / dt).sum::<f64>() / flux;
+        let dt_k: f64 = seg
+            .iter()
+            .filter(|&&(dt, db)| db.abs() / dt >= RAMP_IDLE_SLOPE_FRACTION * mean_slope)
+            .map(|&(dt, _)| dt)
+            .sum();
+        let f_eq = finite(
+            "ramp equivalent frequency f_eq (Hz)",
+            (b[end] - b[start]).abs() / (2.0 * delta_b * dt_k),
+        )?;
+        ramps.push((start, f_eq));
+    }
+    ramps.sort_by_key(|&(start, _)| start);
+    Ok(ramps.into_iter().map(|(_, f)| f).collect())
+}
+
+/// As [`piecewise_linear_equivalent_frequencies`] for one closed period given with its closing
+/// point, like [`SteinmetzParams::core_loss_closed_period`]: corner times `t` in s (strictly
+/// increasing, at least 3 points) and flux densities `b` in T with `b[last] = b[0]`; the period
+/// is `t[last] − t[0]`. Returns the segment equivalent frequencies in Hz.
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for different lengths, fewer than 3 points or an open period;
+/// otherwise as [`piecewise_linear_equivalent_frequencies`].
+pub fn closed_period_equivalent_frequencies(t: &[f64], b: &[f64]) -> Result<Vec<f64>> {
+    let n = check_closed_period(t, b)?;
+    piecewise_linear_equivalent_frequencies(t[n] - t[0], &t[..n], &b[..n])
+}
+
+/// Checks a closed piecewise-linear period (equal lengths ≥ 3, `b[last] = b[0]`) and returns
+/// the index of the closing point.
+pub(super) fn check_closed_period(t: &[f64], b: &[f64]) -> Result<usize> {
+    if t.len() != b.len() || t.len() < 3 {
+        return Err(Error::InvalidParameter(format!(
+            "closed piecewise-linear flux needs t and b of equal length ≥ 3, got {} and {}",
+            t.len(),
+            b.len()
+        )));
+    }
+    let n = t.len() - 1;
+    if b[n] != b[0] {
+        return Err(Error::InvalidParameter(format!(
+            "piecewise-linear flux period must be closed: b[last] = {} T ≠ b[0] = {} T",
+            b[n], b[0]
+        )));
+    }
+    Ok(n)
+}
+
+/// iGSE equivalent frequencies `[f_rise, f_fall]` in Hz of a triangular flux density of
+/// frequency `f` in Hz (finite, > 0) with rise fraction `duty` (dimensionless, 0 < D < 1), as
+/// in [`SteinmetzParams::p_v_triangle`]: both segments span the full swing, so
+/// ([`piecewise_linear_equivalent_frequencies`], Sullivan 2010, Mühlethaler 2012)
+///
+/// ```text
+/// f_rise = 1/(2·D·T) = f/(2D),   f_fall = 1/(2·(1 − D)·T) = f/(2(1 − D)),   T = 1/f.
+/// ```
+///
+/// A symmetric triangle (D = 0.5) gives f for both.
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for an invalid `f` or `duty`, [`Error::NonFinite`] on overflow.
+pub fn triangle_equivalent_frequencies(f: f64, duty: f64) -> Result<[f64; 2]> {
+    check_positive("frequency f (Hz)", f)?;
+    check_duty(duty)?;
+    Ok([
+        finite("rise equivalent frequency (Hz)", f / (2.0 * duty))?,
+        finite("fall equivalent frequency (Hz)", f / (2.0 * (1.0 - duty)))?,
+    ])
 }
 
 /// Core loss of a magnetic core: density and total.

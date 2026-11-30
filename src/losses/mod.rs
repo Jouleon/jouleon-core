@@ -24,10 +24,11 @@ pub mod waveform;
 
 pub use igbt::{DiodeParams, EnergyScaling, IgbtParams, SwitchOperatingPoint};
 pub use magnetics::{
-    dowell_factor, resistivity, triangle_current_spectrum, triangle_remainder_bound, AcFactorTable,
-    AcResistanceFactor, CoreLoss, CurrentSpectrum, DowellWinding, HarmonicLoss, InductorLosses,
-    InductorParams, SteinmetzParams, WindingLoss, WindingLossBreakdown, WindingResistance,
-    COPPER_RHO_20, COPPER_TC,
+    closed_period_equivalent_frequencies, dowell_factor, piecewise_linear_equivalent_frequencies,
+    resistivity, triangle_current_spectrum, triangle_equivalent_frequencies,
+    triangle_remainder_bound, AcFactorTable, AcResistanceFactor, CoreLoss, CurrentSpectrum,
+    DowellWinding, HarmonicLoss, InductorLosses, InductorParams, SteinmetzParams, WindingLoss,
+    WindingLossBreakdown, WindingResistance, COPPER_RHO_20, COPPER_TC,
 };
 
 use crate::Result;

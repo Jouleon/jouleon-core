@@ -982,14 +982,18 @@ impl BuckOperatingPoint {
         })
     }
 
-    /// Steinmetz fit-range warnings ([`SteinmetzFitRange::check`]) of the buck inductor at
-    /// f = f_sw in Hz, B̂ = ΔB/2 in T ([`Self::inductor_flux_swing`]; DC bias not modelled)
-    /// and core temperature `t_core` in °C (the inductor is one lumped thermal node, so pass
-    /// the winding temperature).
+    /// Steinmetz fit-range warnings ([`SteinmetzFitRange::check_triangle`]) of the buck
+    /// inductor's triangular flux: ΔB in T from [`Self::inductor_flux_swing`] (B̂ = ΔB/2, DC
+    /// bias not modelled), rising during D·T with D = [`Self::duty`]. The frequency bounds are
+    /// compared with the iGSE equivalent frequencies of the ramps, f_sw/(2D) (on-time) and
+    /// f_sw/(2(1 − D)) (off-time) in Hz (Sullivan 2010, Mühlethaler 2012), the same ramps
+    /// the core loss ([`Self::inductor_losses`]) is evaluated on; the temperature bounds with
+    /// `t_core` in °C (the inductor is one lumped thermal node, so pass the winding
+    /// temperature).
     ///
     /// # Errors
     ///
-    /// As [`Self::inductor_flux_swing`] and [`SteinmetzFitRange::check`].
+    /// As [`Self::inductor_flux_swing`] and [`SteinmetzFitRange::check_triangle`].
     pub fn inductor_fit_warnings(
         &self,
         inductor: &InductorParams,
@@ -997,7 +1001,7 @@ impl BuckOperatingPoint {
         t_core: f64,
     ) -> Result<Vec<LossWarning>> {
         let db = self.inductor_flux_swing(inductor.turns, inductor.a_e)?;
-        fit.check(self.f_sw, 0.5 * db, t_core)
+        fit.check_triangle(self.f_sw, db, self.duty(), t_core)
     }
 
     /// Total buck loss in W: switch losses ([`Self::losses`] at junction temperatures `t_j`,
