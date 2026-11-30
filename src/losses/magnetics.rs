@@ -329,7 +329,8 @@ pub const RAMP_IDLE_SLOPE_FRACTION: f64 = 1e-2;
 /// frequency f with rise fraction D thus has f/(2D) and f/(2(1 − D)).
 ///
 /// Why ramps and not segments: the Steinmetz fit range is measured with sines. A sine of
-/// frequency f, sampled at any resolution, has two ramps of duration T/2 and so f_eq = f,
+/// frequency f has two ramps of duration T/2 and so f_eq ≈ f (exact for coarse sampling; up to
+/// +0.5 % for very fine sampling, where the idle rule drops the flat tips near the peaks),
 /// whereas its single segments span 0 … (π/2)·f (flat near the peaks, steep at the zero
 /// crossings) and would warn although the sine is inside the range. Segments of a DCM idle
 /// interval carry no flux change and no loss; they are excluded from the duration, so the

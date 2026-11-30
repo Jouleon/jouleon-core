@@ -179,7 +179,7 @@ impl SteinmetzFitRange {
     /// [`piecewise_linear_equivalent_frequencies`], which also says how noise and idle
     /// intervals are handled; Venkatachalam 2002 eq. (11), Sullivan 2010, Mühlethaler 2012),
     /// the peak flux bounds with B̂ = ΔB/2 (ΔB = max b − min b, DC bias not modelled), the
-    /// temperature bounds with `t`. A sampled sine of frequency f gives f_eq = f. Result as
+    /// temperature bounds with `t`. A sampled sine of frequency f gives f_eq ≈ f (within +0.5 %). Result as
     /// [`Self::check`], at most one [`LossWarning::OutsideSteinmetzFitRange`] per bound: the
     /// highest ramp frequency if it is above `f_max`, the lowest if it is below `f_min`, then
     /// B̂, then temperature.
