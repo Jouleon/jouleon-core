@@ -6,8 +6,8 @@ use super::commutation::HardSwitchedCurrents;
 use crate::coupling::FixedPointOptions;
 use crate::losses::magnetics::{triangle_current_spectrum, triangle_remainder_bound};
 use crate::losses::{
-    CurrentSpectrum, InductorLosses, InductorParams, LossTotal, LossWarning, Losses, MosfetParams,
-    SteinmetzFitRange,
+    dc_bias_warnings, CurrentSpectrum, InductorLosses, InductorParams, LossTotal, LossWarning,
+    Losses, MosfetParams, SteinmetzFitRange,
 };
 use crate::thermal::{SharedHeatsink, SharedHeatsinkTemperatures};
 use crate::{Error, Result};
@@ -795,6 +795,62 @@ mod inductor_tests {
     }
 
     #[test]
+    fn dc_bias_closed_form() {
+        // 48 V → 12 V, 200 kHz, ΔI = 4 A: L = (48 − 12)·0.25/(4 A · 200 kHz) = 11.25 µH.
+        // N = 10, A_e = 50 mm²: ΔB = 0.09 T (flux_swing_faraday), ΔB/2 = 0.045 T.
+        // I_out = 20 A: B_dc = 11.25e-6 · 20 / (10 · 50e-6) = 0.45 T = 10 · ΔB/2 → warning.
+        let ind = inductor(AcResistanceFactor::None);
+        let b_dc = op().inductor_dc_flux_density(&ind).unwrap();
+        assert!((b_dc - 0.45).abs() < 1e-12, "{b_dc}");
+        let w = op().inductor_dc_bias_warnings(&ind, None).unwrap();
+        let [LossWarning::DcBiasNotModelled { b_dc, delta_b }] = w[..] else {
+            panic!("{w:?}")
+        };
+        assert!((b_dc - 0.45).abs() < 1e-12 && (delta_b - 0.09).abs() < 1e-12);
+        // Saturation: B_max = 0.45 + 0.045 = 0.495 T, above 0.49 T, not above 0.5 T.
+        let w = op().inductor_dc_bias_warnings(&ind, Some(0.49)).unwrap();
+        assert_eq!(w.len(), 2);
+        let LossWarning::FluxDensityAboveSaturation { b_max, b_sat } = w[1] else {
+            panic!("{w:?}")
+        };
+        assert!((b_max - 0.495).abs() < 1e-12 && b_sat == 0.49);
+        assert_eq!(
+            op().inductor_dc_bias_warnings(&ind, Some(0.5))
+                .unwrap()
+                .len(),
+            1
+        );
+        // At the CCM boundary I_out = ΔI/2 = 2 A: B_dc = 0.045 T = ΔB/2 → no warning
+        // (strict threshold); just above it, I_out = 2.1 A: B_dc = 0.04725 T → warning.
+        let at = |i_out| BuckOperatingPoint { i_out, ..op() };
+        assert!((at(2.0).inductor_dc_flux_density(&ind).unwrap() - 0.045).abs() < 1e-15);
+        assert!(at(2.0)
+            .inductor_dc_bias_warnings(&ind, None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            at(2.1).inductor_dc_bias_warnings(&ind, None).unwrap().len(),
+            1
+        );
+        // No ripple: L undetermined, no warning; the flux density itself is an error.
+        let flat = BuckOperatingPoint {
+            i_ripple: 0.0,
+            ..op()
+        };
+        assert!(flat
+            .inductor_dc_bias_warnings(&ind, None)
+            .unwrap()
+            .is_empty());
+        assert!(flat.inductor_dc_flux_density(&ind).is_err());
+        assert!(op().inductor_dc_bias_warnings(&ind, Some(-1.0)).is_err());
+        // The core loss does not change with the DC bias (not modelled).
+        assert_eq!(
+            at(2.0).inductor_losses(&ind, 25.0).unwrap().p_core,
+            op().inductor_losses(&ind, 25.0).unwrap().p_core
+        );
+    }
+
+    #[test]
     fn coupled_temperature_consistent() {
         let ind = inductor(AcResistanceFactor::None);
         let r = op().inductor_losses_coupled(&ind, 20.0, 40.0).unwrap();
@@ -1004,13 +1060,66 @@ impl BuckOperatingPoint {
         fit.check_triangle(self.f_sw, db, self.duty(), t_core)
     }
 
+    /// DC flux density `B_dc = L·I_out/(N·A_e)` in T of the buck inductor
+    /// ([`InductorParams::dc_flux_density`]) with L in H from [`Self::inductance`] (the
+    /// inductance that gives `i_ripple`) and N, A_e (m²) of `inductor`. Evaluated in the
+    /// algebraically identical form `B_dc = ΔB·I_out/ΔI` with ΔB of
+    /// [`Self::inductor_flux_swing`] (substitute `L = (V_in − V_out)·D/(ΔI·f_sw)`), so that
+    /// the ratio `B_dc/(ΔB/2) = 2·I_out/ΔI` checked by [`Self::inductor_dc_bias_warnings`] has
+    /// no extra rounding at the CCM boundary.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point, `i_ripple = 0` (L
+    /// undetermined) or an invalid inductor; [`Error::NonFinite`] on overflow.
+    pub fn inductor_dc_flux_density(&self, inductor: &InductorParams) -> Result<f64> {
+        inductor.validate()?;
+        self.inductance()?;
+        let db = self.inductor_flux_swing(inductor.turns, inductor.a_e)?;
+        let b_dc = db * self.i_out / self.i_ripple;
+        if b_dc.is_finite() {
+            Ok(b_dc)
+        } else {
+            Err(Error::NonFinite("buck inductor DC flux density (T)".into()))
+        }
+    }
+
+    /// DC-bias warnings of the buck inductor ([`dc_bias_warnings`]): B_dc from
+    /// [`Self::inductor_dc_flux_density`] and ΔB from [`Self::inductor_flux_swing`], both in
+    /// T, against [`crate::losses::DC_BIAS_RATIO_THRESHOLD`] and, when given, the material's
+    /// saturation flux density `b_sat` in T (finite, > 0). Empty for `i_ripple = 0` (L and so
+    /// B_dc are undetermined).
+    ///
+    /// The core loss ([`Self::inductor_losses`]) is not changed: the warning only says that
+    /// it ignores the DC bias.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::inductor_dc_flux_density`], [`Self::inductor_flux_swing`] and
+    /// [`dc_bias_warnings`].
+    pub fn inductor_dc_bias_warnings(
+        &self,
+        inductor: &InductorParams,
+        b_sat: Option<f64>,
+    ) -> Result<Vec<LossWarning>> {
+        self.validate()?;
+        inductor.validate()?;
+        if self.i_ripple == 0.0 {
+            return Ok(Vec::new());
+        }
+        let b_dc = self.inductor_dc_flux_density(inductor)?;
+        let db = self.inductor_flux_swing(inductor.turns, inductor.a_e)?;
+        dc_bias_warnings(b_dc, db, b_sat)
+    }
+
     /// Total buck loss in W: switch losses ([`Self::losses`] at junction temperatures `t_j`,
     /// high side, low side, in °C) plus inductor core and winding loss
     /// ([`Self::inductor_losses`] at `t_winding` in °C), summed by [`LossTotal::new`], with the
     /// fit-range warnings of [`Self::inductor_fit_warnings`] (at `t_winding`) when `fit` is
-    /// given (core temperature = winding temperature `t_winding`, one lumped node), and the
-    /// model warnings of [`Self::model_warnings`] (DCM). The values are returned also when a
-    /// warning is present.
+    /// given (core temperature = winding temperature `t_winding`, one lumped node), the
+    /// model warnings of [`Self::model_warnings`] (DCM) and the DC-bias warning of
+    /// [`Self::inductor_dc_bias_warnings`] (without `b_sat`; call that function for the
+    /// saturation check). The values are returned also when a warning is present.
     ///
     /// # Errors
     ///
@@ -1030,6 +1139,7 @@ impl BuckOperatingPoint {
         if let Some(r) = fit {
             warnings.extend(self.inductor_fit_warnings(inductor, r, t_winding)?);
         }
+        warnings.extend(self.inductor_dc_bias_warnings(inductor, None)?);
         Ok(BuckTotalLosses {
             devices,
             inductor: l,
