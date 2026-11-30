@@ -156,38 +156,12 @@ impl SteinmetzParams {
     /// period; [`Error::NonFinite`] on overflow.
     pub fn p_v_piecewise_linear(&self, period: f64, t: &[f64], b: &[f64]) -> Result<f64> {
         let k_i = self.k_i()?;
-        check_positive("period (s)", period)?;
-        if t.len() != b.len() || t.len() < 2 {
-            return Err(Error::InvalidParameter(format!(
-                "piecewise-linear flux needs t and b of equal length ≥ 2, got {} and {}",
-                t.len(),
-                b.len()
-            )));
-        }
-        for (&tj, &bj) in t.iter().zip(b) {
-            check_finite("time point t (s)", tj)?;
-            check_finite("flux density b (T)", bj)?;
-        }
-        if t.windows(2).any(|w| w[1] <= w[0]) || t[t.len() - 1] - t[0] >= period {
-            return Err(Error::InvalidParameter(
-                "time points t (s) must be strictly increasing and span less than one period"
-                    .into(),
-            ));
-        }
-        let b_max = b.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let b_min = b.iter().copied().fold(f64::INFINITY, f64::min);
-        let delta_b = b_max - b_min;
+        let (segments, delta_b) = piecewise_linear_segments(period, t, b)?;
         if delta_b == 0.0 {
             return Ok(0.0);
         }
-        let n = t.len();
         let mut sum = 0.0;
-        for j in 0..n {
-            let (dt, db) = if j + 1 < n {
-                (t[j + 1] - t[j], b[j + 1] - b[j])
-            } else {
-                (t[0] + period - t[n - 1], b[0] - b[n - 1])
-            };
+        for (dt, db) in segments {
             if db != 0.0 {
                 sum += db.abs().powf(self.alpha) * dt.powf(1.0 - self.alpha);
             }
@@ -291,6 +265,118 @@ impl SteinmetzParams {
         }
         self.core_loss_piecewise_linear(t[n] - t[0], &t[..n], &b[..n], v_e)
     }
+}
+
+/// Linear segments `(Δt_j, ΔB_j)` (s, T) of a periodic piecewise-linear flux density and its
+/// peak-to-peak swing `ΔB = max b − min b` in T, with the input rules of
+/// [`SteinmetzParams::p_v_piecewise_linear`]: `period` in s (> 0), corner points `(t[j], b[j])`
+/// (t in s strictly increasing and spanning less than one period, b in T finite, equal
+/// lengths ≥ 2), closed by the segment from the last point back to `(t[0] + period, b[0])`.
+fn piecewise_linear_segments(period: f64, t: &[f64], b: &[f64]) -> Result<(Vec<(f64, f64)>, f64)> {
+    check_positive("period (s)", period)?;
+    if t.len() != b.len() || t.len() < 2 {
+        return Err(Error::InvalidParameter(format!(
+            "piecewise-linear flux needs t and b of equal length ≥ 2, got {} and {}",
+            t.len(),
+            b.len()
+        )));
+    }
+    for (&tj, &bj) in t.iter().zip(b) {
+        check_finite("time point t (s)", tj)?;
+        check_finite("flux density b (T)", bj)?;
+    }
+    if t.windows(2).any(|w| w[1] <= w[0]) || t[t.len() - 1] - t[0] >= period {
+        return Err(Error::InvalidParameter(
+            "time points t (s) must be strictly increasing and span less than one period".into(),
+        ));
+    }
+    let b_max = b.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let b_min = b.iter().copied().fold(f64::INFINITY, f64::min);
+    let n = t.len();
+    let segments = (0..n)
+        .map(|j| {
+            if j + 1 < n {
+                (t[j + 1] - t[j], b[j + 1] - b[j])
+            } else {
+                (t[0] + period - t[n - 1], b[0] - b[n - 1])
+            }
+        })
+        .collect();
+    Ok((segments, b_max - b_min))
+}
+
+/// iGSE equivalent frequency in Hz of every linear segment of a periodic piecewise-linear flux
+/// density (inputs as [`SteinmetzParams::p_v_piecewise_linear`]: `period` in s, corner times
+/// `t` in s, flux densities `b` in T), in segment order; flat segments (ΔB_j = 0) are left out.
+///
+/// On segment j (duration Δt_j in s, flux change ΔB_j in T) the iGSE integrand
+/// `k_i · |dB/dt|^α · ΔB^(β−α)` (Venkatachalam 2002, eq. (11)) has the slope
+/// `|dB/dt| = |ΔB_j|/Δt_j` and the swing ΔB of the whole period. A symmetric triangle of swing
+/// ΔB and frequency f has the slope `2·f·ΔB`, so segment j is evaluated like that triangle at
+///
+/// ```text
+/// f_eq,j = |ΔB_j| / (2 · ΔB · Δt_j)          (Hz)
+/// ```
+///
+/// with peak flux density B̂ = ΔB/2. A segment that spans the full swing (|ΔB_j| = ΔB) has
+/// `f_eq,j = 1/(2·Δt_j)`, the frequency of the symmetric triangle whose half period is the
+/// segment, as in the composite waveform hypothesis (C. R. Sullivan, J. H. Harris,
+/// E. Herbert, "Core loss predictions for general PWM waveforms from a simplified set of
+/// measured data", IEEE APEC 2010) and the per-segment evaluation of J. Mühlethaler et al.,
+/// "Improved core-loss calculation for magnetic components employed in power electronic
+/// systems", IEEE Trans. Power Electron. 27(2), 2012. A triangle of frequency f with rise
+/// fraction D thus has f/(2D) on the rise and f/(2(1 − D)) on the fall.
+///
+/// These are the frequencies to compare with the frequency range of a Steinmetz fit
+/// ([`super::SteinmetzFitRange::check_piecewise_linear`]). A constant flux (ΔB = 0) gives an
+/// empty list.
+///
+/// # Errors
+///
+/// As [`SteinmetzParams::p_v_piecewise_linear`] for the waveform; [`Error::NonFinite`] when a
+/// frequency overflows (segment too short).
+pub fn piecewise_linear_equivalent_frequencies(
+    period: f64,
+    t: &[f64],
+    b: &[f64],
+) -> Result<Vec<f64>> {
+    let (segments, delta_b) = piecewise_linear_segments(period, t, b)?;
+    if delta_b == 0.0 {
+        return Ok(Vec::new());
+    }
+    segments
+        .into_iter()
+        .filter(|&(_, db)| db != 0.0)
+        .map(|(dt, db)| {
+            finite(
+                "segment equivalent frequency f_eq (Hz)",
+                db.abs() / (2.0 * delta_b * dt),
+            )
+        })
+        .collect()
+}
+
+/// iGSE equivalent frequencies `[f_rise, f_fall]` in Hz of a triangular flux density of
+/// frequency `f` in Hz (finite, > 0) with rise fraction `duty` (dimensionless, 0 < D < 1), as
+/// in [`SteinmetzParams::p_v_triangle`]: both segments span the full swing, so
+/// ([`piecewise_linear_equivalent_frequencies`], Sullivan 2010, Mühlethaler 2012)
+///
+/// ```text
+/// f_rise = 1/(2·D·T) = f/(2D),   f_fall = 1/(2·(1 − D)·T) = f/(2(1 − D)),   T = 1/f.
+/// ```
+///
+/// A symmetric triangle (D = 0.5) gives f for both.
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for an invalid `f` or `duty`, [`Error::NonFinite`] on overflow.
+pub fn triangle_equivalent_frequencies(f: f64, duty: f64) -> Result<[f64; 2]> {
+    check_positive("frequency f (Hz)", f)?;
+    check_duty(duty)?;
+    Ok([
+        finite("rise equivalent frequency (Hz)", f / (2.0 * duty))?,
+        finite("fall equivalent frequency (Hz)", f / (2.0 * (1.0 - duty)))?,
+    ])
 }
 
 /// Core loss of a magnetic core: density and total.
