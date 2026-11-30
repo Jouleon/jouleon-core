@@ -34,7 +34,10 @@ pub use magnetics::{
 use crate::Result;
 use igbt::{check_finite, check_non_negative, check_positive, slope_resistance};
 pub use table::{Extrapolation, SwitchingEnergyTable, TableValue};
-pub use validity::{FitQuantity, LossTotal, LossWarning, SteinmetzFitRange};
+pub use validity::{
+    dc_bias_warnings, FitQuantity, LossTotal, LossWarning, SteinmetzFitRange,
+    DC_BIAS_RATIO_THRESHOLD,
+};
 pub use waveform::{
     periodic_current_spectrum, InductorWaveformLosses, InductorWaveformThermalResult,
 };

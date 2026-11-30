@@ -79,6 +79,83 @@ pub enum LossWarning {
     /// model covers; an asynchronous (diode) buck enters DCM, which it does not (use the
     /// simulated current of mode 2/3 instead).
     BuckDiscontinuousConduction { i_out: f64, half_ripple: f64 },
+    /// The inductor core carries a DC flux density `b_dc` in T (signed, `B_dc = L·I_dc/(N·A_e)`)
+    /// with `|b_dc|` above [`DC_BIAS_RATIO_THRESHOLD`] times half the peak-to-peak AC swing
+    /// `delta_b` in T (> 0): the mean flux lies above half the swing (unipolar flux for waveforms
+    /// symmetric about their mean, such as the CCM triangle). The Steinmetz / iGSE core loss is evaluated
+    /// from the AC swing only, as if `b_dc` were 0; under DC bias the real loss is typically
+    /// higher (Mühlethaler et al., IEEE TPEL 27(2), 2012), so the core loss is not covered by
+    /// the model. See [`dc_bias_warnings`].
+    DcBiasNotModelled { b_dc: f64, delta_b: f64 },
+    /// The peak flux density `b_max = |B_dc| + ΔB/2` in T exceeds the saturation flux density
+    /// `b_sat` in T of the core material: the core saturates, the inductance collapses and
+    /// neither the current waveform nor the core loss of the linear model is valid. See
+    /// [`dc_bias_warnings`].
+    FluxDensityAboveSaturation { b_max: f64, b_sat: f64 },
+}
+
+/// Ratio `|B_dc| / (ΔB/2)` (dimensionless) above which [`dc_bias_warnings`] reports
+/// [`LossWarning::DcBiasNotModelled`].
+///
+/// Why 1: Steinmetz parameters (and the iGSE built on them) are fitted to symmetric,
+/// bipolar excitation with no DC flux (B_dc = 0, loop centred on the origin). Mühlethaler,
+/// Biela, Kolar and Ecklebe, "Core Losses Under the DC Bias Condition Based on Steinmetz
+/// Parameters", IEEE Trans. Power Electron., vol. 27, no. 2, pp. 953–963, Feb. 2012, show that
+/// the loss density under DC bias is not a function of (f, B̂) alone: the Steinmetz parameters
+/// themselves change with the premagnetisation H_dc (their "Steinmetz premagnetization graph"),
+/// in general towards higher loss. The size of that change depends on H_dc and the material,
+/// which the model does not have; so no literature value gives a sharp limit, and this ratio is
+/// an engineering threshold. 1 is the point where the flux becomes unipolar
+/// for waveforms symmetric about their mean (`|B_dc| > ΔB/2` ⇔ B(t) never changes sign; a DCM
+/// waveform is unipolar with a mean below its midpoint and is not flagged): the minor loop then lies entirely on one side
+/// of the B–H curve, qualitatively outside the conditions of the fit. For a linear inductor
+/// `B_dc/(ΔB/2) = 2·I_dc/ΔI`, so in a CCM buck the warning appears whenever
+/// `I_out > ΔI/2`, i.e. at every CCM point away from the CCM/DCM boundary.
+pub const DC_BIAS_RATIO_THRESHOLD: f64 = 1.0;
+
+/// DC-bias and saturation warnings of an inductor core with DC flux density `b_dc` in T
+/// (finite, signed), peak-to-peak AC flux swing `delta_b` in T (finite, ≥ 0) and, if the
+/// material states one, saturation flux density `b_sat` in T (finite, > 0).
+///
+/// - [`LossWarning::DcBiasNotModelled`] when `delta_b > 0` and
+///   `|b_dc| > DC_BIAS_RATIO_THRESHOLD · delta_b/2` (see [`DC_BIAS_RATIO_THRESHOLD`]; without
+///   AC swing there is no core loss to misjudge).
+/// - [`LossWarning::FluxDensityAboveSaturation`] when `|b_dc| + delta_b/2 > b_sat`.
+///
+/// At most one warning of each kind, in that order; empty otherwise. For a linear inductor
+/// `b_dc = L·I_dc/(N·A_e)` ([`super::InductorParams::dc_flux_density`]), from the flux linkage
+/// λ = L·i = N·A_e·B.
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for a non-finite `b_dc`, an invalid `delta_b` or `b_sat`;
+/// [`Error::NonFinite`] when `|b_dc| + delta_b/2` overflows.
+pub fn dc_bias_warnings(b_dc: f64, delta_b: f64, b_sat: Option<f64>) -> Result<Vec<LossWarning>> {
+    check_finite("DC flux density b_dc (T)", b_dc)?;
+    check_non_negative("flux swing delta_b (T)", delta_b)?;
+    if let Some(b) = b_sat {
+        check_finite("saturation flux density b_sat (T)", b)?;
+        if b <= 0.0 {
+            return Err(Error::InvalidParameter(format!(
+                "saturation flux density b_sat = {b} T must be > 0"
+            )));
+        }
+    }
+    let half = 0.5 * delta_b;
+    let mut out = Vec::new();
+    if delta_b > 0.0 && b_dc.abs() > DC_BIAS_RATIO_THRESHOLD * half {
+        out.push(LossWarning::DcBiasNotModelled { b_dc, delta_b });
+    }
+    if let Some(b_sat) = b_sat {
+        let b_max = b_dc.abs() + half;
+        if !b_max.is_finite() {
+            return Err(Error::NonFinite("peak flux density (T)".into()));
+        }
+        if b_max > b_sat {
+            out.push(LossWarning::FluxDensityAboveSaturation { b_max, b_sat });
+        }
+    }
+    Ok(out)
 }
 
 impl SteinmetzFitRange {
@@ -380,6 +457,36 @@ mod tests {
             ..Default::default()
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn dc_bias_threshold_and_saturation() {
+        // Threshold |B_dc| > ΔB/2 (strict); ΔB = 0.09 T, so the boundary is 0.045 T.
+        assert!(dc_bias_warnings(0.045, 0.09, None).unwrap().is_empty());
+        assert_eq!(
+            dc_bias_warnings(-0.0451, 0.09, None).unwrap(),
+            vec![LossWarning::DcBiasNotModelled {
+                b_dc: -0.0451,
+                delta_b: 0.09
+            }]
+        );
+        // No AC swing: no core loss, no DC-bias warning.
+        assert!(dc_bias_warnings(0.3, 0.0, None).unwrap().is_empty());
+        // Saturation: 0.3 + 0.05 = 0.35 T against 0.35 T (not above) and 0.34 T (above).
+        assert_eq!(dc_bias_warnings(0.3, 0.1, Some(0.35)).unwrap().len(), 1);
+        let w = dc_bias_warnings(0.3, 0.1, Some(0.34)).unwrap();
+        assert_eq!(w.len(), 2);
+        match w[1] {
+            LossWarning::FluxDensityAboveSaturation { b_max, b_sat } => {
+                assert!((b_max - 0.35).abs() < 1e-15);
+                assert_eq!(b_sat, 0.34);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(dc_bias_warnings(f64::NAN, 0.1, None).is_err());
+        assert!(dc_bias_warnings(0.1, -0.1, None).is_err());
+        assert!(dc_bias_warnings(0.1, 0.1, Some(0.0)).is_err());
+        assert!(dc_bias_warnings(0.1, 0.1, Some(f64::INFINITY)).is_err());
     }
 
     #[test]

@@ -150,7 +150,11 @@ fn fit_range_warning_just_outside_absent_inside() {
         let t = op
             .losses_with_inductor(&fet, &fet, (25.0, 25.0), &ind, Some(&range), 100.0)
             .unwrap();
-        assert_eq!(t.total.warnings, w);
+        // The fit-range warning, then the DC-bias warning (V1-CORE-01) that every CCM point
+        // away from the boundary carries: see `assert_dc_bias_0_4_t`.
+        assert_eq!(t.total.warnings.len(), 2, "{:?}", t.total.warnings);
+        assert_eq!(t.total.warnings[0], w[0]);
+        assert_dc_bias_0_4_t(&t.total.warnings[1]);
         assert!(t.total.p_core > 0.0);
     }
 }
@@ -181,7 +185,18 @@ fn buck_total_loss_closed_form() {
     assert_rel("p_winding", r.total.p_winding, i2 * 0.01, 1e-9);
     assert_rel("p_devices", r.total.p_devices, i2 * 0.01, 1e-12);
     assert_rel("total", r.total.total, want, 1e-9);
-    assert!(r.total.warnings.is_empty());
+    assert_eq!(r.total.warnings.len(), 1, "{:?}", r.total.warnings);
+    assert_dc_bias_0_4_t(&r.total.warnings[0]);
+}
+
+/// DC-bias warning of the 48 V → 12 V, 20 A, L = 10 µH buck on the N·A_e = 10 · 50 mm² core:
+/// B_dc = L·I/(N·A_e) = 10e-6 · 20 / 5e-4 = 0.4 T > ΔB/2 = 0.045 T (ΔB = 0.09 T).
+fn assert_dc_bias_0_4_t(w: &LossWarning) {
+    let LossWarning::DcBiasNotModelled { b_dc, delta_b } = *w else {
+        panic!("{w:?}")
+    };
+    assert_rel("b_dc", b_dc, 0.4, 1e-12);
+    assert_rel("delta_b", delta_b, 0.09, 1e-12);
 }
 
 /// Fourier series of a triangle (rise ΔI over D·T): I_k,rms = ΔI·|sin(kπD)|/(π²k²D(1−D)·√2)

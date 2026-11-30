@@ -5,12 +5,14 @@
 //! winding loss follows from the harmonic superposition of
 //! [`super::WindingResistance::loss`], and the core loss is the iGSE
 //! ([`super::SteinmetzParams::p_v_piecewise_linear`]) of the flux density
-//! `B(t) = L·i(t)/(N·A_e)` (flux linkage λ = L·i = N·A_e·B of a linear inductor).
+//! `B(t) = L·i(t)/(N·A_e)` (flux linkage λ = L·i = N·A_e·B of a linear inductor). The DC
+//! flux `B_dc = L·I_dc/(N·A_e)` is not part of the core loss; [`super::dc_bias_warnings`]
+//! reports when it is large.
 
 use serde::{Deserialize, Serialize};
 
 use super::igbt::check_finite;
-use super::validity::{LossWarning, SteinmetzFitRange};
+use super::validity::{dc_bias_warnings, LossWarning, SteinmetzFitRange};
 use super::{CurrentSpectrum, InductorLosses, InductorParams};
 use crate::{Error, Result};
 
@@ -189,7 +191,9 @@ pub struct InductorWaveformLosses {
     pub b_peak: f64,
     /// RMS inductor current in A (exact for the piecewise-linear waveform).
     pub i_rms: f64,
-    /// Fit-range warnings (empty without a fit range or inside it).
+    /// Fit-range warnings (only with a fit range), then the DC-bias warning
+    /// ([`LossWarning::DcBiasNotModelled`], [`super::dc_bias_warnings`] without `b_sat`);
+    /// empty when none applies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<LossWarning>,
 }
@@ -213,7 +217,10 @@ impl InductorParams {
     ///   `|ΔB_k|/(2·ΔB·Δt_k)` of every flux ramp between turning points
     ///   ([`super::piecewise_linear_equivalent_frequencies`]: solver steps and noise do not
     ///   split a ramp, idle intervals do not lengthen it; in DCM the ramps are shorter than
-    ///   the period, so their frequencies exceed f_0), B̂ and `t_winding`.
+    ///   the period, so their frequencies exceed f_0), B̂ and `t_winding`; then
+    ///   [`LossWarning::DcBiasNotModelled`] from [`super::dc_bias_warnings`] with
+    ///   `B_dc = L·I_dc/(N·A_e)` (I_dc the mean current of the period) and ΔB = 2·B̂, whether
+    ///   or not `fit` is given (no saturation check: the parameters carry no B_sat).
     ///
     /// For a CCM buck the triangular current gives the analytic
     /// [`crate::topology::BuckOperatingPoint::inductor_losses`]; in DCM the zero-current
@@ -311,10 +318,13 @@ impl InductorParams {
         if !b_peak.is_finite() {
             return Err(Error::NonFinite("flux density (T)".into()));
         }
+        let b_dc = self.dc_flux_density(l, spectrum.i_dc)?;
+        let dc_bias = dc_bias_warnings(b_dc, 2.0 * b_peak, None)?;
         Ok(PreparedWaveform {
             spectrum,
             p_core,
             b_peak,
+            dc_bias,
             period,
             t_corners,
             b_corners: b,
@@ -327,6 +337,8 @@ struct PreparedWaveform {
     spectrum: CurrentSpectrum,
     p_core: f64,
     b_peak: f64,
+    /// DC-bias warning of the waveform (empty or one [`LossWarning::DcBiasNotModelled`]).
+    dc_bias: Vec<LossWarning>,
     /// Period in s and flux corners (times in s, flux densities in T, closing point dropped)
     /// the core loss was evaluated on.
     period: f64,
@@ -343,12 +355,13 @@ impl PreparedWaveform {
     ) -> Result<InductorWaveformLosses> {
         let w = p.winding.loss(&self.spectrum, t_winding)?;
         let f_0 = self.spectrum.f_0;
-        let warnings = match fit {
+        let mut warnings = match fit {
             Some(r) => {
                 r.check_piecewise_linear(self.period, &self.t_corners, &self.b_corners, t_winding)?
             }
             None => Vec::new(),
         };
+        warnings.extend(self.dc_bias.iter().copied());
         Ok(InductorWaveformLosses {
             losses: InductorLosses {
                 p_core: self.p_core,
@@ -393,6 +406,52 @@ mod tests {
         }
         assert!(s.i_rms[1] < 1e-14);
         assert!((s.i_rms_total() - 1.0).abs() < 1e-12);
+    }
+
+    fn example_inductor() -> InductorParams {
+        use crate::losses::{AcResistanceFactor, SteinmetzParams, WindingResistance, COPPER_TC};
+        InductorParams {
+            core: SteinmetzParams {
+                k: 5.0,
+                alpha: 1.4,
+                beta: 2.5,
+            },
+            v_e: 2e-6,
+            a_e: 50e-6,
+            turns: 10,
+            winding: WindingResistance {
+                r_dc_20: 5e-3,
+                alpha_t: COPPER_TC,
+                ac_factor: AcResistanceFactor::None,
+            },
+        }
+    }
+
+    #[test]
+    fn waveform_dc_bias_warning() {
+        // L = 11.25 µH, N = 10, A_e = 50 mm²: B = L·i/(N·A_e) = 0.0225 T/A · i.
+        // Triangle 18 → 22 A (D = 0.25): I_dc = 20 A, B_dc = 0.45 T, ΔB = 4 A · 0.0225 T/A
+        // = 0.09 T; 0.45 T > 0.045 T → one DcBiasNotModelled.
+        let ind = example_inductor();
+        let l = 11.25e-6;
+        let t = [0.0, 1.25e-6, 5e-6];
+        let r = ind
+            .losses_from_current_waveform(l, &t, &[18.0, 22.0, 18.0], 25.0, 8, None)
+            .unwrap();
+        let [LossWarning::DcBiasNotModelled { b_dc, delta_b }] = r.warnings[..] else {
+            panic!("{:?}", r.warnings)
+        };
+        assert!((b_dc - 0.45).abs() < 1e-12, "{b_dc}");
+        assert!((delta_b - 0.09).abs() < 1e-12, "{delta_b}");
+        // Zero-mean triangle −2 → 2 A: B_dc = 0 → no warning.
+        let r = ind
+            .losses_from_current_waveform(l, &t, &[-2.0, 2.0, -2.0], 25.0, 8, None)
+            .unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        // InductorParams::dc_flux_density closed form and errors.
+        assert!((ind.dc_flux_density(l, -20.0).unwrap() + 0.45).abs() < 1e-12);
+        assert!(ind.dc_flux_density(0.0, 1.0).is_err());
+        assert!(ind.dc_flux_density(l, f64::NAN).is_err());
     }
 
     #[test]
