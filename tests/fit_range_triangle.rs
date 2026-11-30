@@ -210,3 +210,79 @@ fn segment_density_equals_symmetric_triangle_at_f_eq() {
     let tri = s.p_v_triangle(125e3, 0.2, 0.5).unwrap();
     assert!(rel(tri, segment) < 1e-12, "{tri} vs {segment}");
 }
+
+/// Buck inductor at D ≠ 0.5 (`BuckOperatingPoint::inductor_fit_warnings`): 48 V → 12 V,
+/// D = 12/48 = 0.25, f_sw = 100 kHz, L = 20 µH, N = 10 turns, A_e = 50 mm².
+/// T = 10 µs, on-time D·T = 2.5 µs → f_rise = 1/(2·2.5 µs) = 200 kHz; off-time 7.5 µs →
+/// f_fall = 1/(2·7.5 µs) = 66.67 kHz. ΔB = (V_in − V_out)·D/(f_sw·N·A_e)
+/// = 36·0.25/(1e5·10·50e-6) = 0.18 T, B̂ = 0.09 T.
+/// Fit range 50 … 150 kHz: f_sw = 100 kHz is inside, but the rise ramp at 200 kHz is above
+/// f_max, so exactly one frequency warning with value 200 kHz.
+#[test]
+fn buck_rise_ramp_above_f_max_while_f_sw_inside() {
+    use jouleon_core::losses::{AcResistanceFactor, InductorParams, WindingResistance};
+    use jouleon_core::topology::BuckOperatingPoint;
+    let op = BuckOperatingPoint::from_inductance(48.0, 12.0, 10.0, 20e-6, 100e3).unwrap();
+    let ind = InductorParams {
+        core: SteinmetzParams {
+            k: 1.0,
+            alpha: 2.0,
+            beta: 2.0,
+        },
+        v_e: 2e-6,
+        a_e: 50e-6,
+        turns: 10,
+        winding: WindingResistance {
+            r_dc_20: 0.01,
+            alpha_t: 0.0,
+            ac_factor: AcResistanceFactor::None,
+        },
+    };
+    let fit = SteinmetzFitRange {
+        f_min: Some(50e3),
+        f_max: Some(150e3),
+        b_peak_max: Some(0.3),
+        ..Default::default()
+    };
+    // The fundamental alone would pass.
+    assert!(fit.check(100e3, 0.09, 25.0).unwrap().is_empty());
+    let w = op.inductor_fit_warnings(&ind, &fit, 25.0).unwrap();
+    assert_eq!(w.len(), 1, "{w:?}");
+    match w[0] {
+        LossWarning::OutsideSteinmetzFitRange {
+            quantity: FitQuantity::Frequency,
+            value,
+            max,
+            ..
+        } => {
+            assert!(rel(value, 200e3) < 1e-12, "{value}");
+            assert_eq!(max, Some(150e3));
+        }
+        ref other => panic!("{other:?}"),
+    }
+    // f_max = 200 kHz (inclusive) and f_min = 66 kHz < 66.67 kHz: inside.
+    let wide = SteinmetzFitRange {
+        f_min: Some(66e3),
+        f_max: Some(200e3),
+        ..fit
+    };
+    assert!(op
+        .inductor_fit_warnings(&ind, &wide, 25.0)
+        .unwrap()
+        .is_empty());
+    // f_min = 67 kHz: the fall ramp at 66.67 kHz is below.
+    let w = op
+        .inductor_fit_warnings(
+            &ind,
+            &SteinmetzFitRange {
+                f_min: Some(67e3),
+                ..wide
+            },
+            25.0,
+        )
+        .unwrap();
+    assert!(
+        matches!(w[..], [LossWarning::OutsideSteinmetzFitRange { quantity: FitQuantity::Frequency, value, .. }] if rel(value, 1e5 / 1.5) < 1e-12),
+        "{w:?}"
+    );
+}
