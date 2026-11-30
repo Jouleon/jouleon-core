@@ -147,10 +147,10 @@ impl SteinmetzFitRange {
     /// `f/(2D)` (rise) and `f/(2(1 − D))` (fall)
     /// ([`triangle_equivalent_frequencies`]; Sullivan 2010, Mühlethaler
     /// 2012), not with f; the peak flux bounds with B̂ = ΔB/2; the temperature bounds with `t`.
-    /// The result has the type of [`Self::check`]: one
-    /// [`LossWarning::OutsideSteinmetzFitRange`] per out-of-range ramp frequency (rise before
-    /// fall; equal frequencies, e.g. D = 0.5, reported once), then B̂, then temperature. A
-    /// zero swing (no core loss) is not frequency-checked.
+    /// The result has the type of [`Self::check`], at most one
+    /// [`LossWarning::OutsideSteinmetzFitRange`] per bound: the highest ramp frequency if it
+    /// is above `f_max`, the lowest if it is below `f_min`, then B̂, then temperature. A zero
+    /// swing (no core loss) is not frequency-checked.
     ///
     /// # Errors
     ///
@@ -178,9 +178,10 @@ impl SteinmetzFitRange {
     /// `f_eq,j = |ΔB_j|/(2·ΔB·Δt_j)` of every non-flat segment
     /// ([`piecewise_linear_equivalent_frequencies`]; Venkatachalam 2002 eq. (11), Sullivan
     /// 2010, Mühlethaler 2012), the peak flux bounds with B̂ = ΔB/2 (ΔB = max b − min b, DC
-    /// bias not modelled), the temperature bounds with `t`. Result as [`Self::check`]: one
-    /// [`LossWarning::OutsideSteinmetzFitRange`] per distinct out-of-range segment frequency in
-    /// segment order, then B̂, then temperature.
+    /// bias not modelled), the temperature bounds with `t`. Result as [`Self::check`], at most
+    /// one [`LossWarning::OutsideSteinmetzFitRange`] per bound: the highest segment frequency
+    /// if it is above `f_max`, the lowest if it is below `f_min` (a simulated waveform may
+    /// have many segments; one warning names the worst), then B̂, then temperature.
     ///
     /// # Errors
     ///
@@ -218,17 +219,36 @@ impl SteinmetzFitRange {
         self.check_piecewise_linear(t_points[n] - t_points[0], &t_points[..n], &b_points[..n], t)
     }
 
-    /// Fit-range warnings for segment equivalent frequencies `f_eq` in Hz (each distinct
-    /// out-of-range value once, in order), peak flux density `b_peak` in T and core
-    /// temperature `t` in °C.
+    /// Fit-range warnings for segment equivalent frequencies `f_eq` in Hz (the highest if
+    /// above `f_max`, then the lowest if below `f_min`), peak flux density `b_peak` in T and
+    /// core temperature `t` in °C.
     fn check_segments(&self, f_eq: &[f64], b_peak: f64, t: f64) -> Result<Vec<LossWarning>> {
         self.validate()?;
         let mut out = Vec::new();
-        for (j, &f) in f_eq.iter().enumerate() {
-            if f_eq[..j].contains(&f) {
-                continue;
+        for &f in f_eq {
+            check_finite("segment equivalent frequency (Hz)", f)?;
+        }
+        if let Some(f_hi) = f_eq.iter().copied().reduce(f64::max) {
+            if self.f_max.is_some_and(|m| f_hi > m) {
+                push_if_outside(
+                    &mut out,
+                    FitQuantity::Frequency,
+                    f_hi,
+                    self.f_min,
+                    self.f_max,
+                )?;
             }
-            push_if_outside(&mut out, FitQuantity::Frequency, f, self.f_min, self.f_max)?;
+        }
+        if let Some(f_lo) = f_eq.iter().copied().reduce(f64::min) {
+            if self.f_min.is_some_and(|m| f_lo < m) {
+                push_if_outside(
+                    &mut out,
+                    FitQuantity::Frequency,
+                    f_lo,
+                    self.f_min,
+                    self.f_max,
+                )?;
+            }
         }
         push_if_outside(
             &mut out,

@@ -11,12 +11,32 @@
 //! never taken from the code under test.
 
 use jouleon_core::losses::{
-    piecewise_linear_equivalent_frequencies, triangle_equivalent_frequencies, FitQuantity,
-    LossWarning, SteinmetzFitRange, SteinmetzParams,
+    piecewise_linear_equivalent_frequencies, triangle_equivalent_frequencies, AcResistanceFactor,
+    FitQuantity, InductorParams, LossWarning, SteinmetzFitRange, SteinmetzParams,
+    WindingResistance,
 };
 
 fn rel(a: f64, b: f64) -> f64 {
     ((a - b) / b).abs()
+}
+
+/// Inductor with N = 10 turns, A_e = 50 mm², V_e = 2 cm³, quadratic example core.
+fn example_inductor() -> InductorParams {
+    InductorParams {
+        core: SteinmetzParams {
+            k: 1.0,
+            alpha: 2.0,
+            beta: 2.0,
+        },
+        v_e: 2e-6,
+        a_e: 50e-6,
+        turns: 10,
+        winding: WindingResistance {
+            r_dc_20: 0.01,
+            alpha_t: 0.0,
+            ac_factor: AcResistanceFactor::None,
+        },
+    }
 }
 
 /// Frequency values of the frequency warnings, in order.
@@ -95,6 +115,10 @@ fn asymmetric_triangle_equivalent_frequencies() {
         .check(100e3, 0.1, 25.0)
         .unwrap()
         .is_empty());
+    // 20 … 50 kHz: both ramps above; one warning names the highest (250 kHz).
+    assert_eq!(freq_warnings(&tri(f_range(20e3, 50e3))), vec![250e3]);
+    // 300 … 500 kHz: both below; one warning names the lowest (62.5 kHz).
+    assert_eq!(freq_warnings(&tri(f_range(300e3, 500e3))), vec![62.5e3]);
     // 62.5 … 250 kHz: bounds are inclusive.
     assert!(tri(f_range(62.5e3, 250e3)).is_empty());
 }
@@ -220,24 +244,9 @@ fn segment_density_equals_symmetric_triangle_at_f_eq() {
 /// f_max, so exactly one frequency warning with value 200 kHz.
 #[test]
 fn buck_rise_ramp_above_f_max_while_f_sw_inside() {
-    use jouleon_core::losses::{AcResistanceFactor, InductorParams, WindingResistance};
     use jouleon_core::topology::BuckOperatingPoint;
     let op = BuckOperatingPoint::from_inductance(48.0, 12.0, 10.0, 20e-6, 100e3).unwrap();
-    let ind = InductorParams {
-        core: SteinmetzParams {
-            k: 1.0,
-            alpha: 2.0,
-            beta: 2.0,
-        },
-        v_e: 2e-6,
-        a_e: 50e-6,
-        turns: 10,
-        winding: WindingResistance {
-            r_dc_20: 0.01,
-            alpha_t: 0.0,
-            ac_factor: AcResistanceFactor::None,
-        },
-    };
+    let ind = example_inductor();
     let fit = SteinmetzFitRange {
         f_min: Some(50e3),
         f_max: Some(150e3),
@@ -285,4 +294,36 @@ fn buck_rise_ramp_above_f_max_while_f_sw_inside() {
         matches!(w[..], [LossWarning::OutsideSteinmetzFitRange { quantity: FitQuantity::Frequency, value, .. }] if rel(value, 1e5 / 1.5) < 1e-12),
         "{w:?}"
     );
+}
+
+/// Simulated DCM inductor current (mode 2/3 path, `losses_from_current_waveform`):
+/// T = 10 µs (f_0 = 100 kHz), i rises 0 → 2 A in 2 µs, falls to 0 in 4 µs, stays 0 for 4 µs.
+/// L = 10 µH, N = 10, A_e = 50 mm²: B = L·i/(N·A_e) = 0.02 T/A · i, so ΔB = 0.04 T, B̂ = 0.02 T.
+/// Both ramps span the full swing: f_rise = 1/(2·2 µs) = 250 kHz, f_fall = 1/(2·4 µs) = 125 kHz;
+/// the zero interval is flat and not checked.
+/// - Fit 50 … 150 kHz: f_0 inside, rise above → one warning at 250 kHz.
+/// - Fit 110 … 300 kHz: both ramps inside → none, although f_0 = 100 kHz is below f_min.
+/// The rise split into two 1 µs segments has the same slope, so the same 250 kHz.
+#[test]
+fn dcm_waveform_checked_at_ramp_frequencies() {
+    let ind = example_inductor();
+    let run = |t: &[f64], i: &[f64], fit: SteinmetzFitRange| {
+        ind.losses_from_current_waveform(10e-6, t, i, 25.0, 8, Some(&fit))
+            .unwrap()
+    };
+    let t = [0.0, 2e-6, 6e-6, 10e-6];
+    let i = [0.0, 2.0, 0.0, 0.0];
+    let r = run(&t, &i, f_range(50e3, 150e3));
+    assert!(rel(r.f_0, 100e3) < 1e-12);
+    assert!(rel(r.b_peak, 0.02) < 1e-12);
+    let got = freq_warnings(&r.warnings);
+    assert_eq!(got.len(), 1, "{:?}", r.warnings);
+    assert!(rel(got[0], 250e3) < 1e-12, "{got:?}");
+    assert!(run(&t, &i, f_range(110e3, 300e3)).warnings.is_empty());
+    // Split rise: (0, 0) → (1 µs, 1 A) → (2 µs, 2 A).
+    let ts = [0.0, 1e-6, 2e-6, 6e-6, 10e-6];
+    let is = [0.0, 1.0, 2.0, 0.0, 0.0];
+    let got = freq_warnings(&run(&ts, &is, f_range(50e3, 150e3)).warnings);
+    assert_eq!(got.len(), 1);
+    assert!(rel(got[0], 250e3) < 1e-12, "{got:?}");
 }

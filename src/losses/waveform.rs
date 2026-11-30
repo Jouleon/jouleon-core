@@ -176,8 +176,9 @@ pub fn periodic_current_spectrum(
     }
 }
 
-/// Inductor losses from a periodic current waveform, with the operating point the Steinmetz
-/// fit range is checked at.
+/// Inductor losses from a periodic current waveform, with its fundamental frequency and peak
+/// flux density. The Steinmetz fit range is checked at the iGSE equivalent frequency of each
+/// flux segment ([`SteinmetzFitRange::check_piecewise_linear`]), not at `f_0`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InductorWaveformLosses {
     /// Core and winding losses in W.
@@ -207,7 +208,11 @@ impl InductorParams {
     ///   current is continuous, so the core loss assumes no jumps: at a repeated time point
     ///   only the right limit is used (a jump, or an end value ≠ start value, is closed by a
     ///   linear segment instead of the infinite dB/dt the iGSE would give it).
-    /// - Warnings: [`SteinmetzFitRange::check`] at f_0, B̂ and `t_winding` when `fit` is given.
+    /// - Warnings: [`SteinmetzFitRange::check_piecewise_linear`] of the same flux corners
+    ///   when `fit` is given: the frequency bounds at the iGSE equivalent frequency
+    ///   `|ΔB_j|/(2·ΔB·Δt_j)` of every segment (a ramp split into several segments keeps one
+    ///   value; in DCM the ramps are shorter than the period, so their frequencies exceed
+    ///   f_0), B̂ and `t_winding`.
     ///
     /// For a CCM buck the triangular current gives the analytic
     /// [`crate::topology::BuckOperatingPoint::inductor_losses`]; in DCM the zero-current
@@ -298,6 +303,7 @@ impl InductorParams {
             .core
             .core_loss_piecewise_linear(period, &c.t[..n], &b, self.v_e)?
             .p;
+        let t_corners = c.t[..n].to_vec();
         let b_max = b.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let b_min = b.iter().copied().fold(f64::INFINITY, f64::min);
         let b_peak = 0.5 * (b_max - b_min);
@@ -308,6 +314,9 @@ impl InductorParams {
             spectrum,
             p_core,
             b_peak,
+            period,
+            t_corners,
+            b_corners: b,
         })
     }
 }
@@ -317,6 +326,11 @@ struct PreparedWaveform {
     spectrum: CurrentSpectrum,
     p_core: f64,
     b_peak: f64,
+    /// Period in s and flux corners (times in s, flux densities in T, closing point dropped)
+    /// the core loss was evaluated on.
+    period: f64,
+    t_corners: Vec<f64>,
+    b_corners: Vec<f64>,
 }
 
 impl PreparedWaveform {
@@ -329,7 +343,9 @@ impl PreparedWaveform {
         let w = p.winding.loss(&self.spectrum, t_winding)?;
         let f_0 = self.spectrum.f_0;
         let warnings = match fit {
-            Some(r) => r.check(f_0, self.b_peak, t_winding)?,
+            Some(r) => {
+                r.check_piecewise_linear(self.period, &self.t_corners, &self.b_corners, t_winding)?
+            }
             None => Vec::new(),
         };
         Ok(InductorWaveformLosses {
