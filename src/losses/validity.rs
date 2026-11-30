@@ -175,13 +175,14 @@ impl SteinmetzFitRange {
     /// temperature of the lumped inductor node).
     ///
     /// The frequency bounds are compared with the iGSE equivalent frequency
-    /// `f_eq,j = |ΔB_j|/(2·ΔB·Δt_j)` of every non-flat segment
-    /// ([`piecewise_linear_equivalent_frequencies`]; Venkatachalam 2002 eq. (11), Sullivan
-    /// 2010, Mühlethaler 2012), the peak flux bounds with B̂ = ΔB/2 (ΔB = max b − min b, DC
-    /// bias not modelled), the temperature bounds with `t`. Result as [`Self::check`], at most
-    /// one [`LossWarning::OutsideSteinmetzFitRange`] per bound: the highest segment frequency
-    /// if it is above `f_max`, the lowest if it is below `f_min` (a simulated waveform may
-    /// have many segments; one warning names the worst), then B̂, then temperature.
+    /// `f_eq,k = |ΔB_k|/(2·ΔB·Δt_k)` of every flux ramp (monotonic run between turning points;
+    /// [`piecewise_linear_equivalent_frequencies`], which also says how noise and idle
+    /// intervals are handled; Venkatachalam 2002 eq. (11), Sullivan 2010, Mühlethaler 2012),
+    /// the peak flux bounds with B̂ = ΔB/2 (ΔB = max b − min b, DC bias not modelled), the
+    /// temperature bounds with `t`. A sampled sine of frequency f gives f_eq = f. Result as
+    /// [`Self::check`], at most one [`LossWarning::OutsideSteinmetzFitRange`] per bound: the
+    /// highest ramp frequency if it is above `f_max`, the lowest if it is below `f_min`, then
+    /// B̂, then temperature.
     ///
     /// # Errors
     ///
@@ -219,14 +220,14 @@ impl SteinmetzFitRange {
         self.check_piecewise_linear(t_points[n] - t_points[0], &t_points[..n], &b_points[..n], t)
     }
 
-    /// Fit-range warnings for segment equivalent frequencies `f_eq` in Hz (the highest if
+    /// Fit-range warnings for ramp equivalent frequencies `f_eq` in Hz (the highest if
     /// above `f_max`, then the lowest if below `f_min`), peak flux density `b_peak` in T and
     /// core temperature `t` in °C.
     fn check_segments(&self, f_eq: &[f64], b_peak: f64, t: f64) -> Result<Vec<LossWarning>> {
         self.validate()?;
         let mut out = Vec::new();
         for &f in f_eq {
-            check_finite("segment equivalent frequency (Hz)", f)?;
+            check_finite("ramp equivalent frequency (Hz)", f)?;
         }
         if let Some(f_hi) = f_eq.iter().copied().reduce(f64::max) {
             if self.f_max.is_some_and(|m| f_hi > m) {

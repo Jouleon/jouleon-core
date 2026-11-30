@@ -292,27 +292,49 @@ fn piecewise_linear_segments(period: f64, t: &[f64], b: &[f64]) -> Result<(Vec<(
     Ok((segments, b_max - b_min))
 }
 
-/// iGSE equivalent frequency in Hz of every linear segment of a periodic piecewise-linear flux
+/// Smallest flux reversal that starts a new ramp in [`piecewise_linear_equivalent_frequencies`],
+/// as a fraction of the period's swing ΔB (dimensionless). Smaller reversals (solver noise,
+/// e.g. |i| ~ 1e-6·Î in a DCM idle interval) stay inside the ramp they occur in; their iGSE loss
+/// is below ~(1e-3)^α of the ramp's.
+pub const RAMP_REVERSAL_FRACTION: f64 = 1e-3;
+
+/// Segments of a ramp slower than this fraction of the ramp's flux-weighted mean slope
+/// (dimensionless) do not count towards the ramp duration in
+/// [`piecewise_linear_equivalent_frequencies`]: they are idle intervals (DCM zero current, a
+/// flat top), whose iGSE loss share is below ~(1e-2)^α.
+pub const RAMP_IDLE_SLOPE_FRACTION: f64 = 1e-2;
+
+/// iGSE equivalent frequency in Hz of every flux ramp of a periodic piecewise-linear flux
 /// density (inputs as [`SteinmetzParams::p_v_piecewise_linear`]: `period` in s, corner times
-/// `t` in s, flux densities `b` in T), in segment order; flat segments (ΔB_j = 0) are left out.
+/// `t` in s, flux densities `b` in T), in the time order of the ramps' starts.
 ///
-/// On segment j (duration Δt_j in s, flux change ΔB_j in T) the iGSE integrand
-/// `k_i · |dB/dt|^α · ΔB^(β−α)` (Venkatachalam 2002, eq. (11)) has the slope
-/// `|dB/dt| = |ΔB_j|/Δt_j` and the swing ΔB of the whole period. A symmetric triangle of swing
-/// ΔB and frequency f has the slope `2·f·ΔB`, so segment j is evaluated like that triangle at
+/// A ramp k is a monotonic run of B(t) from one turning point to the next (rise or fall);
+/// reversals smaller than [`RAMP_REVERSAL_FRACTION`]·ΔB are not turning points, so sampled or
+/// noisy waveforms are not split into spurious ramps. With the ramp's flux change ΔB_k in T,
+/// its duration Δt_k in s (the sum of its segments, without the idle ones slower than
+/// [`RAMP_IDLE_SLOPE_FRACTION`] of its flux-weighted mean slope Σ|ΔB_j|·|ΔB_j/Δt_j| / Σ|ΔB_j|)
+/// and the swing ΔB of the period:
 ///
 /// ```text
-/// f_eq,j = |ΔB_j| / (2 · ΔB · Δt_j)          (Hz)
+/// f_eq,k = |ΔB_k| / (2 · ΔB · Δt_k)          (Hz)
 /// ```
 ///
-/// with peak flux density B̂ = ΔB/2. A segment that spans the full swing (|ΔB_j| = ΔB) has
-/// `f_eq,j = 1/(2·Δt_j)`, the frequency of the symmetric triangle whose half period is the
-/// segment, as in the composite waveform hypothesis (C. R. Sullivan, J. H. Harris,
-/// E. Herbert, "Core loss predictions for general PWM waveforms from a simplified set of
-/// measured data", IEEE APEC 2010) and the per-segment evaluation of J. Mühlethaler et al.,
-/// "Improved core-loss calculation for magnetic components employed in power electronic
-/// systems", IEEE Trans. Power Electron. 27(2), 2012. A triangle of frequency f with rise
-/// fraction D thus has f/(2D) on the rise and f/(2(1 − D)) on the fall.
+/// A linear ramp spanning the full swing has `f_eq = 1/(2·Δt)`: it is half a period of the
+/// symmetric triangle of frequency f_eq, and its iGSE integrand `k_i·|dB/dt|^α·ΔB^(β−α)`
+/// (Venkatachalam 2002, eq. (11)) equals that triangle's, slope `2·f_eq·ΔB` (composite
+/// waveform hypothesis, C. R. Sullivan, J. H. Harris, E. Herbert, "Core loss predictions for
+/// general PWM waveforms from a simplified set of measured data", IEEE APEC 2010;
+/// J. Mühlethaler et al., "Improved core-loss calculation for magnetic components employed in
+/// power electronic systems", IEEE Trans. Power Electron. 27(2), 2012). A triangle of
+/// frequency f with rise fraction D thus has f/(2D) and f/(2(1 − D)).
+///
+/// Why ramps and not segments: the Steinmetz fit range is measured with sines. A sine of
+/// frequency f, sampled at any resolution, has two ramps of duration T/2 and so f_eq = f,
+/// whereas its single segments span 0 … (π/2)·f (flat near the peaks, steep at the zero
+/// crossings) and would warn although the sine is inside the range. Segments of a DCM idle
+/// interval carry no flux change and no loss; they are excluded from the duration, so the
+/// ramps keep their own frequency. Limitation: a ramp whose slope changes is checked at its
+/// mean slope; the iGSE loss of its steep part (∝ slope^α) is not checked separately.
 ///
 /// These are the frequencies to compare with the frequency range of a Steinmetz fit
 /// ([`super::SteinmetzFitRange::check_piecewise_linear`]). A constant flux (ΔB = 0) gives an
@@ -321,7 +343,7 @@ fn piecewise_linear_segments(period: f64, t: &[f64], b: &[f64]) -> Result<(Vec<(
 /// # Errors
 ///
 /// As [`SteinmetzParams::p_v_piecewise_linear`] for the waveform; [`Error::NonFinite`] when a
-/// frequency overflows (segment too short).
+/// frequency overflows (ramp too short).
 pub fn piecewise_linear_equivalent_frequencies(
     period: f64,
     t: &[f64],
@@ -331,16 +353,51 @@ pub fn piecewise_linear_equivalent_frequencies(
     if delta_b == 0.0 {
         return Ok(Vec::new());
     }
-    segments
-        .into_iter()
-        .filter(|&(_, db)| db != 0.0)
-        .map(|(dt, db)| {
-            finite(
-                "segment equivalent frequency f_eq (Hz)",
-                db.abs() / (2.0 * delta_b * dt),
-            )
+    let n = b.len();
+    let h = RAMP_REVERSAL_FRACTION * delta_b;
+    // Turning points by a zigzag with hysteresis h, starting at the (first) global maximum.
+    let m = (0..n).fold(0, |a, i| if b[i] > b[a] { i } else { a });
+    let mut turns = vec![m];
+    let (mut rising, mut extreme, mut at) = (false, b[m], m);
+    for k in 1..=n {
+        let i = (m + k) % n;
+        let v = b[i];
+        if (rising && v > extreme) || (!rising && v < extreme) {
+            (extreme, at) = (v, i);
+        } else if (v - extreme).abs() > h {
+            turns.push(at);
+            (rising, extreme, at) = (!rising, v, i);
+        }
+    }
+    // The walk ends at the global maximum after a rise: `turns` holds m, then alternately a
+    // minimum and a maximum; the last ramp closes back to m.
+    let mut ramps: Vec<(usize, f64)> = Vec::with_capacity(turns.len());
+    for r in 0..turns.len() {
+        let (start, end) = (turns[r], turns[(r + 1) % turns.len()]);
+        let seg: Vec<(f64, f64)> = std::iter::successors(Some(start), |&j| {
+            let next = (j + 1) % n;
+            (next != end).then_some(next)
         })
-        .collect()
+        .map(|j| segments[j])
+        .collect();
+        let flux: f64 = seg.iter().map(|&(_, db)| db.abs()).sum();
+        if flux == 0.0 {
+            continue;
+        }
+        let mean_slope = seg.iter().map(|&(dt, db)| db * db / dt).sum::<f64>() / flux;
+        let dt_k: f64 = seg
+            .iter()
+            .filter(|&&(dt, db)| db.abs() / dt >= RAMP_IDLE_SLOPE_FRACTION * mean_slope)
+            .map(|&(dt, _)| dt)
+            .sum();
+        let f_eq = finite(
+            "ramp equivalent frequency f_eq (Hz)",
+            (b[end] - b[start]).abs() / (2.0 * delta_b * dt_k),
+        )?;
+        ramps.push((start, f_eq));
+    }
+    ramps.sort_by_key(|&(start, _)| start);
+    Ok(ramps.into_iter().map(|(_, f)| f).collect())
 }
 
 /// As [`piecewise_linear_equivalent_frequencies`] for one closed period given with its closing

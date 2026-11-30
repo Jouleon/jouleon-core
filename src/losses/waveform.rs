@@ -210,9 +210,10 @@ impl InductorParams {
     ///   linear segment instead of the infinite dB/dt the iGSE would give it).
     /// - Warnings: [`SteinmetzFitRange::check_piecewise_linear`] of the same flux corners
     ///   when `fit` is given: the frequency bounds at the iGSE equivalent frequency
-    ///   `|ΔB_j|/(2·ΔB·Δt_j)` of every segment (a ramp split into several segments keeps one
-    ///   value; in DCM the ramps are shorter than the period, so their frequencies exceed
-    ///   f_0), B̂ and `t_winding`.
+    ///   `|ΔB_k|/(2·ΔB·Δt_k)` of every flux ramp between turning points
+    ///   ([`super::piecewise_linear_equivalent_frequencies`]: solver steps and noise do not
+    ///   split a ramp, idle intervals do not lengthen it; in DCM the ramps are shorter than
+    ///   the period, so their frequencies exceed f_0), B̂ and `t_winding`.
     ///
     /// For a CCM buck the triangular current gives the analytic
     /// [`crate::topology::BuckOperatingPoint::inductor_losses`]; in DCM the zero-current

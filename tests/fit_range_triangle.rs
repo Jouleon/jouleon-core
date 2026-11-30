@@ -162,33 +162,41 @@ fn triangle_checks_b_peak_and_temperature() {
     assert!(r.check_triangle(100e3, 0.1, 0.5, f64::NAN).is_err());
 }
 
-/// Piecewise-linear period T = 10 µs with a plateau and partial ramps:
+/// Piecewise-linear period T = 10 µs with a plateau and a two-slope fall:
 /// corners (0, −0.10), (2 µs, +0.10), (5 µs, +0.10), (6 µs, +0.05), closing to (10 µs, −0.10) T.
-/// ΔB = 0.2 T, B̂ = 0.1 T. Segments:
-/// - 0 → 2 µs, ΔB_1 = 0.20 T: f_eq = 0.20/(2·0.2·2e-6) = 250 kHz
-/// - 2 → 5 µs, flat: no loss, left out
-/// - 5 → 6 µs, ΔB_3 = −0.05 T: f_eq = 0.05/(2·0.2·1e-6) = 125 kHz
-/// - 6 → 10 µs, ΔB_4 = −0.15 T: f_eq = 0.15/(2·0.2·4e-6) = 93.75 kHz
+/// ΔB = 0.2 T, B̂ = 0.1 T. Ramps (monotonic runs between the turning points 0 and 2 µs):
+/// - rise 0 → 2 µs, ΔB_k = 0.2 T: f_eq = 0.2/(2·0.2·2 µs) = 250 kHz
+/// - fall 2 → 10 µs, ΔB_k = 0.2 T: the plateau 2 → 5 µs has slope 0 (< 1 % of the ramp's
+///   flux-weighted mean slope), so it is idle and not counted; the two slopes 5 → 6 µs
+///   (0.05 T) and 6 → 10 µs (0.15 T) give Δt_k = 5 µs and f_eq = 0.2/(2·0.2·5 µs) = 100 kHz.
 #[test]
 fn piecewise_linear_with_plateau() {
     let (t, b) = ([0.0, 2e-6, 5e-6, 6e-6], [-0.1, 0.1, 0.1, 0.05]);
     let f = piecewise_linear_equivalent_frequencies(10e-6, &t, &b).unwrap();
-    let want = [250e3, 125e3, 93.75e3];
-    assert_eq!(f.len(), 3);
+    let want = [250e3, 100e3];
+    assert_eq!(f.len(), 2, "{f:?}");
     for (x, y) in f.iter().zip(want) {
         assert!(rel(*x, y) < 1e-12, "{x} vs {y}");
     }
-    // 100 … 200 kHz: 250 kHz above, 93.75 kHz below, 125 kHz inside.
-    let w = f_range(100e3, 200e3)
+    // 99 … 200 kHz: 250 kHz above, 100 kHz inside.
+    let w = f_range(99e3, 200e3)
         .check_piecewise_linear(10e-6, &t, &b, 25.0)
         .unwrap();
     let got = freq_warnings(&w);
-    assert_eq!(got.len(), 2);
-    assert!(rel(got[0], 250e3) < 1e-12 && rel(got[1], 93.75e3) < 1e-12);
+    assert_eq!(got.len(), 1);
+    assert!(rel(got[0], 250e3) < 1e-12);
+    // 110 … 300 kHz: the fall at 100 kHz is below.
+    let got = freq_warnings(
+        &f_range(110e3, 300e3)
+            .check_piecewise_linear(10e-6, &t, &b, 25.0)
+            .unwrap(),
+    );
+    assert_eq!(got.len(), 1);
+    assert!(rel(got[0], 100e3) < 1e-12);
     // Same period given closed (closing point at 10 µs), shifted by 1 µs.
     let tc = [1e-6, 3e-6, 6e-6, 7e-6, 11e-6];
     let bc = [-0.1, 0.1, 0.1, 0.05, -0.1];
-    let wc = f_range(100e3, 200e3)
+    let wc = f_range(110e3, 200e3)
         .check_closed_period(&tc, &bc, 25.0)
         .unwrap();
     assert_eq!(freq_warnings(&wc).len(), 2);
@@ -209,7 +217,7 @@ fn piecewise_linear_with_plateau() {
             ..
         }] if rel(value, 0.1) < 1e-15
     ));
-    // Constant flux: no segment frequency.
+    // Constant flux: no ramp frequency.
     assert!(
         piecewise_linear_equivalent_frequencies(10e-6, &[0.0, 5e-6], &[0.1, 0.1])
             .unwrap()
@@ -327,4 +335,142 @@ fn dcm_waveform_checked_at_ramp_frequencies() {
     let got = freq_warnings(&run(&ts, &is, f_range(50e3, 150e3)).warnings);
     assert_eq!(got.len(), 1);
     assert!(rel(got[0], 250e3) < 1e-12, "{got:?}");
+}
+
+/// A sine B = B̂·sin(2π·f·t), f = 100 kHz, B̂ = 0.1 T, sampled at 64 points per period (also
+/// with a sampling phase offset of 0.3 samples). Its turning points are the sampled maximum
+/// and minimum, 32 samples = T/2 apart, so both ramps have Δt_k = 5 µs and ΔB_k = ΔB:
+/// f_eq = 1/(2·5 µs) = 100 kHz = f. Single segments would span f_eq = (π/2)·f·|cos θ|, i.e.
+/// about 7.7 … 156.8 kHz, and would wrongly warn below f_min = 20 kHz.
+#[test]
+fn sampled_sine_has_its_own_frequency() {
+    for phase in [0.0, 0.3] {
+        let n = 64;
+        let period = 10e-6;
+        let t: Vec<f64> = (0..n).map(|k| k as f64 * period / n as f64).collect();
+        let b: Vec<f64> = (0..n)
+            .map(|k| 0.1 * (2.0 * std::f64::consts::PI * (k as f64 + phase) / n as f64).sin())
+            .collect();
+        let f = piecewise_linear_equivalent_frequencies(period, &t, &b).unwrap();
+        assert_eq!(f.len(), 2, "{f:?}");
+        for x in &f {
+            assert!(rel(*x, 100e3) < 1e-9, "{phase}: {x}");
+        }
+        assert!(f_range(20e3, 500e3)
+            .check_piecewise_linear(period, &t, &b, 25.0)
+            .unwrap()
+            .is_empty());
+        // A genuinely out-of-range sine still warns: the same samples over 1.25 µs are a
+        // sampled 800 kHz sine, above 500 kHz.
+        let t8: Vec<f64> = t.iter().map(|x| x / 8.0).collect();
+        let got = freq_warnings(
+            &f_range(20e3, 500e3)
+                .check_piecewise_linear(period / 8.0, &t8, &b, 25.0)
+                .unwrap(),
+        );
+        assert_eq!(got.len(), 1);
+        assert!(rel(got[0], 800e3) < 1e-9, "{got:?}");
+    }
+}
+
+/// The DCM current of `dcm_waveform_checked_at_ramp_frequencies` (ramps 250 kHz and 125 kHz,
+/// zero for 4 µs) with solver-like noise of ±1e-6·Î = ±2 µA in the idle interval, sampled
+/// every 10 ns. The noise reversals are below 1e-3·ΔB and the noisy segments carry no flux
+/// change worth counting, so the ramps keep 250 kHz and 125 kHz and no frequency below f_min
+/// = 20 kHz appears.
+#[test]
+fn dcm_idle_noise_does_not_create_ramps() {
+    let ind = example_inductor();
+    let mut t = vec![0.0, 2e-6];
+    let mut i = vec![0.0, 2.0];
+    // Idle 6 → 10 µs, 400 steps of 10 ns, alternating ±2 µA.
+    for k in 0..400 {
+        t.push(6e-6 + k as f64 * 10e-9);
+        i.push(if k % 2 == 0 { 2e-6 } else { -2e-6 });
+    }
+    t.push(10e-6);
+    i.push(0.0);
+    let fit = f_range(20e3, 500e3);
+    let r = ind
+        .losses_from_current_waveform(10e-6, &t, &i, 25.0, 8, Some(&fit))
+        .unwrap();
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    // B = 0.02 T/A·i; closed period without its closing point.
+    let b: Vec<f64> = i.iter().map(|x| 0.02 * x).collect();
+    let n = t.len() - 1;
+    let f = piecewise_linear_equivalent_frequencies(10e-6, &t[..n], &b[..n]).unwrap();
+    assert_eq!(f.len(), 2, "{f:?}");
+    // In order of the ramp starts: the fall starts at the peak (2 µs), the rise at the lowest
+    // noise sample inside the idle interval.
+    assert!(rel(f[0], 125e3) < 1e-6, "{f:?}");
+    assert!(rel(f[1], 250e3) < 1e-6, "{f:?}");
+    // A genuine out-of-range ramp still warns: f_max = 200 kHz < 250 kHz.
+    let r = ind
+        .losses_from_current_waveform(10e-6, &t, &i, 25.0, 8, Some(&f_range(20e3, 200e3)))
+        .unwrap();
+    let got = freq_warnings(&r.warnings);
+    assert_eq!(got.len(), 1);
+    assert!(rel(got[0], 250e3) < 1e-6, "{got:?}");
+}
+
+/// Simulated DCM buck (mode 3, template of `circuit_periodic.rs::
+/// light_load_buck_enters_dcm_and_matches_closed_form`): 48 V, D = 0.25, f = 100 kHz,
+/// L = 22 µH, 50 Ω, ideal switch and diode. DCM closed form (Erickson & Maksimović,
+/// "Fundamentals of Power Electronics", 2nd ed., sec. 5.3): K = 2L·f/R = 0.088,
+/// M = 2/(1 + √(1 + 4K/D²)) = 0.5594, V_out = 26.85 V, D₂ = D·(V_in − V_out)/V_out = 0.1969.
+/// The flux ramps last D·T = 2.5 µs (rise, f_eq = 200 kHz) and D₂·T = 1.969 µs (fall,
+/// f_eq = 1/(2·1.969 µs) ≈ 253.9 kHz); the zero-current interval (|i| ≤ 1e-6·Î solver noise)
+/// is idle. Fit 20 … 500 kHz: no warning (before the fix, the idle noise segments gave a
+/// warning at ~0.2 Hz). Fit 190 … 265 kHz brackets both ramps (1e-3 event accuracy of the
+/// simulation, see the template test); f_max = 230 kHz flags the fall.
+#[test]
+fn simulated_dcm_buck_has_no_spurious_warning() {
+    use jouleon_core::circuit::templates::{
+        simulate_periodic, BuckLoad, BuckTemplate, JunctionTemperature, PeriodicTemplate,
+        TemplateDevice,
+    };
+    use jouleon_core::circuit::{PeriodicMode, PeriodicOptions};
+    use jouleon_core::losses::{DiodeParams, EnergyScaling};
+    let t = PeriodicTemplate::Buck(BuckTemplate {
+        v_in: 48.0,
+        duty: 0.25,
+        f_sw: 100e3,
+        t_dead: 0.0,
+        l: 22e-6,
+        r_l: 0.0,
+        c_out: 1e-3,
+        esr: 0.0,
+        load: BuckLoad::Resistor { r: 50.0 },
+        high_side: TemplateDevice::Resistive { r_on: 0.0 },
+        low_side: TemplateDevice::Diode(DiodeParams {
+            t_j_ref: 25.0,
+            v_f0_ref: 0.0,
+            v_f0_tc: 0.0,
+            r_f_ref: 0.0,
+            r_f_tc: 0.0,
+            e_rec_ref: 0.0,
+            e_scaling: EnergyScaling::linear(1.0, 1.0, 25.0),
+        }),
+    });
+    let r = simulate_periodic(
+        &t,
+        &JunctionTemperature::Fixed(25.0),
+        &PeriodicOptions::new(PeriodicMode::Shooting, 1e-7),
+    )
+    .unwrap();
+    let ind = example_inductor();
+    let warn = |fit: SteinmetzFitRange| {
+        r.inductor_losses("L", &ind, 25.0, Some(&fit))
+            .unwrap()
+            .warnings
+    };
+    assert!(warn(f_range(20e3, 500e3)).is_empty());
+    assert!(warn(f_range(190e3, 265e3)).is_empty());
+    let got = freq_warnings(&warn(f_range(20e3, 230e3)));
+    assert_eq!(got.len(), 1, "{got:?}");
+    let (k, d): (f64, f64) = (2.0 * 22e-6 * 100e3 / 50.0, 0.25);
+    let m = 2.0 / (1.0 + (1.0 + 4.0 * k / (d * d)).sqrt());
+    let d2 = d * (1.0 - m) / m;
+    let f_fall = 100e3 / (2.0 * d2);
+    assert!(rel(got[0], f_fall) < 1e-2, "{} vs {f_fall}", got[0]);
 }
