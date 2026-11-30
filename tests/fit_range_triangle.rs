@@ -303,6 +303,7 @@ fn buck_rise_ramp_above_f_max_while_f_sw_inside() {
 /// the zero interval is flat and not checked.
 /// - Fit 50 … 150 kHz: f_0 inside, rise above → one warning at 250 kHz.
 /// - Fit 110 … 300 kHz: both ramps inside → none, although f_0 = 100 kHz is below f_min.
+///
 /// The rise split into two 1 µs segments has the same slope, so the same 250 kHz.
 #[test]
 fn dcm_waveform_checked_at_ramp_frequencies() {
