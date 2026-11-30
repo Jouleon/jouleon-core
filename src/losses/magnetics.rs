@@ -1150,6 +1150,28 @@ impl InductorParams {
         }
         self.winding.validate()
     }
+
+    /// DC flux density `B_dc = L·I_dc/(N·A_e)` in T of a linear inductor with inductance `l`
+    /// in H (finite, > 0) carrying the mean current `i_dc` in A (finite, signed), from the
+    /// flux linkage λ = L·i = N·A_e·B (Erickson & Maksimović, *Fundamentals of Power
+    /// Electronics*, 3rd ed., chapter "Basic Magnetics Theory"). Uses `turns` and `a_e` (m²) of `self`. The core loss
+    /// models do not use it (DC bias not modelled); [`super::dc_bias_warnings`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for invalid parameters ([`Self::validate`]), `l` or `i_dc`;
+    /// [`Error::NonFinite`] on overflow.
+    pub fn dc_flux_density(&self, l: f64, i_dc: f64) -> Result<f64> {
+        self.validate()?;
+        check_positive("inductance l (H)", l)?;
+        check_finite("DC current i_dc (A)", i_dc)?;
+        let b_dc = l * i_dc / (f64::from(self.turns) * self.a_e);
+        if b_dc.is_finite() {
+            Ok(b_dc)
+        } else {
+            Err(Error::NonFinite("DC flux density (T)".into()))
+        }
+    }
 }
 
 /// Losses of an inductor in W.
