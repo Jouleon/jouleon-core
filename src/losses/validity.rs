@@ -11,7 +11,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::igbt::{check_finite, check_non_negative};
-use super::magnetics::{piecewise_linear_equivalent_frequencies, triangle_equivalent_frequencies};
+use super::magnetics::{
+    check_closed_period, piecewise_linear_equivalent_frequencies, triangle_equivalent_frequencies,
+};
 use super::InductorLosses;
 #[cfg(doc)]
 use super::SteinmetzParams;
@@ -212,20 +214,7 @@ impl SteinmetzFitRange {
         b_points: &[f64],
         t: f64,
     ) -> Result<Vec<LossWarning>> {
-        if t_points.len() != b_points.len() || t_points.len() < 3 {
-            return Err(Error::InvalidParameter(format!(
-                "closed piecewise-linear flux needs t and b of equal length ≥ 3, got {} and {}",
-                t_points.len(),
-                b_points.len()
-            )));
-        }
-        let n = t_points.len() - 1;
-        if b_points[n] != b_points[0] {
-            return Err(Error::InvalidParameter(format!(
-                "piecewise-linear flux period must be closed: b[last] = {} T ≠ b[0] = {} T",
-                b_points[n], b_points[0]
-            )));
-        }
+        let n = check_closed_period(t_points, b_points)?;
         self.check_piecewise_linear(t_points[n] - t_points[0], &t_points[..n], &b_points[..n], t)
     }
 

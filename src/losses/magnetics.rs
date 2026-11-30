@@ -249,20 +249,7 @@ impl SteinmetzParams {
     /// [`Error::InvalidParameter`] for different lengths, fewer than 3 points or an open
     /// period (`b[last] ≠ b[0]`); otherwise as [`Self::core_loss_piecewise_linear`].
     pub fn core_loss_closed_period(&self, t: &[f64], b: &[f64], v_e: f64) -> Result<CoreLoss> {
-        if t.len() != b.len() || t.len() < 3 {
-            return Err(Error::InvalidParameter(format!(
-                "closed piecewise-linear flux needs t and b of equal length ≥ 3, got {} and {}",
-                t.len(),
-                b.len()
-            )));
-        }
-        let n = t.len() - 1;
-        if b[n] != b[0] {
-            return Err(Error::InvalidParameter(format!(
-                "piecewise-linear flux period must be closed: b[last] = {} T ≠ b[0] = {} T",
-                b[n], b[0]
-            )));
-        }
+        let n = check_closed_period(t, b)?;
         self.core_loss_piecewise_linear(t[n] - t[0], &t[..n], &b[..n], v_e)
     }
 }
@@ -354,6 +341,40 @@ pub fn piecewise_linear_equivalent_frequencies(
             )
         })
         .collect()
+}
+
+/// As [`piecewise_linear_equivalent_frequencies`] for one closed period given with its closing
+/// point, like [`SteinmetzParams::core_loss_closed_period`]: corner times `t` in s (strictly
+/// increasing, at least 3 points) and flux densities `b` in T with `b[last] = b[0]`; the period
+/// is `t[last] − t[0]`. Returns the segment equivalent frequencies in Hz.
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for different lengths, fewer than 3 points or an open period;
+/// otherwise as [`piecewise_linear_equivalent_frequencies`].
+pub fn closed_period_equivalent_frequencies(t: &[f64], b: &[f64]) -> Result<Vec<f64>> {
+    let n = check_closed_period(t, b)?;
+    piecewise_linear_equivalent_frequencies(t[n] - t[0], &t[..n], &b[..n])
+}
+
+/// Checks a closed piecewise-linear period (equal lengths ≥ 3, `b[last] = b[0]`) and returns
+/// the index of the closing point.
+pub(super) fn check_closed_period(t: &[f64], b: &[f64]) -> Result<usize> {
+    if t.len() != b.len() || t.len() < 3 {
+        return Err(Error::InvalidParameter(format!(
+            "closed piecewise-linear flux needs t and b of equal length ≥ 3, got {} and {}",
+            t.len(),
+            b.len()
+        )));
+    }
+    let n = t.len() - 1;
+    if b[n] != b[0] {
+        return Err(Error::InvalidParameter(format!(
+            "piecewise-linear flux period must be closed: b[last] = {} T ≠ b[0] = {} T",
+            b[n], b[0]
+        )));
+    }
+    Ok(n)
 }
 
 /// iGSE equivalent frequencies `[f_rise, f_fall]` in Hz of a triangular flux density of
