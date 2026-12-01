@@ -20,6 +20,17 @@
 //! of the circuit: KCL ±i_p in the rows of a and b, and the branch row
 //! v_a − v_b − Σ_q R_eq,pq·i_q = v_hist,p.
 //!
+//! **Non-linear devices** ([`CompanionDevice::is_nonlinear`], e.g. a field region with B-H
+//! curves) have a companion that depends on their state. Every step is then solved by
+//! Newton–Raphson on the coupled system: the device is linearised at its current iterate
+//! ([`CompanionDevice::linearize`], tangent R_eq and v_hist), the MNA system with these stamps
+//! is factorised and solved, and the new port currents go back to the device, which updates
+//! its iterate and linearises again. The step is accepted with the last circuit solution as
+//! soon as every device reports that the update from that solution did not move its state
+//! (its own tolerance); at most [`MAX_NEWTON_ITERATIONS`] solves per step. Linear devices in
+//! the same run return their constant companion and count as converged. A run with linear
+//! devices only keeps one factorisation per (h, method).
+//!
 //! **Start.** Devices start de-energised (all port currents 0 at t = 0). In the t = 0 solve
 //! they are open circuits (branch row i_p = 0); the circuit elements start as in
 //! [`Circuit::transient`] ([`InitialCondition`]). A node that is connected only through
@@ -32,8 +43,8 @@ use super::analysis::{branch_names, layout};
 use super::lu::Lu;
 use super::stamp::{alpha, beta, DcMode, History, MnaSystem, StepMethod};
 use super::{
-    Circuit, ElementKind, InitialCondition, IntegrationMethod, NodeId, TransientOptions,
-    TransientResult,
+    Circuit, Control, ElementKind, InitialCondition, IntegrationMethod, NodeId, Progress,
+    TransientOptions, TransientResult,
 };
 use crate::{Error, Result};
 
@@ -65,7 +76,51 @@ pub trait CompanionDevice {
     ///
     /// Errors: whatever the device reports ([`Error`]).
     fn accept(&mut self, t: f64, h: f64, currents: &[f64], voltages: &[f64]) -> Result<()>;
+
+    /// Whether the companion depends on the device state (a non-linear device, solved by the
+    /// Newton loop of the module docs). Default: `false`.
+    fn is_nonlinear(&self) -> bool {
+        false
+    }
+
+    /// Newton linearisation of the step ending at `t` (s) with size `h` (s). `currents` is
+    /// `None` at the start of a step (linearise at the state accepted at t − h, or a
+    /// prediction from it) and then the port currents (A, n entries) of the latest circuit
+    /// solve, which the device uses to update its iterate before it linearises again.
+    /// [`Linearization::converged`] reports that this update did not move the state within
+    /// the device's tolerance (always `false` for `None`); the solver then accepts the step
+    /// with these currents and calls [`CompanionDevice::accept`] next.
+    ///
+    /// Default (linear devices): the constant companion [`CompanionDevice::resistance`] and
+    /// [`CompanionDevice::history`], converged.
+    ///
+    /// Errors: whatever the device reports ([`Error`]).
+    fn linearize(&mut self, t: f64, h: f64, currents: Option<&[f64]>) -> Result<Linearization> {
+        let _ = currents;
+        Ok(Linearization {
+            r_eq: self.resistance(h)?,
+            v_hist: self.history(t, h)?,
+            converged: true,
+        })
+    }
 }
+
+/// Tangent companion of a non-linear device ([`CompanionDevice::linearize`]):
+/// v_port ≈ R_eq·i_port + v_hist near the current iterate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Linearization {
+    /// Tangent resistance matrix, row-major n×n, Ω.
+    pub r_eq: Vec<f64>,
+    /// History voltage of the linearisation, n entries, V.
+    pub v_hist: Vec<f64>,
+    /// The update from the last port currents did not move the device state (within the
+    /// device's tolerance).
+    pub converged: bool,
+}
+
+/// Maximum Newton solves per step of [`Circuit::transient_coupled`] with non-linear devices
+/// (count).
+pub const MAX_NEWTON_ITERATIONS: usize = 50;
 
 /// A [`CompanionDevice`] bound to circuit nodes for [`Circuit::transient_coupled`].
 pub struct CoupledDevice<'a> {
@@ -100,6 +155,10 @@ pub struct CoupledTransientResult {
     pub port_currents: Vec<Vec<Vec<f64>>>,
     /// `port_voltages[d][p][k]`: voltage v_a − v_b (V) of port p of device d at `times[k]`.
     pub port_voltages: Vec<Vec<Vec<f64>>>,
+    /// Newton solves of the whole run (count; equal to the number of steps when no device is
+    /// non-linear).
+    #[serde(default)]
+    pub newton_iterations: usize,
 }
 
 /// Adds `v` at (r, c) of the dense MNA matrix (ground rows/columns are skipped).
@@ -138,6 +197,24 @@ impl Circuit {
         &self,
         opts: &TransientOptions,
         devices: &mut [CoupledDevice<'_>],
+    ) -> Result<CoupledTransientResult> {
+        self.transient_coupled_observed(opts, devices, &mut |_| Control::Continue)
+    }
+
+    /// [`Circuit::transient_coupled`] with a progress observer: `observer` is called after
+    /// every accepted step with its [`Progress`] (`t` = `t_simulated` = the step's end time,
+    /// `steps_accepted` = the step count, `period` = `shooting_iteration` = 0). Returning
+    /// [`Control::Stop`] ends the run with [`Error::Cancelled`] (the devices keep the steps
+    /// accepted so far). The observer runs on the caller's thread.
+    ///
+    /// Errors: those of [`Circuit::transient_coupled`], [`Error::NoConvergence`] when the
+    /// Newton loop of a non-linear device does not converge in [`MAX_NEWTON_ITERATIONS`]
+    /// solves, plus [`Error::Cancelled`].
+    pub fn transient_coupled_observed(
+        &self,
+        opts: &TransientOptions,
+        devices: &mut [CoupledDevice<'_>],
+        observer: &mut dyn FnMut(Progress) -> Control,
     ) -> Result<CoupledTransientResult> {
         self.validate()?;
         self.reject_switched()?;
@@ -246,18 +323,36 @@ impl Circuit {
         for d in devices.iter_mut() {
             let n = d.ports.len();
             let r = d.device.resistance(opts.h)?;
-            if r.len() != n * n || r.iter().any(|v| !v.is_finite()) {
-                return Err(Error::InvalidParameter(format!(
-                    "device {}: R_eq must be {n}×{n} finite values in Ω, got {} values",
-                    d.name,
-                    r.len()
-                )));
-            }
+            check_r_eq(&d.name, n, &r)?;
             r_eq.push(r);
         }
 
+        let nonlinear = devices.iter().any(|d| d.device.is_nonlinear());
+        let mut newton_iterations = 0;
         let mut sys = MnaSystem::new(n_nodes, nb + n_ports);
         let mut lu: Option<(StepMethod, Lu)> = None;
+        let ports: Vec<Vec<(NodeId, NodeId)>> = devices.iter().map(|d| d.ports.clone()).collect();
+        // Stamps the circuit elements and the device ports with the companions `r_eq`.
+        let stamp_matrix = |sys: &mut MnaSystem, method: StepMethod, r_eq: &[Vec<f64>]| {
+            sys.a.iter_mut().for_each(|v| *v = 0.0);
+            for (e, br) in self.elements.iter().zip(&map) {
+                e.stamp_transient(sys, *br, opts.h, method);
+            }
+            for ((d, off), r) in ports.iter().zip(&port_offset).zip(r_eq) {
+                let n = d.len();
+                for (p, &(a, b)) in d.iter().enumerate() {
+                    // v_a − v_b − Σ_q R_eq,pq·i_q = v_hist,p
+                    let kp = sys.branch_row(nb + off + p);
+                    stamp_kcl(sys, kp, a, b);
+                    add(sys, Some(kp), node_row(a), 1.0);
+                    add(sys, Some(kp), node_row(b), -1.0);
+                    for q in 0..n {
+                        let kq = sys.branch_row(nb + off + q);
+                        add(sys, Some(kp), Some(kq), -r[p * n + q]);
+                    }
+                }
+            }
+        };
         for k in 1..=steps {
             let t = k as f64 * opts.h;
             let method = match (k, opts.method) {
@@ -265,49 +360,86 @@ impl Circuit {
                 (_, IntegrationMethod::Trapezoidal) => StepMethod::Trapezoidal,
                 (_, IntegrationMethod::Bdf2) => StepMethod::Bdf2,
             };
-            if lu.as_ref().map(|(m, _)| *m) != Some(method) {
-                sys.a.iter_mut().for_each(|v| *v = 0.0);
-                for (e, br) in self.elements.iter().zip(&map) {
-                    e.stamp_transient(&mut sys, *br, opts.h, method);
-                }
-                for ((d, off), r) in devices.iter().zip(&port_offset).zip(&r_eq) {
-                    let n = d.ports.len();
-                    for (p, &(a, b)) in d.ports.iter().enumerate() {
-                        // v_a − v_b − Σ_q R_eq,pq·i_q = v_hist,p
-                        let kp = sys.branch_row(nb + off + p);
-                        stamp_kcl(&mut sys, kp, a, b);
-                        add(&mut sys, Some(kp), node_row(a), 1.0);
-                        add(&mut sys, Some(kp), node_row(b), -1.0);
-                        for q in 0..n {
-                            let kq = sys.branch_row(nb + off + q);
-                            add(&mut sys, Some(kp), Some(kq), -r[p * n + q]);
-                        }
-                    }
-                }
-                lu = Some((method, Lu::factor(sys.a.clone(), sys.dim)?));
-                res.factorizations += 1;
-            }
+            // Right-hand side of the circuit elements (the same for every Newton solve).
             sys.b.iter_mut().for_each(|v| *v = 0.0);
             for ((e, br), s) in self.elements.iter().zip(&map).zip(&hist) {
                 e.stamp_rhs(&mut sys, *br, t, opts.h, method, s);
             }
-            for (d, off) in devices.iter_mut().zip(&port_offset) {
-                let n = d.ports.len();
-                let v_hist = d.device.history(t, opts.h)?;
-                if v_hist.len() != n || v_hist.iter().any(|v| !v.is_finite()) {
-                    return Err(Error::InvalidParameter(format!(
-                        "device {}: v_hist must be {n} finite values in V, got {:?}",
-                        d.name, v_hist
-                    )));
+            let b_circuit = sys.b.clone();
+            let x = if !nonlinear {
+                if lu.as_ref().map(|(m, _)| *m) != Some(method) {
+                    stamp_matrix(&mut sys, method, &r_eq);
+                    lu = Some((method, Lu::factor(sys.a.clone(), sys.dim)?));
+                    res.factorizations += 1;
                 }
-                for (p, v) in v_hist.iter().enumerate() {
-                    let kp = sys.branch_row(nb + off + p);
-                    sys.b[kp] += v;
+                for (d, off) in devices.iter_mut().zip(&port_offset) {
+                    let v_hist = d.device.history(t, opts.h)?;
+                    check_v_hist(&d.name, d.ports.len(), &v_hist)?;
+                    for (p, v) in v_hist.iter().enumerate() {
+                        let kp = sys.branch_row(nb + off + p);
+                        sys.b[kp] += v;
+                    }
                 }
-            }
-            let x = match lu.as_ref() {
-                Some((_, f)) => f.solve(&sys.b)?,
-                None => return Err(Error::SingularMatrix),
+                newton_iterations += 1;
+                match lu.as_ref() {
+                    Some((_, f)) => f.solve(&sys.b)?,
+                    None => return Err(Error::SingularMatrix),
+                }
+            } else {
+                let mut trial: Option<Vec<Vec<f64>>> = None;
+                let mut x_last: Option<Vec<f64>> = None;
+                let mut solves = 0;
+                loop {
+                    let mut lin_r = Vec::with_capacity(devices.len());
+                    let mut all_converged = trial.is_some();
+                    sys.b.copy_from_slice(&b_circuit);
+                    for (di, (d, off)) in devices.iter_mut().zip(&port_offset).enumerate() {
+                        let n = d.ports.len();
+                        let lin = d.device.linearize(
+                            t,
+                            opts.h,
+                            trial.as_ref().map(|c| c[di].as_slice()),
+                        )?;
+                        check_r_eq(&d.name, n, &lin.r_eq)?;
+                        check_v_hist(&d.name, n, &lin.v_hist)?;
+                        all_converged &= lin.converged;
+                        for (p, v) in lin.v_hist.iter().enumerate() {
+                            let kp = sys.branch_row(nb + off + p);
+                            sys.b[kp] += v;
+                        }
+                        lin_r.push(lin.r_eq);
+                    }
+                    if all_converged {
+                        if let Some(x) = x_last.take() {
+                            break x;
+                        }
+                    }
+                    if solves == MAX_NEWTON_ITERATIONS {
+                        return Err(Error::NoConvergence {
+                            iterations: MAX_NEWTON_ITERATIONS,
+                        });
+                    }
+                    stamp_matrix(&mut sys, method, &lin_r);
+                    let x = Lu::factor(sys.a.clone(), sys.dim)?.solve(&sys.b)?;
+                    res.factorizations += 1;
+                    solves += 1;
+                    newton_iterations += 1;
+                    if x.iter().any(|v| !v.is_finite()) {
+                        return Err(Error::NonFinite("coupled Newton solve".into()));
+                    }
+                    trial = Some(
+                        devices
+                            .iter()
+                            .zip(&port_offset)
+                            .map(|(d, off)| {
+                                (0..d.ports.len())
+                                    .map(|p| x[sys.branch_row(nb + off + p)])
+                                    .collect()
+                            })
+                            .collect(),
+                    );
+                    x_last = Some(x);
+                }
             };
             for ((e, br), s) in self.elements.iter().zip(&map).zip(hist.iter_mut()) {
                 let (x_new, k_el) = match (&e.kind, br) {
@@ -337,14 +469,44 @@ impl Circuit {
                 }
             }
             record(&mut res, t, &x[..n_nodes], &x[n_nodes..n_nodes + nb]);
+            let progress = Progress {
+                t,
+                t_simulated: t,
+                period: 0,
+                shooting_iteration: 0,
+                steps_accepted: k,
+            };
+            if observer(progress) == Control::Stop {
+                return Err(Error::Cancelled);
+            }
         }
         Ok(CoupledTransientResult {
             transient: res,
             device_names: devices.iter().map(|d| d.name.clone()).collect(),
             port_currents,
             port_voltages,
+            newton_iterations,
         })
     }
+}
+
+fn check_r_eq(name: &str, n: usize, r: &[f64]) -> Result<()> {
+    if r.len() != n * n || r.iter().any(|v| !v.is_finite()) {
+        return Err(Error::InvalidParameter(format!(
+            "device {name}: R_eq must be {n}×{n} finite values in Ω, got {} values",
+            r.len()
+        )));
+    }
+    Ok(())
+}
+
+fn check_v_hist(name: &str, n: usize, v_hist: &[f64]) -> Result<()> {
+    if v_hist.len() != n || v_hist.iter().any(|v| !v.is_finite()) {
+        return Err(Error::InvalidParameter(format!(
+            "device {name}: v_hist must be {n} finite values in V, got {v_hist:?}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -527,6 +689,146 @@ mod tests {
             let vs = res.port_voltages[0][1][k];
             assert!((vs + r2 * res.port_currents[0][1][k]).abs() < 1e-9 * v);
         }
+    }
+
+    /// Saturating lumped inductor ψ(i) = L0·I_s·tanh(i/I_s) (Wb) with backward Euler,
+    /// linearised by Newton: R_eq = ψ'(i*)/h, v_hist = (ψ(i*) − ψ'(i*)·i* − ψ_old)/h.
+    struct SaturatingInductor {
+        l0: f64,
+        i_s: f64,
+        psi_old: f64,
+        i_star: f64,
+        linearizations: usize,
+    }
+
+    impl SaturatingInductor {
+        fn psi(&self, i: f64) -> f64 {
+            self.l0 * self.i_s * (i / self.i_s).tanh()
+        }
+        fn dpsi(&self, i: f64) -> f64 {
+            self.l0 / (i / self.i_s).cosh().powi(2)
+        }
+    }
+
+    impl CompanionDevice for SaturatingInductor {
+        fn ports(&self) -> usize {
+            1
+        }
+        fn resistance(&mut self, h: f64) -> Result<Vec<f64>> {
+            Ok(vec![self.dpsi(self.i_star) / h])
+        }
+        fn history(&mut self, _t: f64, h: f64) -> Result<Vec<f64>> {
+            let i = self.i_star;
+            Ok(vec![(self.psi(i) - self.dpsi(i) * i - self.psi_old) / h])
+        }
+        fn accept(&mut self, _t: f64, _h: f64, i: &[f64], _v: &[f64]) -> Result<()> {
+            self.psi_old = self.psi(i[0]);
+            self.i_star = i[0];
+            Ok(())
+        }
+        fn is_nonlinear(&self) -> bool {
+            true
+        }
+        fn linearize(&mut self, t: f64, h: f64, currents: Option<&[f64]>) -> Result<Linearization> {
+            self.linearizations += 1;
+            let converged = match currents {
+                Some(i) => {
+                    let c = (i[0] - self.i_star).abs() <= 1e-13 * i[0].abs().max(1e-3);
+                    self.i_star = i[0];
+                    c
+                }
+                None => false,
+            };
+            Ok(Linearization {
+                r_eq: self.resistance(h)?,
+                v_hist: self.history(t, h)?,
+                converged,
+            })
+        }
+    }
+
+    #[test]
+    fn saturating_inductor_newton_matches_scalar_backward_euler() {
+        // V step on R + saturating L. Reference: the scalar backward-Euler recursion
+        // ψ(i_k) + h·R·i_k = ψ(i_(k−1)) + h·V solved by bisection (monotone in i_k), with
+        // the closed-form ψ(i) = L0·I_s·tanh(i/I_s). Trapezoidal is used for the circuit
+        // elements after step 1, but the only reactive element is the device (BE), so the
+        // recursion is exact for every step.
+        let (v, r, l0, i_s) = (10.0, 1.0, 1e-3, 2.0);
+        let h = 2e-5;
+        let (c, n2) = rl(false, v, r, l0);
+        let mut dev = SaturatingInductor {
+            l0,
+            i_s,
+            psi_old: 0.0,
+            i_star: 0.0,
+            linearizations: 0,
+        };
+        let mut seen = Vec::new();
+        let res = {
+            let mut devs = [CoupledDevice {
+                name: "Lsat".into(),
+                ports: vec![(n2, NodeId::GROUND)],
+                device: &mut dev,
+            }];
+            c.transient_coupled_observed(&opts(2e-3, h), &mut devs, &mut |p| {
+                seen.push(p.steps_accepted);
+                Control::Continue
+            })
+            .unwrap()
+        };
+        let psi = |i: f64| l0 * i_s * (i / i_s).tanh();
+        let mut i_ref = 0.0_f64;
+        let i = &res.port_currents[0][0];
+        for (k, ik) in i.iter().enumerate().skip(1) {
+            let target = psi(i_ref) + h * v;
+            let (mut lo, mut hi) = (i_ref, v / r);
+            for _ in 0..200 {
+                let mid = 0.5 * (lo + hi);
+                if psi(mid) + h * r * mid < target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            i_ref = 0.5 * (lo + hi);
+            assert!(
+                (ik - i_ref).abs() < 1e-9 * v / r,
+                "step {k}: {ik} vs {i_ref}"
+            );
+        }
+        // It saturates: the final current is close to V/R, far above I_s.
+        assert!(*i.last().unwrap() > 0.99 * v / r);
+        // Newton: more than one solve per step on average, quadratic convergence keeps it
+        // small; one progress call per step.
+        let steps = i.len() - 1;
+        assert!(res.newton_iterations > steps && res.newton_iterations < 6 * steps);
+        assert_eq!(seen, (1..=steps).collect::<Vec<_>>());
+        assert!(dev.linearizations >= res.newton_iterations);
+        // Cancellation.
+        let mut dev2 = SaturatingInductor {
+            l0,
+            i_s,
+            psi_old: 0.0,
+            i_star: 0.0,
+            linearizations: 0,
+        };
+        let mut devs = [CoupledDevice {
+            name: "Lsat".into(),
+            ports: vec![(n2, NodeId::GROUND)],
+            device: &mut dev2,
+        }];
+        assert_eq!(
+            c.transient_coupled_observed(&opts(2e-3, h), &mut devs, &mut |p| {
+                if p.steps_accepted >= 3 {
+                    Control::Stop
+                } else {
+                    Control::Continue
+                }
+            })
+            .unwrap_err(),
+            Error::Cancelled
+        );
     }
 
     #[test]

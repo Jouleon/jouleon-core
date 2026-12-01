@@ -61,7 +61,9 @@ use crate::{Error, Result};
 pub use analysis::{
     InitialCondition, IntegrationMethod, OperatingPoint, TransientOptions, TransientResult,
 };
-pub use coupled::{CompanionDevice, CoupledDevice, CoupledTransientResult};
+pub use coupled::{
+    CompanionDevice, CoupledDevice, CoupledTransientResult, Linearization, MAX_NEWTON_ITERATIONS,
+};
 pub use shooting::{
     periodic_steady_state, periodic_steady_state_observed, PeriodicMode, PeriodicOptions,
     PeriodicSolution, MAX_LINE_SEARCH,
