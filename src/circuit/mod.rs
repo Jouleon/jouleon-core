@@ -45,7 +45,7 @@
 //! has a negative branch current (SPICE convention).
 
 mod analysis;
-mod coupled;
+pub mod coupled;
 pub mod losses;
 mod lu;
 mod shooting;
