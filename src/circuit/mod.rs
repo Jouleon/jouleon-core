@@ -17,6 +17,9 @@
 //! `MnaSystem`; a dense LU with partial pivoting solves it and its factors are reused for every
 //! step while h, the method and the topology are unchanged.
 //!
+//! - [`Circuit::transient_coupled`]: the fixed-step transient with external n-port devices
+//!   given as per-step Thevenin companions ([`CompanionDevice`], e.g. a field region of
+//!   `jouleon-fem2d`, module `coupled`).
 //! - [`Circuit::switching_transient`]: adaptive-step transient of circuits with controlled
 //!   switches ([`ElementKind::Switch`], gate from a [`Pwm`]) and diodes ([`ElementKind::Diode`]),
 //!   with switching events (module `switching`); [`losses`] turns its waveforms into device
@@ -42,6 +45,7 @@
 //! has a negative branch current (SPICE convention).
 
 mod analysis;
+mod coupled;
 pub mod losses;
 mod lu;
 mod shooting;
@@ -57,6 +61,7 @@ use crate::{Error, Result};
 pub use analysis::{
     InitialCondition, IntegrationMethod, OperatingPoint, TransientOptions, TransientResult,
 };
+pub use coupled::{CompanionDevice, CoupledDevice, CoupledTransientResult};
 pub use shooting::{
     periodic_steady_state, periodic_steady_state_observed, PeriodicMode, PeriodicOptions,
     PeriodicSolution, MAX_LINE_SEARCH,

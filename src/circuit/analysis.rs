@@ -66,7 +66,7 @@ impl TransientOptions {
         Ok(())
     }
 
-    fn steps(&self) -> usize {
+    pub(super) fn steps(&self) -> usize {
         // Tolerate round-off in t_stop / h so that 1e-3 / 1e-6 gives 1000, not 1001 steps.
         ((self.t_stop / self.h) * (1.0 - 1e-12)).ceil().max(1.0) as usize
     }
@@ -141,7 +141,7 @@ impl TransientResult {
 }
 
 /// Branch index per element; capacitors get one only with `with_caps`. Returns (map, count).
-fn layout(c: &Circuit, with_caps: bool) -> (Vec<Option<usize>>, usize) {
+pub(super) fn layout(c: &Circuit, with_caps: bool) -> (Vec<Option<usize>>, usize) {
     let mut n = 0;
     let map = c
         .elements
@@ -169,7 +169,7 @@ fn solve_dc(c: &Circuit, mode: DcMode) -> Result<(MnaSystem, Vec<Option<usize>>,
     Ok((sys, map, x))
 }
 
-fn branch_names(c: &Circuit) -> Vec<String> {
+pub(super) fn branch_names(c: &Circuit) -> Vec<String> {
     c.elements
         .iter()
         .filter(|e| e.has_branch_current())
