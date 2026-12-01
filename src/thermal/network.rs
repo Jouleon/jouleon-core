@@ -15,6 +15,12 @@
 //!
 //! with the closed form `T_s = T_a + R_th,sa · Σ P`, `T_c,k = T_s + R_th,cs,k · P_k`,
 //! `T_j,k = T_c,k + R_th,jc,k · P_k` (series/parallel reduction of the network).
+//!
+//! For transient (mission-profile) simulation a network can also carry heat capacities from a
+//! node to the thermal reference ([`ThermalNetwork::add_capacitance`]); the steady-state solves
+//! ignore them. [`SharedHeatsink::transient_network`] builds the shared heat sink with Cauer
+//! ladders for the junction–case models and a lumped heat-sink capacity. The integrator is in
+//! [`super::transient`].
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +38,9 @@ use crate::{Error, Result};
 pub struct ThermalNetwork {
     nodes: usize,
     resistances: Vec<(Node, Node, f64)>,
+    /// Heat capacities `(node, c)` in J/K, summed per node. Only used by transient solves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    capacitances: Vec<(usize, f64)>,
 }
 
 impl ThermalNetwork {
@@ -40,7 +49,69 @@ impl ThermalNetwork {
         Self {
             nodes,
             resistances: Vec::new(),
+            capacitances: Vec::new(),
         }
+    }
+
+    /// Adds a heat capacity `c` in J/K (finite, `> 0`) from node `node` to the thermal
+    /// reference (the analogue of a capacitor to ground). Several capacities on one node add
+    /// up. Steady-state solves ignore capacities; transient solves
+    /// ([`super::ThermalTransient::network`]) use them. A node without capacity is massless: its
+    /// temperature follows the others instantly.
+    pub fn add_capacitance(&mut self, node: usize, c: f64) -> Result<&mut Self> {
+        if !(c.is_finite() && c > 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "heat capacity c = {c} J/K must be finite and > 0"
+            )));
+        }
+        self.check_node(node)?;
+        self.capacitances.push((node, c));
+        Ok(self)
+    }
+
+    /// Total heat capacity of node `node` in J/K (0 for a massless node or an index out of
+    /// range).
+    pub fn capacitance(&self, node: usize) -> f64 {
+        self.capacitances
+            .iter()
+            .filter(|(n, _)| *n == node)
+            .map(|(_, c)| c)
+            .sum()
+    }
+
+    /// Dense assembly for the transient solver: row-major conductance matrix `G` (n × n, W/K),
+    /// conductance of every node to ambient `b` (W/K, `b = G·1`) and heat capacity per node
+    /// `c` (J/K). Validates resistances and capacities first.
+    pub(crate) fn assemble(&self) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+        self.validate()?;
+        let n = self.nodes;
+        let mut g = vec![0.0; n * n];
+        let mut b = vec![0.0; n];
+        for &(a, bb, r) in &self.resistances {
+            let y = 1.0 / r;
+            match (a, bb) {
+                (Some(i), Some(j)) => {
+                    g[i * n + i] += y;
+                    g[j * n + j] += y;
+                    g[i * n + j] -= y;
+                    g[j * n + i] -= y;
+                }
+                (Some(i), None) | (None, Some(i)) => {
+                    g[i * n + i] += y;
+                    b[i] += y;
+                }
+                (None, None) => {}
+            }
+        }
+        let mut c = vec![0.0; n];
+        for &(i, ci) in &self.capacitances {
+            if !(ci.is_finite() && ci > 0.0) {
+                return Err(Error::InvalidParameter(format!("heat capacity {ci} J/K")));
+            }
+            self.check_node(i)?;
+            c[i] += ci;
+        }
+        Ok((g, b, c))
     }
 
     /// Number of non-ambient nodes.
@@ -248,6 +319,60 @@ impl SharedHeatsink {
             let (j, c) = (Some(self.junction_node(k)), Some(self.case_node(k)));
             net.add_resistance(j, c, d.junction_case.r_th())?;
             net.add_resistance(c, sink, d.r_case_sink)?;
+        }
+        Ok(net)
+    }
+
+    /// Builds a transient thermal network of the heat sink with heat capacities.
+    ///
+    /// Each junction–case Foster model is converted to its Cauer ladder
+    /// ([`Foster::to_cauer`]; only the Cauer form may be continued by further elements,
+    /// Infineon AN2008-03), whose last resistance ends at the case node. The case nodes are
+    /// massless (the interface material has no capacity) and the heat sink is one lumped
+    /// capacity `c_sink` in J/K (finite, `≥ 0`; 0 gives a massless sink).
+    ///
+    /// Node numbering: junction `k` is node `k` (it carries the first Cauer capacity), case `k`
+    /// is node `n + k`, the heat sink is node `2n`, and the inner Cauer nodes follow from
+    /// `2n + 1` on, device by device. The steady state equals [`Self::network`].
+    pub fn transient_network(&self, c_sink: f64) -> Result<ThermalNetwork> {
+        self.validate()?;
+        if !(c_sink.is_finite() && c_sink >= 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "heat sink capacity c_sink = {c_sink} J/K must be finite and >= 0"
+            )));
+        }
+        let n = self.devices.len();
+        let ladders = self
+            .devices
+            .iter()
+            .map(|d| d.junction_case.to_cauer())
+            .collect::<Result<Vec<_>>>()?;
+        let inner: usize = ladders
+            .iter()
+            .map(|l| l.elements.len().saturating_sub(1))
+            .sum();
+        let mut net = ThermalNetwork::new(2 * n + 1 + inner);
+        let sink = self.sink_node();
+        net.add_resistance(Some(sink), None, self.r_sink_ambient)?;
+        if c_sink > 0.0 {
+            net.add_capacitance(sink, c_sink)?;
+        }
+        let mut next = 2 * n + 1;
+        for (k, (d, ladder)) in self.devices.iter().zip(&ladders).enumerate() {
+            let case = self.case_node(k);
+            let mut node = self.junction_node(k);
+            for (s, stage) in ladder.elements.iter().enumerate() {
+                net.add_capacitance(node, stage.c)?;
+                let to = if s + 1 == ladder.elements.len() {
+                    case
+                } else {
+                    next += 1;
+                    next - 1
+                };
+                net.add_resistance(Some(node), Some(to), stage.r)?;
+                node = to;
+            }
+            net.add_resistance(Some(case), Some(sink), d.r_case_sink)?;
         }
         Ok(net)
     }
