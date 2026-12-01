@@ -4,7 +4,10 @@
 //! `Z_th(t) = Σ R_i · (1 − exp(−t / τ_i))`.
 //!
 //! - [`cauer`]: Cauer ladder networks, Foster ↔ Cauer conversion and transient Z_th.
-//! - [`network`]: steady-state thermal networks on the nodal solver (shared heat sink).
+//! - [`network`]: steady-state thermal networks on the nodal solver (shared heat sink), with
+//!   optional heat capacities for transient solves.
+//! - [`transient`]: time-domain integration of Foster chains, Cauer ladders and RC networks
+//!   for a piecewise-constant heat input (mission profiles, [`crate::mission`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -12,9 +15,11 @@ use crate::{Error, Result};
 
 pub mod cauer;
 pub mod network;
+pub mod transient;
 
 pub use cauer::{Cauer, CauerElement};
 pub use network::{HeatsinkDevice, SharedHeatsink, SharedHeatsinkTemperatures, ThermalNetwork};
+pub use transient::{ThermalScheme, ThermalTransient};
 
 /// One RC element of a Foster network.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

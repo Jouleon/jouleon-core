@@ -317,7 +317,7 @@ fn finite(x: f64, what: &str) -> Result<f64> {
 /// Returns the eigenvalues and the eigenvector matrix `V` (eigenvector `i` is column `i`).
 /// Stops when every off-diagonal entry satisfies `|a_pq| ≤ ε·√(|a_pp·a_qq|)` (relative
 /// criterion of Demmel/Veselić), so small eigenvalues of graded matrices stay accurate.
-fn jacobi_eigen(mut a: Vec<Vec<f64>>) -> Result<(Vec<f64>, Vec<Vec<f64>>)> {
+pub(super) fn jacobi_eigen(mut a: Vec<Vec<f64>>) -> Result<(Vec<f64>, Vec<Vec<f64>>)> {
     let n = a.len();
     let mut v = vec![vec![0.0; n]; n];
     for (i, row) in v.iter_mut().enumerate() {

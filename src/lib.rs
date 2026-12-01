@@ -10,9 +10,12 @@
 //! - [`network`]: a small linear network solver based on nodal analysis. It is used for
 //!   thermal networks today and is the seed of the MNA solver for electrical circuits.
 //! - [`thermal`]: Foster and Cauer thermal models (Z_th, Foster ↔ Cauer conversion) and
-//!   steady-state thermal networks (several devices on a shared heat sink).
+//!   steady-state thermal networks (several devices on a shared heat sink), and transient
+//!   integration of Foster chains, Cauer ladders and RC networks.
 //! - [`losses`]: conduction and switching loss models for MOSFETs and IGBTs, and inductor
 //!   losses (iGSE core loss, winding loss with R_ac(f) and Dowell).
+//! - [`mission`]: mission (load) profiles, thermal long-term simulation with per-step
+//!   loss–temperature exchange and rainflow counting of T_j(t) (simulation mode 4).
 //! - [`topology`]: analytic operating-point calculations (buck converter).
 //! - [`optimize`]: grid sweeps, Pareto fronts and bounded minimisation (golden section, Brent,
 //!   Nelder–Mead, integer enumeration) over caller-supplied objective closures.
@@ -24,6 +27,7 @@
 pub mod circuit;
 pub mod coupling;
 pub mod losses;
+pub mod mission;
 pub mod network;
 pub mod optimize;
 pub mod thermal;
