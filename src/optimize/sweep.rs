@@ -115,7 +115,7 @@ pub struct SweepResult {
     /// Values of each axis in its unit, in axis order.
     pub axis_values: Vec<Vec<f64>>,
     /// All grid points in row-major order (last axis fastest): point index
-    /// = Σ_k i_k · Π_{j>k} len(axis_values[j]). Failed evaluations are included with `error`.
+    /// = Σ_k i_k · Π_{j>k} len(axis_values\[j\]). Failed evaluations are included with `error`.
     pub points: Vec<EvaluationRecord>,
 }
 
