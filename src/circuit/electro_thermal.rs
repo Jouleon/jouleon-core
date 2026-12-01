@@ -199,8 +199,10 @@ pub fn simulate_electro_thermal<T: Clone>(
             if nd == 0 {
                 (Vec::new(), Vec::new(), 0, None)
             } else {
-                // The iteration ends with a loss evaluation at (or within tol of) its result;
-                // keep the last pass so that it is not simulated again when T_j matches.
+                // The iteration's last loss evaluation is at a temperature within `tol` of
+                // its result (the result is recomputed from those losses); keep that pass and
+                // report its temperatures, so that losses and T_j belong to one simulation
+                // and the circuit is not simulated once more.
                 let mut last: Option<(Vec<f64>, Pass<T>)> = None;
                 let r = solve_network_coupled(
                     &th.network,
@@ -214,8 +216,16 @@ pub fn simulate_electro_thermal<T: Clone>(
                     th.t_ambient,
                     &th.options,
                 )?;
-                let last = last.filter(|(t, _)| *t == r.t_j).map(|(_, p)| p);
-                (r.t_j, r.node_temperatures, r.iterations, last)
+                let tol = th.options.tol;
+                match last {
+                    Some((t, p))
+                        if t.len() == r.t_j.len()
+                            && t.iter().zip(&r.t_j).all(|(a, b)| (a - b).abs() <= tol) =>
+                    {
+                        (t, r.node_temperatures, r.iterations, Some(p))
+                    }
+                    _ => (r.t_j, r.node_temperatures, r.iterations, None),
+                }
             }
         }
     };
