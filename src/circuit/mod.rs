@@ -46,6 +46,7 @@
 
 mod analysis;
 pub mod coupled;
+pub mod electro_thermal;
 pub mod losses;
 mod lu;
 mod shooting;
