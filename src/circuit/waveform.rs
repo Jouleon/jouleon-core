@@ -1,5 +1,6 @@
 //! Time functions for independent sources ([`Waveform`]) and pure post-processing of sampled
-//! waveforms: the [`ringdown`] measure and min/max decimation for display
+//! waveforms: the [`ringdown`] measure, the [`fundamental_phasor`], [`interpolate_linear`],
+//! [`first_rising_crossing`] and min/max decimation for display
 //! ([`decimate_min_max`], [`decimate_min_max_window`]). The post-processing only reads
 //! samples (e.g. of a [`super::SwitchingResult`]) and models no physical quantity; every
 //! interface (AI tools, FFI) uses these single implementations.
@@ -164,6 +165,115 @@ impl Waveform {
             } => offset + amplitude * (2.0 * std::f64::consts::PI * f * t + phase).sin(),
         }
     }
+}
+
+/// Fundamental (first-harmonic) phasor of a sampled periodic waveform, peak value, e^{jωt}
+/// convention: x(t) ≈ Re(X·e^{jωt}) with X = `re` + j·`im` in the unit of x.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Phasor {
+    /// Real part (unit of x).
+    pub re: f64,
+    /// Imaginary part (unit of x).
+    pub im: f64,
+}
+
+impl Phasor {
+    /// Magnitude |X| (peak, unit of x).
+    pub fn abs(&self) -> f64 {
+        self.re.hypot(self.im)
+    }
+
+    /// Quotient self / other as (re, im) (unit of self over unit of other), e.g. the impedance
+    /// Z = V / I in Ω. Errors with [`Error::InvalidParameter`] if `other` is zero.
+    pub fn div(&self, other: &Phasor) -> Result<Phasor> {
+        let d = other.re * other.re + other.im * other.im;
+        if !(d > 0.0 && d.is_finite()) {
+            return Err(Error::InvalidParameter(
+                "phasor division by a zero or non-finite phasor".into(),
+            ));
+        }
+        Ok(Phasor {
+            re: (self.re * other.re + self.im * other.im) / d,
+            im: (self.im * other.re - self.re * other.im) / d,
+        })
+    }
+}
+
+/// Fundamental phasor of the last `n` samples of `x` (unit of x) at times `t` (s), frequency
+/// `f` (Hz): X = 2/n·Σ x_k·e^(−j·2πf·t_k) (discrete Fourier coefficient). Exact for a sampled
+/// sinusoid when the `n` samples are equally spaced and span exactly one period (n·Δt = 1/f)
+/// with n ≥ 3; harmonics below n/2 do not leak into it.
+///
+/// Errors ([`Error::InvalidParameter`]): `n` < 3 or larger than the number of samples, `t`
+/// and `x` of different length, `f` not finite and > 0, a sample not finite.
+pub fn fundamental_phasor(t: &[f64], x: &[f64], n: usize, f: f64) -> Result<Phasor> {
+    if t.len() != x.len() || n < 3 || n > t.len() {
+        return Err(Error::InvalidParameter(format!(
+            "fundamental_phasor: need 3 <= n <= samples and equal lengths (n = {n}, t: {}, x: {})",
+            t.len(),
+            x.len()
+        )));
+    }
+    if !(f > 0.0 && f.is_finite()) {
+        return Err(Error::InvalidParameter(format!(
+            "fundamental_phasor: f must be finite and > 0 Hz, got {f}"
+        )));
+    }
+    let k0 = t.len() - n;
+    if t[k0..].iter().chain(&x[k0..]).any(|v| !v.is_finite()) {
+        return Err(Error::InvalidParameter(
+            "fundamental_phasor: samples must be finite".into(),
+        ));
+    }
+    let w = 2.0 * std::f64::consts::PI * f;
+    let (mut re, mut im) = (0.0, 0.0);
+    for k in k0..t.len() {
+        let (s, c) = (-w * t[k]).sin_cos();
+        re += x[k] * c;
+        im += x[k] * s;
+    }
+    Ok(Phasor {
+        re: 2.0 * re / n as f64,
+        im: 2.0 * im / n as f64,
+    })
+}
+
+/// Linear interpolation of the samples `y` (any unit) at times `t` (s, non-decreasing) at the
+/// time `x` (s); `None` outside [t_0, t_last] or for empty input. At a repeated time point the
+/// first sample with that time is returned.
+pub fn interpolate_linear(t: &[f64], y: &[f64], x: f64) -> Option<f64> {
+    let n = t.len().min(y.len());
+    let t = &t[..n];
+    let k = t.partition_point(|&v| v < x);
+    if k == n {
+        return None;
+    }
+    if t[k] == x {
+        return Some(y[k]);
+    }
+    if k == 0 {
+        return None;
+    }
+    let s = (x - t[k - 1]) / (t[k] - t[k - 1]);
+    Some(y[k - 1] + s * (y[k] - y[k - 1]))
+}
+
+/// First time (s) at which |x| rises through `level` (unit of x, compared with |level|) in the
+/// direction of sign(`level`): the first k with s·x_(k−1) < |level| ≤ s·x_k, s = sign(level),
+/// located by linear interpolation between the two samples. Used for the rise time of a step
+/// response, e.g. τ as the 63.2 % crossing of a first-order response
+/// (x(τ) = (1 − e^(−1))·x_∞). `None` if the level is never crossed or `level` is 0 or not
+/// finite.
+pub fn first_rising_crossing(t: &[f64], x: &[f64], level: f64) -> Option<f64> {
+    if !(level != 0.0 && level.is_finite()) {
+        return None;
+    }
+    let (s, g) = (level.signum(), level.abs());
+    let n = t.len().min(x.len());
+    (1..n).find_map(|k| {
+        let (a, b) = (x[k - 1] * s, x[k] * s);
+        (a < g && b >= g).then(|| t[k - 1] + (g - a) / (b - a) * (t[k] - t[k - 1]))
+    })
 }
 
 /// Result of [`ringdown`].
@@ -410,6 +520,49 @@ pub fn decimate_min_max_window(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fundamental_phasor_of_a_sampled_sinusoid_is_exact() {
+        // x(t) = 3·cos(ωt + 0.4) + 0.7 + 0.5·cos(3ωt): X = 3·e^{j0.4} (closed form), the DC
+        // part and the 3rd harmonic do not leak for n = 16 samples per period.
+        let f = 50.0;
+        let w = 2.0 * std::f64::consts::PI * f;
+        let n = 16;
+        let t: Vec<f64> = (0..40).map(|k| k as f64 / (f * n as f64)).collect();
+        let x: Vec<f64> = t
+            .iter()
+            .map(|&t| 3.0 * (w * t + 0.4).cos() + 0.7 + 0.5 * (3.0 * w * t).cos())
+            .collect();
+        let p = fundamental_phasor(&t, &x, n, f).unwrap();
+        assert!((p.re - 3.0 * 0.4f64.cos()).abs() < 1e-12);
+        assert!((p.im - 3.0 * 0.4f64.sin()).abs() < 1e-12);
+        assert!((p.abs() - 3.0).abs() < 1e-12);
+        // Z = V/I with V = (2 + j) and I = (1 − j): Z = (1 + 3j)/2.
+        let z = Phasor { re: 2.0, im: 1.0 }
+            .div(&Phasor { re: 1.0, im: -1.0 })
+            .unwrap();
+        assert!((z.re - 0.5).abs() < 1e-15 && (z.im - 1.5).abs() < 1e-15);
+        assert!(Phasor { re: 1.0, im: 0.0 }
+            .div(&Phasor { re: 0.0, im: 0.0 })
+            .is_err());
+        assert!(fundamental_phasor(&t, &x, 2, f).is_err());
+        assert!(fundamental_phasor(&t, &x, 41, f).is_err());
+        assert!(fundamental_phasor(&t, &x, n, 0.0).is_err());
+    }
+
+    #[test]
+    fn interpolation_and_rising_crossing() {
+        let t = [0.0, 1.0, 2.0, 3.0];
+        let y = [0.0, 2.0, 4.0, 4.0];
+        assert_eq!(interpolate_linear(&t, &y, 0.5), Some(1.0));
+        assert_eq!(interpolate_linear(&t, &y, 2.0), Some(4.0));
+        assert_eq!(interpolate_linear(&t, &y, -0.1), None);
+        assert_eq!(interpolate_linear(&t, &y, 3.5), None);
+        assert_eq!(first_rising_crossing(&t, &y, 3.0), Some(1.5));
+        let neg: Vec<f64> = y.iter().map(|v| -v).collect();
+        assert_eq!(first_rising_crossing(&t, &neg, -3.0), Some(1.5));
+        assert_eq!(first_rising_crossing(&t, &y, 5.0), None);
+        assert_eq!(first_rising_crossing(&t, &y, 0.0), None);
+    }
     use super::*;
 
     #[test]
