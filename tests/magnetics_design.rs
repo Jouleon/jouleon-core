@@ -7,10 +7,10 @@
 use std::f64::consts::PI;
 
 use jouleon_core::losses::{
-    dowell_factor, dowell_factor_real, propose_design, AcFactorTable, AirGap, BsatPoint, Conductor,
-    CoreGeometry, DesignMaterial, DesignTarget, DesignWarning, Excitation, FieldSolverOverrides,
-    FitQuantity, LossWarning, MagneticDesign, SteinmetzFitRange, SteinmetzParams, WindingDesign,
-    COPPER_RHO_20, COPPER_TC,
+    dowell_factor, dowell_factor_real, propose_design, propose_design_with_limits, AcFactorTable,
+    AirGap, BsatPoint, Conductor, CoreGeometry, DesignLimits, DesignMaterial, DesignTarget,
+    DesignWarning, Excitation, FieldSolverOverrides, FitQuantity, LossWarning, MagneticDesign,
+    SteinmetzFitRange, SteinmetzParams, WindingDesign, COPPER_RHO_20, COPPER_TC,
 };
 use jouleon_core::Error;
 
@@ -26,7 +26,6 @@ fn material(mu_r: f64, k: f64, alpha: f64, beta: f64, b_sat: f64) -> DesignMater
         mu_r,
         b_sat: vec![BsatPoint { t: 25.0, b_sat }],
         steinmetz: SteinmetzParams { k, alpha, beta },
-        fit_range: None,
     }
 }
 
@@ -437,28 +436,25 @@ fn temperature_is_the_mclyman_fixed_point() {
 /// - T > 25 °C → `BsatOutsideTable`; ΔT ≈ 6 K, no temperature-rise warning.
 #[test]
 fn validity_warnings_follow_the_hand_values() {
-    let mut mat = material(1800.0, 1.5, 1.4, 2.5, 0.4);
-    mat.fit_range = Some(SteinmetzFitRange {
+    let fit = SteinmetzFitRange {
         f_min: Some(20e3),
         f_max: Some(200e3),
         b_peak_min: Some(0.0),
         b_peak_max: Some(0.03),
         t_min: None,
         t_max: None,
-    });
-    let d = gapped_ee(10, mat);
+    };
+    let d = gapped_ee(10, material(1800.0, 1.5, 1.4, 2.5, 0.4));
     let (f, i_dc, delta_i, duty) = (150e3, 5.0, 4.0, 0.3);
-    let r = d
-        .evaluate(
-            &Excitation::Triangle {
-                f,
-                i_dc,
-                delta_i,
-                duty,
-            },
-            40.0,
-        )
-        .unwrap();
+    let exc = Excitation::Triangle {
+        f,
+        i_dc,
+        delta_i,
+        duty,
+    };
+    let r = d.evaluate_with_fit_range(&exc, 40.0, Some(&fit)).unwrap();
+    // Without the fit range only the DC-bias and B_sat-table warnings remain.
+    assert_eq!(d.evaluate(&exc, 40.0).unwrap().warnings.len(), 2);
     let l = gapped_ee_l(10.0, 1800.0);
     let (b_dc, delta_b) = (l * i_dc / 1e-3, l * delta_i / 1e-3);
     let w = &r.warnings;
@@ -591,7 +587,6 @@ fn buck_inductor_proposal_matches_hand_calculation() {
         n_max: 30,
         gapped: true,
         t_ambient: 40.0,
-        t_max: None,
     };
     let p = propose_design(
         &ee_core(),
@@ -661,16 +656,17 @@ fn buck_inductor_proposal_matches_hand_calculation() {
     let mut temps: Vec<f64> = (9..=30).map(t_hand).collect();
     temps.sort_by(f64::total_cmp);
     let t_max = 0.5 * (temps[10] + temps[11]);
-    let limited = propose_design(
+    let limited = propose_design_with_limits(
         &ee_core(),
         &mat,
         &winding,
         true,
         Some(unity_table()),
         &exc,
-        &DesignTarget {
+        &target,
+        &DesignLimits {
             t_max: Some(t_max),
-            ..target
+            fit_range: None,
         },
     )
     .unwrap();
@@ -680,9 +676,9 @@ fn buck_inductor_proposal_matches_hand_calculation() {
     assert_eq!(want.len(), 11);
     assert_eq!(got, want);
     assert!(limited.candidates.iter().all(|c| c.result.t <= t_max));
-    assert!(DesignTarget {
+    assert!(DesignLimits {
         t_max: Some(f64::NAN),
-        ..target
+        fit_range: None,
     }
     .validate()
     .is_err());
@@ -705,7 +701,6 @@ fn ungapped_proposal_takes_smallest_n_reaching_l_target() {
         n_max: 80,
         gapped: false,
         t_ambient: 25.0,
-        t_max: None,
     };
     let winding = WindingDesign {
         conductor: Conductor::Round {

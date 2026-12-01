@@ -35,10 +35,11 @@ pub use magnetics::{
     COPPER_TC,
 };
 pub use magnetics_design::{
-    fringing_factor, mclyman_surface_coefficient, propose_design, AirGap, BsatPoint, Conductor,
-    CoreGeometry, DesignCandidate, DesignMaterial, DesignProposal, DesignTarget, DesignWarning,
-    Excitation, FieldSolverOverrides, MagneticDesign, MagneticDesignResult, Reluctance,
-    WindingDesign, WindingLayout, DESIGN_HARMONICS, MCLYMAN_DELTA_T_MAX, MCLYMAN_EXPONENT,
+    fringing_factor, mclyman_surface_coefficient, propose_design, propose_design_with_limits,
+    AirGap, BsatPoint, Conductor, CoreGeometry, DesignCandidate, DesignLimits, DesignMaterial,
+    DesignProposal, DesignTarget, DesignWarning, Excitation, FieldSolverOverrides, MagneticDesign,
+    MagneticDesignResult, Reluctance, WindingDesign, WindingLayout, DESIGN_HARMONICS,
+    MCLYMAN_DELTA_T_MAX, MCLYMAN_EXPONENT,
 };
 
 use crate::Result;

@@ -77,7 +77,8 @@
 //! ([`DesignWarning`]): DC bias above half the AC swing and B̂ above B_sat(T)
 //! ([`dc_bias_warnings`]: Steinmetz / iGSE parameters are fitted to unbiased excitation,
 //! Mühlethaler et al., IEEE TPEL 27(2), 2012), the operating point outside the material's
-//! Steinmetz fit range ([`DesignMaterial::fit_range`]), a temperature outside the B_sat(T)
+//! Steinmetz fit range when one is given ([`MagneticDesign::evaluate_with_fit_range`],
+//! [`DesignLimits::fit_range`]), a temperature outside the B_sat(T)
 //! table (the end value is held, which is not conservative for ferrite whose B_sat keeps
 //! falling with T), and a temperature rise above [`MCLYMAN_DELTA_T_MAX`].
 
@@ -273,11 +274,6 @@ pub struct DesignMaterial {
     pub b_sat: Vec<BsatPoint>,
     /// Steinmetz parameters (k in W/m³ with f in Hz and B̂ in T).
     pub steinmetz: SteinmetzParams,
-    /// Range of the measurements the Steinmetz parameters were fitted to (f in Hz, B̂ in T,
-    /// T in °C); `None`: not stated, no fit-range warning. Outside it,
-    /// [`MagneticDesign::evaluate`] adds a [`DesignWarning::Loss`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fit_range: Option<SteinmetzFitRange>,
 }
 
 impl DesignMaterial {
@@ -303,9 +299,6 @@ impl DesignMaterial {
             return Err(Error::InvalidParameter(
                 "material b_sat temperatures (°C) must be strictly increasing".into(),
             ));
-        }
-        if let Some(r) = &self.fit_range {
-            r.validate()?;
         }
         self.steinmetz.validate()
     }
@@ -938,7 +931,25 @@ impl MagneticDesign {
         excitation: &Excitation,
         t_ambient: f64,
     ) -> Result<MagneticDesignResult> {
-        self.evaluate_or_runaway(excitation, t_ambient)?
+        self.evaluate_with_fit_range(excitation, t_ambient, None)
+    }
+
+    /// [`Self::evaluate`] that also checks the operating point against the Steinmetz fit range
+    /// `fit_range` of the material (f in Hz, B̂ in T, T in °C; `None`: no fit-range check):
+    /// [`SteinmetzFitRange::check`] with B̂_ac for a sine, [`SteinmetzFitRange::check_triangle`]
+    /// for a triangle, both at the component temperature; each bound outside gives a
+    /// [`DesignWarning::Loss`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::evaluate`], plus [`Error::InvalidParameter`] for an invalid `fit_range`.
+    pub fn evaluate_with_fit_range(
+        &self,
+        excitation: &Excitation,
+        t_ambient: f64,
+        fit_range: Option<&SteinmetzFitRange>,
+    ) -> Result<MagneticDesignResult> {
+        self.evaluate_or_runaway(excitation, t_ambient, fit_range)?
             .map_err(|r| {
                 Error::InvalidParameter(format!(
                     "magnetics design: thermal runaway, the McLyman surface temperature exceeds \
@@ -955,8 +966,12 @@ impl MagneticDesign {
         &self,
         excitation: &Excitation,
         t_ambient: f64,
+        fit_range: Option<&SteinmetzFitRange>,
     ) -> Result<std::result::Result<MagneticDesignResult, Runaway>> {
         self.validate()?;
+        if let Some(r) = fit_range {
+            r.validate()?;
+        }
         excitation.validate()?;
         check_t_j(t_ambient)?;
         let rel = self.reluctance()?;
@@ -1011,7 +1026,7 @@ impl MagneticDesign {
             .into_iter()
             .map(|warning| DesignWarning::Loss { warning })
             .collect();
-        if let Some(range) = &self.material.fit_range {
+        if let Some(range) = fit_range {
             let fit = match *excitation {
                 Excitation::Sine { f, .. } => range.check(f, b_ac, t)?,
                 Excitation::Triangle { f, duty, .. } => {
@@ -1087,12 +1102,6 @@ pub struct DesignTarget {
     pub gapped: bool,
     /// Ambient temperature in °C. Range: finite, > −273.15.
     pub t_ambient: f64,
-    /// Highest allowed component temperature in °C (e.g. the insulation class or the ferrite's
-    /// loss / Curie limit): candidates with T > t_max are rejected. `None`: no limit (only
-    /// candidates whose temperature fixed point fails, i.e. runs away above 1000 °C or does
-    /// not converge, are rejected). Range: finite, > −273.15.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub t_max: Option<f64>,
 }
 
 impl DesignTarget {
@@ -1112,10 +1121,37 @@ impl DesignTarget {
         if self.n_max == 0 {
             return Err(Error::InvalidParameter("target n_max must be ≥ 1".into()));
         }
+        check_t_j(self.t_ambient)
+    }
+}
+
+/// Further requirements and model ranges of a design proposal
+/// ([`propose_design_with_limits`]); the default sets none of them.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct DesignLimits {
+    /// Highest allowed component temperature in °C (e.g. the insulation class or the ferrite's
+    /// loss / Curie limit): candidates with T > t_max are rejected. `None`: no limit (only
+    /// candidates whose temperature fixed point fails, i.e. runs away above 1000 °C or does
+    /// not converge, are rejected). Range: finite, > −273.15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t_max: Option<f64>,
+    /// Steinmetz fit range of the material (f in Hz, B̂ in T, T in °C) for the validity
+    /// warnings of every candidate ([`MagneticDesign::evaluate_with_fit_range`]); `None`: no
+    /// fit-range check. Warnings do not reject a candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_range: Option<SteinmetzFitRange>,
+}
+
+impl DesignLimits {
+    /// Checks the ranges stated on the fields.
+    pub fn validate(&self) -> Result<()> {
         if let Some(t_max) = self.t_max {
             check_t_j(t_max)?;
         }
-        check_t_j(self.t_ambient)
+        if let Some(r) = &self.fit_range {
+            r.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -1144,7 +1180,8 @@ pub struct DesignProposal {
 /// bisection on 0 < l_g < min(l_e, 2·h_w) (`target.gapped`; the gap sets L only through the
 /// reluctance model) or take the ungapped core with L ≥ L_target, evaluate the design
 /// ([`MagneticDesign::evaluate`]) and keep it when B̂ < k·B_sat(T), the gross fill is below
-/// the limit and T ≤ `target.t_max` (when given). Designs whose winding does not fit or whose
+/// the limit (no temperature limit and no fit-range check: [`propose_design_with_limits`] with
+/// [`DesignLimits::default`]). Designs whose winding does not fit or whose
 /// temperature fixed point runs away or does not converge are skipped. The validity warnings
 /// of each candidate are in its [`MagneticDesignResult::warnings`].
 ///
@@ -1164,6 +1201,37 @@ pub fn propose_design(
     excitation: &Excitation,
     target: &DesignTarget,
 ) -> Result<DesignProposal> {
+    propose_design_with_limits(
+        core,
+        material,
+        winding,
+        fringing,
+        ac_factor,
+        excitation,
+        target,
+        &DesignLimits::default(),
+    )
+}
+
+/// [`propose_design`] with the further requirements `limits`: candidates whose temperature
+/// exceeds `limits.t_max` (°C) are rejected, and every candidate's validity warnings include
+/// the Steinmetz fit range `limits.fit_range`.
+///
+/// # Errors
+///
+/// As [`propose_design`], plus [`Error::InvalidParameter`] for invalid `limits`.
+#[allow(clippy::too_many_arguments)]
+pub fn propose_design_with_limits(
+    core: &CoreGeometry,
+    material: &DesignMaterial,
+    winding: &WindingDesign,
+    fringing: bool,
+    ac_factor: Option<AcFactorTable>,
+    excitation: &Excitation,
+    target: &DesignTarget,
+    limits: &DesignLimits,
+) -> Result<DesignProposal> {
+    limits.validate()?;
     core.validate()?;
     material.validate()?;
     excitation.validate()?;
@@ -1209,7 +1277,11 @@ pub fn propose_design(
                 None => continue,
             }
         }
-        let result = match design.evaluate_or_runaway(excitation, target.t_ambient) {
+        let result = match design.evaluate_or_runaway(
+            excitation,
+            target.t_ambient,
+            limits.fit_range.as_ref(),
+        ) {
             Ok(Ok(r)) => r,
             Ok(Err(_)) | Err(Error::NoConvergence { .. }) => continue,
             Err(e) => return Err(e),
@@ -1217,7 +1289,7 @@ pub fn propose_design(
         if result.b_peak >= target.k_sat * result.b_sat {
             continue;
         }
-        if target.t_max.is_some_and(|t_max| result.t > t_max) {
+        if limits.t_max.is_some_and(|t_max| result.t > t_max) {
             continue;
         }
         candidates.push(DesignCandidate {
@@ -1299,7 +1371,6 @@ mod tests {
                 alpha: 1.4,
                 beta: 2.5,
             },
-            fit_range: None,
         }
     }
 
