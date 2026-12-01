@@ -647,9 +647,26 @@ pub fn dowell_factor(m: u32, delta: f64) -> Result<f64> {
             "Dowell layers m must be ≥ 1".into(),
         ));
     }
+    dowell_factor_real(f64::from(m), delta)
+}
+
+/// [`dowell_factor`] for a real number of layers `m` (dimensionless, finite, ≥ 1):
+/// F_R = φ1(Δ) + (2/3)·(m² − 1)·φ2(Δ). Dowell's derivation (1966, eq. (16)) only uses m through
+/// the MMF ratio of the layer boundaries, so the formula holds for a real m; it is needed for
+/// the equivalent layer count of litz wire, m = layers·√n_s (Bartoli et al., IEEE PESC 1996),
+/// which is in general not an integer. Equals [`dowell_factor`] for integer m.
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for `m` not finite and ≥ 1 or Δ not finite and ≥ 0.
+pub fn dowell_factor_real(m: f64, delta: f64) -> Result<f64> {
+    if !(m.is_finite() && m >= 1.0) {
+        return Err(Error::InvalidParameter(format!(
+            "Dowell layers m must be finite and ≥ 1, got {m}"
+        )));
+    }
     check_non_negative("Dowell Δ", delta)?;
     let (phi1, phi2) = dowell_phi(delta);
-    let m = f64::from(m);
     finite("Dowell F_R", phi1 + 2.0 / 3.0 * (m * m - 1.0) * phi2)
 }
 
@@ -692,6 +709,16 @@ pub enum AcResistanceFactor {
     /// Dowell's analytic factor for foil or layer windings ([`DowellWinding`]); temperature
     /// dependent through the skin depth.
     Dowell(DowellWinding),
+    /// Dowell's factor with a real number of layers `layers` (dimensionless, finite, ≥ 1;
+    /// [`dowell_factor_real`]), which replaces `winding.layers`; e.g. the equivalent layer
+    /// count layers·√n_s of a litz winding (Bartoli et al. 1996).
+    DowellEffective {
+        /// Equivalent foil of the winding (thickness, porosity, ρ20; its `layers` is not used
+        /// for F_R).
+        winding: DowellWinding,
+        /// Number of layers m (dimensionless, finite, ≥ 1).
+        layers: f64,
+    },
 }
 
 /// Winding resistance R(f, T) = R_dc,20 · (1 + α_T·(T − 20 °C)) · F_R(f).
@@ -874,6 +901,15 @@ impl WindingResistance {
             AcResistanceFactor::None => Ok(()),
             AcResistanceFactor::Table(t) => t.validate(),
             AcResistanceFactor::Dowell(d) => d.validate(),
+            AcResistanceFactor::DowellEffective { winding, layers } => {
+                winding.validate()?;
+                if !(layers.is_finite() && *layers >= 1.0) {
+                    return Err(Error::InvalidParameter(format!(
+                        "Dowell layers m must be finite and ≥ 1, got {layers}"
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -954,6 +990,10 @@ impl WindingResistance {
             AcResistanceFactor::Dowell(d) => {
                 (dowell_factor(d.layers, d.delta(f, d.rho_20 * tc))?, false)
             }
+            AcResistanceFactor::DowellEffective { winding: d, layers } => (
+                dowell_factor_real(*layers, d.delta(f, d.rho_20 * tc))?,
+                false,
+            ),
         })
     }
 

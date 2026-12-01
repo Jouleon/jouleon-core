@@ -7,10 +7,12 @@
 use std::f64::consts::PI;
 
 use jouleon_core::losses::{
-    propose_design, AcFactorTable, AirGap, BsatPoint, Conductor, CoreGeometry, DesignMaterial,
-    DesignTarget, Excitation, FieldSolverOverrides, MagneticDesign, SteinmetzParams, WindingDesign,
+    dowell_factor, dowell_factor_real, propose_design, AcFactorTable, AirGap, BsatPoint, Conductor,
+    CoreGeometry, DesignMaterial, DesignTarget, DesignWarning, Excitation, FieldSolverOverrides,
+    FitQuantity, LossWarning, MagneticDesign, SteinmetzFitRange, SteinmetzParams, WindingDesign,
     COPPER_RHO_20, COPPER_TC,
 };
+use jouleon_core::Error;
 
 /// μ0 in H/m (CODATA 2018), written out here.
 const MU0: f64 = 1.256_637_062_12e-6;
@@ -24,6 +26,7 @@ fn material(mu_r: f64, k: f64, alpha: f64, beta: f64, b_sat: f64) -> DesignMater
         mu_r,
         b_sat: vec![BsatPoint { t: 25.0, b_sat }],
         steinmetz: SteinmetzParams { k, alpha, beta },
+        fit_range: None,
     }
 }
 
@@ -259,6 +262,59 @@ fn round_wire_uses_dowell_equivalent_foil() {
     assert!(rel(f_r, expected) < 1e-9, "{f_r} vs {expected}");
 }
 
+/// Dowell's eq. (16) holds for a real layer count m (review #201 finding 6): the real-m factor
+/// equals the complex form at non-integer m and the integer factor at integer m.
+#[test]
+fn dowell_real_layers_match_the_complex_form() {
+    for (m, delta) in [(1.0, 0.3), (2.5, 1.0), (7.0711, 0.4), (14.142, 2.0)] {
+        let f_r = dowell_factor_real(m, delta).unwrap();
+        let oracle = dowell_complex(m, delta);
+        assert!(
+            rel(f_r, oracle) < 1e-9,
+            "m={m} Δ={delta}: {f_r} vs {oracle}"
+        );
+    }
+    for m in 1..=5u32 {
+        assert_eq!(
+            dowell_factor_real(f64::from(m), 1.0).unwrap(),
+            dowell_factor(m, 1.0).unwrap()
+        );
+    }
+    for m in [0.5, f64::NAN, f64::INFINITY] {
+        assert!(dowell_factor_real(m, 1.0).is_err(), "{m}");
+    }
+}
+
+/// Litz wire (Bartoli et al. 1996): m = layers·√n_s Dowell layers of h = (√π/2)·d_s with
+/// η = n_l·√n_s·h/h_w, m not rounded. 20 turns of 1.4 mm bundles in a 20 mm window: 14 per
+/// layer → 2 layers of 10 turns; n_s = 50 → m = 2·√50 = 14.142 (rounded: 14).
+#[test]
+fn litz_uses_the_real_bartoli_layer_count() {
+    let d = MagneticDesign {
+        winding: WindingDesign {
+            conductor: Conductor::Litz {
+                strands: 50,
+                d_strand: 0.1e-3,
+                d_outer: 1.4e-3,
+            },
+            ..round_winding(20, COPPER_TC)
+        },
+        ..foil_design(1, 1e-4)
+    };
+    let f = 500e3;
+    let h = PI.sqrt() / 2.0 * 0.1e-3;
+    let m = 2.0 * 50f64.sqrt();
+    let eta = 10.0 * 50f64.sqrt() * h / 0.02;
+    let delta = eta.sqrt() * h / skin_depth(f);
+    let (f_r, _) = d.winding_resistance().unwrap().f_r(f, 20.0).unwrap();
+    let expected = dowell_complex(m, delta);
+    assert!(rel(f_r, expected) < 1e-9, "{f_r} vs {expected}");
+    // The rounded count would differ noticeably (the test discriminates).
+    assert!(rel(f_r, dowell_complex(14.0, delta)) > 1e-3);
+    let layout = d.winding.layout(&d.core).unwrap();
+    assert!(rel(layout.dowell_layers, m) < 1e-15);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Acceptance 3: core loss of the designer.
 // ---------------------------------------------------------------------------------------------
@@ -371,6 +427,133 @@ fn temperature_is_the_mclyman_fixed_point() {
     assert!(rel(r.j_rms, i_sq.sqrt() / a_cu) < 1e-9);
 }
 
+/// Validity warnings (review #201 findings 2, 3): triangle at 150 kHz, D = 0.3, I_dc = 5 A,
+/// ΔI = 4 A on [`gapped_ee`] (μ_r = 1800, B_sat table only at 25 °C).
+///
+/// - DC bias: B_dc/(ΔB/2) = 2·I_dc/ΔI = 2.5 > 1 → `DcBiasNotModelled` with
+///   B_dc = L·I_dc/(N·A_e) and ΔB = L·ΔI/(N·A_e);
+/// - fit range f ∈ [20 kHz, 200 kHz], B̂ ∈ [0, 0.03 T]: the iGSE ramp frequency
+///   f/(2D) = 250 kHz is above 200 kHz, B̂ = ΔB/2 ≈ 0.046 T above 0.03 T;
+/// - T > 25 °C → `BsatOutsideTable`; ΔT ≈ 6 K, no temperature-rise warning.
+#[test]
+fn validity_warnings_follow_the_hand_values() {
+    let mut mat = material(1800.0, 1.5, 1.4, 2.5, 0.4);
+    mat.fit_range = Some(SteinmetzFitRange {
+        f_min: Some(20e3),
+        f_max: Some(200e3),
+        b_peak_min: Some(0.0),
+        b_peak_max: Some(0.03),
+        t_min: None,
+        t_max: None,
+    });
+    let d = gapped_ee(10, mat);
+    let (f, i_dc, delta_i, duty) = (150e3, 5.0, 4.0, 0.3);
+    let r = d
+        .evaluate(
+            &Excitation::Triangle {
+                f,
+                i_dc,
+                delta_i,
+                duty,
+            },
+            40.0,
+        )
+        .unwrap();
+    let l = gapped_ee_l(10.0, 1800.0);
+    let (b_dc, delta_b) = (l * i_dc / 1e-3, l * delta_i / 1e-3);
+    let w = &r.warnings;
+    assert_eq!(w.len(), 4, "{w:?}");
+    match w[0] {
+        DesignWarning::Loss {
+            warning:
+                LossWarning::DcBiasNotModelled {
+                    b_dc: x,
+                    delta_b: y,
+                },
+        } => assert!(rel(x, b_dc) < 1e-9 && rel(y, delta_b) < 1e-9, "{x} {y}"),
+        ref o => panic!("{o:?}"),
+    }
+    match w[1] {
+        DesignWarning::Loss {
+            warning:
+                LossWarning::OutsideSteinmetzFitRange {
+                    quantity: FitQuantity::Frequency,
+                    value,
+                    ..
+                },
+        } => assert!(rel(value, f / (2.0 * duty)) < 1e-12, "{value}"),
+        ref o => panic!("{o:?}"),
+    }
+    match w[2] {
+        DesignWarning::Loss {
+            warning:
+                LossWarning::OutsideSteinmetzFitRange {
+                    quantity: FitQuantity::FluxDensityPeak,
+                    value,
+                    ..
+                },
+        } => assert!(rel(value, 0.5 * delta_b) < 1e-9, "{value}"),
+        ref o => panic!("{o:?}"),
+    }
+    assert_eq!(
+        w[3],
+        DesignWarning::BsatOutsideTable {
+            t: r.t,
+            t_min: 25.0,
+            t_max: 25.0
+        }
+    );
+    assert!(r.t > 40.0 && r.t < 60.0, "{}", r.t);
+}
+
+/// McLyman's model is flagged above ΔT = 100 K. Lower bound of the rise from the copper loss at
+/// 20 °C alone (ρ rises with T, the core loss is ≥ 0): I_dc = 35 A, F_R ≡ 1,
+/// P ≥ ρ20·N·MLT/A_cu·(I_dc² + ΔI²/12) = 16.1 W → ΔT ≥ 450·(16.1 W/60 cm²)^0.826 ≈ 152 K.
+/// I_dc = 2 A: R_dc,20 = 15.8 mΩ, P_cu < 0.1 W even at 140 °C, P_core < 0.01 W → ΔT < 5 K.
+#[test]
+fn temperature_rise_above_mclyman_range_is_flagged() {
+    let d = gapped_ee(12, material(2000.0, 1.5, 1.4, 2.5, 0.4));
+    let a_cu = PI * 0.25e-6;
+    let exc = |i_dc: f64| Excitation::Triangle {
+        f: 100e3,
+        i_dc,
+        delta_i: 3.0,
+        duty: 0.4,
+    };
+    let rise = |w: &[DesignWarning]| {
+        w.iter()
+            .any(|w| matches!(w, DesignWarning::TemperatureRiseAboveModelRange { .. }))
+    };
+    let p20 = COPPER_RHO_20 * 12.0 * 0.06 / a_cu * (35.0 * 35.0 + 9.0 / 12.0);
+    let dt_min = 450.0 * (p20 / 60.0).powf(0.826);
+    assert!(dt_min > 100.0, "{dt_min}");
+    let hot = d.evaluate(&exc(35.0), 40.0).unwrap();
+    assert!(hot.delta_t >= dt_min && rise(&hot.warnings), "{hot:?}");
+    let cool = d.evaluate(&exc(2.0), 40.0).unwrap();
+    assert!(cool.delta_t < 5.0 && !rise(&cool.warnings));
+}
+
+/// Runaway is a designer-specific error (review #201 finding 4), not a device index.
+#[test]
+fn designer_runaway_names_the_magnetic_component() {
+    let d = gapped_ee(12, material(2000.0, 1.5, 1.4, 2.5, 0.4));
+    let e = d
+        .evaluate(
+            &Excitation::Sine {
+                f: 100e3,
+                i_dc: 3000.0,
+                i_peak_ac: 1.0,
+            },
+            25.0,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&e, Error::InvalidParameter(m) if m.contains("thermal runaway")),
+        "{e}"
+    );
+    assert!(!e.to_string().contains("device"), "{e}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Acceptance 4: design proposal for a buck inductor against a hand calculation.
 // ---------------------------------------------------------------------------------------------
@@ -408,6 +591,7 @@ fn buck_inductor_proposal_matches_hand_calculation() {
         n_max: 30,
         gapped: true,
         t_ambient: 40.0,
+        t_max: None,
     };
     let p = propose_design(
         &ee_core(),
@@ -467,6 +651,41 @@ fn buck_inductor_proposal_matches_hand_calculation() {
         .candidates
         .windows(2)
         .all(|w| w[0].result.p_total <= w[1].result.p_total));
+
+    // Temperature limit (review #201 finding 1): with t_max halfway between two hand
+    // temperatures, exactly the N with T_hand(N) ≤ t_max remain.
+    let t_hand = |n: u32| {
+        let (_, c, w) = hand(f64::from(n));
+        40.0 + 450.0 * ((c + w) / 60.0).powf(0.826)
+    };
+    let mut temps: Vec<f64> = (9..=30).map(t_hand).collect();
+    temps.sort_by(f64::total_cmp);
+    let t_max = 0.5 * (temps[10] + temps[11]);
+    let limited = propose_design(
+        &ee_core(),
+        &mat,
+        &winding,
+        true,
+        Some(unity_table()),
+        &exc,
+        &DesignTarget {
+            t_max: Some(t_max),
+            ..target
+        },
+    )
+    .unwrap();
+    let mut got: Vec<u32> = limited.candidates.iter().map(|c| c.turns).collect();
+    got.sort_unstable();
+    let want: Vec<u32> = (9..=30).filter(|&n| t_hand(n) <= t_max).collect();
+    assert_eq!(want.len(), 11);
+    assert_eq!(got, want);
+    assert!(limited.candidates.iter().all(|c| c.result.t <= t_max));
+    assert!(DesignTarget {
+        t_max: Some(f64::NAN),
+        ..target
+    }
+    .validate()
+    .is_err());
 }
 
 /// Ungapped proposal: the smallest N with μ0·μ_r·N²·A_e/l_e ≥ L_target.
@@ -486,6 +705,7 @@ fn ungapped_proposal_takes_smallest_n_reaching_l_target() {
         n_max: 80,
         gapped: false,
         t_ambient: 25.0,
+        t_max: None,
     };
     let winding = WindingDesign {
         conductor: Conductor::Round {

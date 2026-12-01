@@ -36,6 +36,14 @@
 //! cross-section only (the core reluctance has no fringing), which equals McLyman's form when
 //! l_e/μ_r ≪ l_g. The formula is used for 0 < l_g ≤ 2·G (F ≥ 1).
 //!
+//! McLyman's G is the window length of a cut core (EE, UI, C core): the height of the window
+//! along the gapped leg, over which the fringing flux spreads into the winding window. A toroid
+//! has no such leg; [`CoreGeometry::toroid`] stores the inner circumference 2π·r1 as `h_w`
+//! (correct for the layer layout) and the fringing factor then uses G = 2π·r1, which is an
+//! assumption outside McLyman's derivation and tends to overstate F (G is several times the
+//! core height). Switch fringing off for a gapped toroid (or use a field-solver inductance,
+//! [`FieldSolverOverrides::inductance`]).
+//!
 //! # Winding layout (Dowell equivalent foil)
 //!
 //! Dowell 1966 (IEE Proc. 113(8), sec. 5) replaces a layer of round conductors of diameter d by
@@ -44,8 +52,10 @@
 //! diameter d_s follows Bartoli, Noferi, Reatti, Kazimierczuk, "Modeling litz-wire winding
 //! losses in high-frequency power inductors", IEEE PESC 1996: each bundle layer counts as
 //! √n_s strand layers of h = (√π/2)·d_s with porosity η = n_l·√n_s·h / h_w (an approximation;
-//! a measured or field-solver F_R table is better for litz). A foil of thickness t and width w
-//! has h = t, η = w/h_w and one turn per layer.
+//! a measured or field-solver F_R table is better for litz). The equivalent layer count
+//! m = layers·√n_s is used as a real number ([`dowell_factor_real`]; Dowell's eq. (16) holds
+//! for real m), not rounded. A foil of thickness t and width w has h = t, η = w/h_w and one
+//! turn per layer.
 //!
 //! # Temperature rise
 //!
@@ -59,14 +69,28 @@
 //!
 //! The winding and core share one temperature T = T_amb + ΔT; the copper loss depends on it
 //! through ρ(T) and the result is the fixed point of T = T_amb + ΔT(P_core + P_cu(T)).
+//!
+//! # Validity warnings
+//!
+//! [`MagneticDesign::evaluate`] computes every value and lists in
+//! [`MagneticDesignResult::warnings`] where a model is used outside its validity
+//! ([`DesignWarning`]): DC bias above half the AC swing and B̂ above B_sat(T)
+//! ([`dc_bias_warnings`]: Steinmetz / iGSE parameters are fitted to unbiased excitation,
+//! Mühlethaler et al., IEEE TPEL 27(2), 2012), the operating point outside the material's
+//! Steinmetz fit range ([`DesignMaterial::fit_range`]), a temperature outside the B_sat(T)
+//! table (the end value is held, which is not conservative for ferrite whose B_sat keeps
+//! falling with T), and a temperature rise above [`MCLYMAN_DELTA_T_MAX`].
 
 use serde::{Deserialize, Serialize};
 
 use super::igbt::{check_finite, check_non_negative, check_positive, check_t_j};
+#[cfg(doc)]
+use super::magnetics::dowell_factor_real;
 use super::magnetics::{
     triangle_current_spectrum, AcFactorTable, AcResistanceFactor, CurrentSpectrum, DowellWinding,
     SteinmetzParams, WindingResistance, MU_0,
 };
+use super::validity::{dc_bias_warnings, LossWarning, SteinmetzFitRange};
 use crate::{Error, Result};
 
 /// Number of harmonics of a triangular current in the winding-loss sum of
@@ -86,6 +110,52 @@ pub const MCLYMAN_EXPONENT: f64 = 0.826;
 /// Temperature above which the fixed point of [`MagneticDesign::evaluate`] is reported as
 /// thermal runaway, in °C.
 const T_RUNAWAY: f64 = 1000.0;
+
+/// Largest temperature rise in K for which [`MagneticDesign::evaluate`] reports McLyman's
+/// surface model without a [`DesignWarning::TemperatureRiseAboveModelRange`].
+///
+/// McLyman's ΔT = 450·ψ^0.826 (3rd ed., chapter 6) is an empirical fit of natural convection
+/// and radiation from wound components at the usual rises of transformers and inductors (the
+/// handbook's design examples use 25 … 50 °C, its curve is drawn up to about 100 °C). Above
+/// that the fit is extrapolated, and the insulation and ferrite limits are passed anyway. The
+/// value 100 K is an engineering threshold (physics review of issue #201), not a literature
+/// limit.
+pub const MCLYMAN_DELTA_T_MAX: f64 = 100.0;
+
+/// A validity warning of [`MagneticDesign::evaluate`]: the value was computed, but a model was
+/// used outside its stated range (module documentation, "Validity warnings").
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DesignWarning {
+    /// A warning of the loss models: DC bias not modelled or B̂ above B_sat
+    /// ([`dc_bias_warnings`], with B_dc and ΔB = 2·[`MagneticDesignResult::b_ac`] in T and
+    /// B_sat(T)), or the operating point outside the material's Steinmetz fit range
+    /// ([`SteinmetzFitRange::check`] for a sine, [`SteinmetzFitRange::check_triangle`] for a
+    /// triangle; temperature = component temperature in °C).
+    Loss {
+        /// The loss-model warning (units as documented on [`LossWarning`]).
+        warning: LossWarning,
+    },
+    /// The component temperature `t` in °C lies outside the B_sat(T) table `t_min` … `t_max`
+    /// (°C) of the material; B_sat is held at the end value ([`DesignMaterial::b_sat_at`]).
+    /// Above the table this is not conservative for ferrites, whose B_sat keeps falling with T.
+    BsatOutsideTable {
+        /// Component temperature in °C.
+        t: f64,
+        /// Lowest temperature of the table in °C.
+        t_min: f64,
+        /// Highest temperature of the table in °C.
+        t_max: f64,
+    },
+    /// The temperature rise `delta_t` in K exceeds `delta_t_max` in K
+    /// ([`MCLYMAN_DELTA_T_MAX`]): McLyman's surface model is extrapolated.
+    TemperatureRiseAboveModelRange {
+        /// Temperature rise above ambient in K.
+        delta_t: f64,
+        /// Validity limit of the model in K.
+        delta_t_max: f64,
+    },
+}
 
 fn finite(name: &str, x: f64) -> Result<f64> {
     if x.is_finite() {
@@ -145,6 +215,11 @@ impl CoreGeometry {
     /// of a tight single layer = 2·h + 2·(r2 − r1) (wire build neglected), surface of the bare
     /// core A_t = 2π·(r2² − r1²) + 2π·(r1 + r2)·h.
     ///
+    /// The fringing factor also takes `h_w` as McLyman's window length G, which is defined for
+    /// the window along the gapped leg of a cut core, not for a toroid (module documentation,
+    /// "Fringing factor"): leave fringing off ([`AirGap::fringing`] = `false`) for a gapped
+    /// toroid.
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidParameter`] for inputs outside the stated ranges.
@@ -198,6 +273,11 @@ pub struct DesignMaterial {
     pub b_sat: Vec<BsatPoint>,
     /// Steinmetz parameters (k in W/m³ with f in Hz and B̂ in T).
     pub steinmetz: SteinmetzParams,
+    /// Range of the measurements the Steinmetz parameters were fitted to (f in Hz, B̂ in T,
+    /// T in °C); `None`: not stated, no fit-range warning. Outside it,
+    /// [`MagneticDesign::evaluate`] adds a [`DesignWarning::Loss`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_range: Option<SteinmetzFitRange>,
 }
 
 impl DesignMaterial {
@@ -224,11 +304,25 @@ impl DesignMaterial {
                 "material b_sat temperatures (°C) must be strictly increasing".into(),
             ));
         }
+        if let Some(r) = &self.fit_range {
+            r.validate()?;
+        }
         self.steinmetz.validate()
     }
 
+    /// `true` when the core temperature `t` in °C lies outside the temperature range of the
+    /// [`Self::b_sat`] table (where [`Self::b_sat_at`] holds the end value). A one-point table
+    /// covers only its own temperature.
+    pub fn b_sat_outside_table(&self, t: f64) -> bool {
+        match (self.b_sat.first(), self.b_sat.last()) {
+            (Some(lo), Some(hi)) => t < lo.t || t > hi.t,
+            _ => true,
+        }
+    }
+
     /// Saturation flux density in T at core temperature `t` in °C: linear interpolation of
-    /// [`Self::b_sat`], the end value outside the table.
+    /// [`Self::b_sat`], the end value outside the table (see [`Self::b_sat_outside_table`];
+    /// held constant, which is not conservative above the table for ferrite).
     ///
     /// # Errors
     ///
@@ -280,7 +374,9 @@ pub struct AirGap {
     /// Total gap length l_g along the magnetic path in m (e.g. 2× the spacer of an E core with
     /// a spacer in all legs). Range: finite, ≥ 0 and < l_e; 0 for an ungapped core.
     pub l_g: f64,
-    /// `true`: fringing factor of [`fringing_factor`]; `false`: F = 1.
+    /// `true`: fringing factor of [`fringing_factor`] with G = `h_w`; `false`: F = 1. Use
+    /// `false` for a toroid, where McLyman's window length G is not defined (module
+    /// documentation, "Fringing factor").
     pub fringing: bool,
 }
 
@@ -413,9 +509,14 @@ pub struct WindingLayout {
     pub turns_per_layer: u32,
     /// Dowell porosity η (dimensionless).
     pub porosity: f64,
-    /// Dowell model of the winding (equivalent foil thickness h in m, m layers for Dowell:
-    /// layers × √n_s for litz, rounded to the nearest integer ≥ 1).
+    /// Dowell model of the winding (equivalent foil thickness h in m, porosity, ρ20). Its
+    /// integer `layers` is layers × √n_s rounded to the nearest integer ≥ 1 for litz (kept for
+    /// compatibility); the F_R of the design uses the real [`Self::dowell_layers`].
     pub dowell: DowellWinding,
+    /// Dowell layer count m used for F_R (dimensionless, ≥ 1): the layers for round wire and
+    /// foil, layers·√n_s (real, not rounded) for litz (Bartoli et al. 1996).
+    #[serde(default)]
+    pub dowell_layers: f64,
     /// Copper cross-section of one turn in m².
     pub a_cu: f64,
     /// DC resistance at 20 °C in Ω: ρ20 · N · MLT / A_cu.
@@ -517,7 +618,8 @@ impl WindingDesign {
                 core.h_w
             )));
         }
-        let dowell_layers = ((f64::from(layers) * m_mult).round() as u32).max(1);
+        let dowell_layers_real = (f64::from(layers) * m_mult).max(1.0);
+        let dowell_layers = (dowell_layers_real.round() as u32).max(1);
         let a_cu = self.conductor.a_cu();
         let nf = f64::from(n);
         let layout = WindingLayout {
@@ -530,6 +632,7 @@ impl WindingDesign {
                 porosity,
                 rho_20: self.rho_20,
             },
+            dowell_layers: dowell_layers_real,
             a_cu,
             r_dc_20: finite("winding r_dc_20 (Ω)", self.rho_20 * nf * core.mlt / a_cu)?,
             fill_cu: finite("copper fill", nf * a_cu / core.a_w)?,
@@ -728,6 +831,10 @@ pub struct MagneticDesignResult {
     pub t: f64,
     /// Fixed-point iterations used for the temperature.
     pub iterations: usize,
+    /// Validity warnings (module documentation, "Validity warnings"); empty when every model
+    /// is used inside its range.
+    #[serde(default)]
+    pub warnings: Vec<DesignWarning>,
 }
 
 impl MagneticDesign {
@@ -799,6 +906,12 @@ impl MagneticDesign {
             alpha_t: self.winding.alpha_t,
             ac_factor: match &self.overrides.ac_factor {
                 Some(t) => AcResistanceFactor::Table(t.clone()),
+                None if matches!(self.winding.conductor, Conductor::Litz { .. }) => {
+                    AcResistanceFactor::DowellEffective {
+                        winding: layout.dowell,
+                        layers: layout.dowell_layers,
+                    }
+                }
                 None => AcResistanceFactor::Dowell(layout.dowell),
             },
         };
@@ -810,18 +923,39 @@ impl MagneticDesign {
     /// °C: inductance, flux densities, core loss (Steinmetz for sine, iGSE for triangle; the
     /// flux follows the current linearly, B = L·i/(N·A_e)), winding loss with F_R and ρ(T),
     /// and the temperature T = T_amb + ΔT from McLyman's surface model as a fixed point (module
-    /// documentation). The saturation margin uses B_sat(T).
+    /// documentation). The saturation margin uses B_sat(T). Models used outside their range
+    /// are listed in [`MagneticDesignResult::warnings`].
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidParameter`] for invalid inputs, [`Error::ThermalRunaway`] (device 0)
-    /// when the temperature exceeds 1000 °C, [`Error::NoConvergence`] when the fixed point does
-    /// not converge in 200 iterations, [`Error::NonFinite`] on overflow.
+    /// [`Error::InvalidParameter`] for invalid inputs and for thermal runaway (the McLyman
+    /// temperature fixed point exceeds 1000 °C; the message says "thermal runaway" and names
+    /// the loss and surface — a magnetic component is not a circuit device, so
+    /// [`Error::ThermalRunaway`] is not used), [`Error::NoConvergence`] when the fixed point
+    /// does not converge in 200 iterations, [`Error::NonFinite`] on overflow.
     pub fn evaluate(
         &self,
         excitation: &Excitation,
         t_ambient: f64,
     ) -> Result<MagneticDesignResult> {
+        self.evaluate_or_runaway(excitation, t_ambient)?
+            .map_err(|r| {
+                Error::InvalidParameter(format!(
+                    "magnetics design: thermal runaway, the McLyman surface temperature exceeds \
+                     {T_RUNAWAY} °C (T = {:.4e} °C with P = {:.4e} W on A_t = {:.4e} m² at \
+                     T_amb = {t_ambient} °C); reduce the losses or enlarge the cooling surface",
+                    r.t, r.p, self.core.a_surface
+                ))
+            })
+    }
+
+    /// [`Self::evaluate`] with the thermal runaway as an inner `Err` (temperature in °C and
+    /// total loss in W of the iterate above the limit).
+    fn evaluate_or_runaway(
+        &self,
+        excitation: &Excitation,
+        t_ambient: f64,
+    ) -> Result<std::result::Result<MagneticDesignResult, Runaway>> {
         self.validate()?;
         excitation.validate()?;
         check_t_j(t_ambient)?;
@@ -854,10 +988,7 @@ impl MagneticDesign {
             let p = p_core + wl.p;
             let t_new = t_ambient + coef * (p / self.core.a_surface).powf(MCLYMAN_EXPONENT);
             if !t_new.is_finite() || t_new > T_RUNAWAY {
-                return Err(Error::ThermalRunaway {
-                    device: 0,
-                    t_j: t_new,
-                });
+                return Ok(Err(Runaway { t: t_new, p }));
             }
             let done = (t_new - t).abs() <= 1e-9 * (1.0 + t_new.abs());
             t = t_new;
@@ -874,14 +1005,46 @@ impl MagneticDesign {
         let b_sat = self.material.b_sat_at(t)?;
         let i_rms = spectrum.i_rms_total();
         let (f_r_fundamental, _) = winding.f_r(f, t)?;
-        Ok(MagneticDesignResult {
+        let b_dc = finite("DC flux density (T)", b_per_a * excitation.i_dc())?;
+        let b_ac = finite("AC flux density (T)", b_ac)?;
+        let mut warnings: Vec<DesignWarning> = dc_bias_warnings(b_dc, 2.0 * b_ac, Some(b_sat))?
+            .into_iter()
+            .map(|warning| DesignWarning::Loss { warning })
+            .collect();
+        if let Some(range) = &self.material.fit_range {
+            let fit = match *excitation {
+                Excitation::Sine { f, .. } => range.check(f, b_ac, t)?,
+                Excitation::Triangle { f, duty, .. } => {
+                    range.check_triangle(f, 2.0 * b_ac, duty, t)?
+                }
+            };
+            warnings.extend(
+                fit.into_iter()
+                    .map(|warning| DesignWarning::Loss { warning }),
+            );
+        }
+        if self.material.b_sat_outside_table(t) {
+            let p = &self.material.b_sat;
+            warnings.push(DesignWarning::BsatOutsideTable {
+                t,
+                t_min: p[0].t,
+                t_max: p[p.len() - 1].t,
+            });
+        }
+        if t - t_ambient > MCLYMAN_DELTA_T_MAX {
+            warnings.push(DesignWarning::TemperatureRiseAboveModelRange {
+                delta_t: t - t_ambient,
+                delta_t_max: MCLYMAN_DELTA_T_MAX,
+            });
+        }
+        Ok(Ok(MagneticDesignResult {
             reluctance: rel,
             layout,
             i_peak,
             i_rms,
             b_peak: finite("peak flux density (T)", b_peak)?,
-            b_dc: finite("DC flux density (T)", b_per_a * excitation.i_dc())?,
-            b_ac: finite("AC flux density (T)", b_ac)?,
+            b_dc,
+            b_ac,
             b_sat,
             saturation_margin: 1.0 - b_peak / b_sat,
             p_v_core,
@@ -895,8 +1058,17 @@ impl MagneticDesign {
             delta_t: t - t_ambient,
             t,
             iterations,
-        })
+            warnings,
+        }))
     }
+}
+
+/// Thermal runaway of the McLyman fixed point: temperature `t` in °C and total loss `p` in W of
+/// the iterate above the limit.
+#[derive(Debug, Clone, Copy)]
+struct Runaway {
+    t: f64,
+    p: f64,
 }
 
 /// Requirements of a design proposal ([`propose_design`]).
@@ -915,6 +1087,12 @@ pub struct DesignTarget {
     pub gapped: bool,
     /// Ambient temperature in °C. Range: finite, > −273.15.
     pub t_ambient: f64,
+    /// Highest allowed component temperature in °C (e.g. the insulation class or the ferrite's
+    /// loss / Curie limit): candidates with T > t_max are rejected. `None`: no limit (only
+    /// candidates whose temperature fixed point fails, i.e. runs away above 1000 °C or does
+    /// not converge, are rejected). Range: finite, > −273.15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t_max: Option<f64>,
 }
 
 impl DesignTarget {
@@ -933,6 +1111,9 @@ impl DesignTarget {
         }
         if self.n_max == 0 {
             return Err(Error::InvalidParameter("target n_max must be ≥ 1".into()));
+        }
+        if let Some(t_max) = self.t_max {
+            check_t_j(t_max)?;
         }
         check_t_j(self.t_ambient)
     }
@@ -962,8 +1143,10 @@ pub struct DesignProposal {
 /// settings of `winding` (its `turns` is ignored), find the gap with L(N, l_g) = L_target by
 /// bisection on 0 < l_g < min(l_e, 2·h_w) (`target.gapped`; the gap sets L only through the
 /// reluctance model) or take the ungapped core with L ≥ L_target, evaluate the design
-/// ([`MagneticDesign::evaluate`]) and keep it when B̂ < k·B_sat(T) and the gross fill is below
-/// the limit. Designs whose winding does not fit or which run away thermally are skipped.
+/// ([`MagneticDesign::evaluate`]) and keep it when B̂ < k·B_sat(T), the gross fill is below
+/// the limit and T ≤ `target.t_max` (when given). Designs whose winding does not fit or whose
+/// temperature fixed point runs away or does not converge are skipped. The validity warnings
+/// of each candidate are in its [`MagneticDesignResult::warnings`].
 ///
 /// With L fixed, B̂ = L·I_peak/(N·A_e) falls with N and the fill rises with N, so the
 /// feasible N form a range: the smallest N meets the saturation limit, the largest the fill.
@@ -1026,12 +1209,15 @@ pub fn propose_design(
                 None => continue,
             }
         }
-        let result = match design.evaluate(excitation, target.t_ambient) {
-            Ok(r) => r,
-            Err(Error::ThermalRunaway { .. }) | Err(Error::NoConvergence { .. }) => continue,
+        let result = match design.evaluate_or_runaway(excitation, target.t_ambient) {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) | Err(Error::NoConvergence { .. }) => continue,
             Err(e) => return Err(e),
         };
         if result.b_peak >= target.k_sat * result.b_sat {
+            continue;
+        }
+        if target.t_max.is_some_and(|t_max| result.t > t_max) {
             continue;
         }
         candidates.push(DesignCandidate {
@@ -1113,6 +1299,7 @@ mod tests {
                 alpha: 1.4,
                 beta: 2.5,
             },
+            fit_range: None,
         }
     }
 
@@ -1194,6 +1381,7 @@ mod tests {
         let l = w.layout(&core()).unwrap();
         // ⌊20/1.4⌋ = 14 per layer → 2 layers, 10 turns per layer, 2·√100 = 20 Dowell layers.
         assert_eq!((l.layers, l.turns_per_layer, l.dowell.layers), (2, 10, 20));
+        assert_eq!(l.dowell_layers, 20.0);
         let h = std::f64::consts::PI.sqrt() / 2.0 * 0.1e-3;
         assert!((l.porosity - 10.0 * 10.0 * h / 0.02).abs() < 1e-15);
     }
@@ -1239,10 +1427,33 @@ mod tests {
             i_dc: 5000.0,
             i_peak_ac: 1.0,
         };
-        assert!(matches!(
-            d.evaluate(&exc, 25.0),
-            Err(Error::ThermalRunaway { .. })
-        ));
+        // Review #201 finding 4: a designer-specific message instead of ThermalRunaway with a
+        // meaningless device index 0 (the expected variant changed on purpose).
+        match d.evaluate(&exc, 25.0) {
+            Err(Error::InvalidParameter(m)) => {
+                assert!(
+                    m.contains("thermal runaway") && m.contains("magnetics"),
+                    "{m}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn b_sat_outside_table_flag() {
+        let m = material();
+        for (t, out) in [
+            (24.9, true),
+            (25.0, false),
+            (62.5, false),
+            (100.0, false),
+            (100.1, true),
+        ] {
+            assert_eq!(m.b_sat_outside_table(t), out, "{t}");
+        }
+        // The value outside the table is still the end value.
+        assert_eq!(m.b_sat_at(130.0).unwrap(), 0.4);
     }
 
     #[test]
