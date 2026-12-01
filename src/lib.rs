@@ -14,6 +14,8 @@
 //! - [`losses`]: conduction and switching loss models for MOSFETs and IGBTs, and inductor
 //!   losses (iGSE core loss, winding loss with R_ac(f) and Dowell).
 //! - [`topology`]: analytic operating-point calculations (buck converter).
+//! - [`optimize`]: grid sweeps, Pareto fronts and bounded minimisation (golden section, Brent,
+//!   Nelder–Mead, integer enumeration) over caller-supplied objective closures.
 //! - [`coupling`]: electro-thermal fixed-point iteration (losses ↔ junction temperature),
 //!   for one device or several devices in one thermal network.
 //!
@@ -23,6 +25,7 @@ pub mod circuit;
 pub mod coupling;
 pub mod losses;
 pub mod network;
+pub mod optimize;
 pub mod thermal;
 pub mod topology;
 
