@@ -15,8 +15,8 @@
 //! - [`FlybackTemplate`]: isolated flyback with RCD clamp, CCM or DCM;
 //! - [`PushPullTemplate`]: push-pull with centre-tapped primary and secondary, drain clamps,
 //!   rectifier snubber, output LC and current-sink load;
-//! - [`CllcTemplate`], [`BidirectionalCllTemplate`]: v2.3.0 topologies that are still stubs
-//!   ([`Error::Unsupported`]) until their task V23-CORE-06.
+//! - [`CllcTemplate`], [`BidirectionalCllTemplate`]: resonant converters (two full bridges,
+//!   resonant tank, transformer) between two DC sources, either power direction.
 //!
 //! Each has `from_operating_point` to build the mode-3 circuit for a mode-1 operating point
 //! ([`crate::topology`]) with the same devices and load, so the two modes can be compared.
@@ -39,9 +39,10 @@ mod flyback;
 mod full_bridge;
 mod half_bridge;
 mod push_pull;
+mod resonant;
 
 pub use b6::B6Template;
-pub use bidirectional_cll::BidirectionalCllTemplate;
+pub use bidirectional_cll::{BidirectionalCllTemplate, CLL_SECONDARY_LEAKAGE_REL};
 pub use boost::BoostTemplate;
 pub use buck::{BuckLoad, BuckTemplate};
 pub use cllc::CllcTemplate;
@@ -54,6 +55,9 @@ pub use half_bridge::HalfBridgeTemplate;
 pub use push_pull::{
     PushPullTemplate, PUSH_PULL_CLAMP_FACTOR, PUSH_PULL_DEVICES, PUSH_PULL_LEAKAGE_FACTOR,
     PUSH_PULL_L_M_FACTOR, PUSH_PULL_SNUBBER_RING, PUSH_PULL_V_RIPPLE,
+};
+pub use resonant::{
+    RESONANT_SNUBBER_REL, RESONANT_SR_R_OFF, RESONANT_SS_TOL, RESONANT_SWITCH_NAMES,
 };
 
 use serde::{Deserialize, Serialize};
@@ -236,9 +240,9 @@ pub enum PeriodicTemplate {
     Flyback(FlybackTemplate),
     /// Push-pull converter, period 1/f_sw, four devices.
     PushPull(PushPullTemplate),
-    /// Cllc template (stub, V23-CORE-06).
+    /// CLLC resonant converter, period 1/f_sw.
     Cllc(CllcTemplate),
-    /// BidirectionalCll template (stub, V23-CORE-06).
+    /// Bidirectional CLL resonant converter, period 1/f_sw.
     BidirectionalCll(BidirectionalCllTemplate),
 }
 
@@ -303,6 +307,8 @@ impl PeriodicTemplate {
     ///   two periods of the loss check, up to ≈ 1e-5 of the dissipated power with real
     ///   devices ([`PushPullTemplate`] docs). With ideal devices (only the snubber
     ///   dissipates) the relative loss noise is ≈ 2e-4 and `loss_tol` must be raised to 1e-3.
+    /// - [`PeriodicTemplate::Cllc`], [`PeriodicTemplate::BidirectionalCll`]: `ss_tol` =
+    ///   [`RESONANT_SS_TOL`] (the resonant templates' numerical snubbers).
     /// - every other template: the defaults of [`PeriodicOptions::new`].
     pub fn recommended_options(&self, mode: PeriodicMode, h_max: f64) -> PeriodicOptions {
         let o = PeriodicOptions::new(mode, h_max);
@@ -315,6 +321,10 @@ impl PeriodicTemplate {
             PeriodicTemplate::PushPull(_) => PeriodicOptions {
                 ss_tol: 1e-7,
                 loss_tol: 1e-4,
+                ..o
+            },
+            PeriodicTemplate::Cllc(_) | PeriodicTemplate::BidirectionalCll(_) => PeriodicOptions {
+                ss_tol: RESONANT_SS_TOL,
                 ..o
             },
             _ => o,
