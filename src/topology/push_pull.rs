@@ -17,8 +17,16 @@
 //! - Output inductor: valley I_v = I_out − ΔI/2, peak I_p = I_out + ΔI/2 (CCM needs
 //!   I_v ≥ 0); trapezoidal current over every interval, mean square I_out² + ΔI²/12.
 //! - Switch a (and b): i_L/n during its own D·T: I_rms² = D·(I_out² + ΔI²/12)/n²; hard
-//!   turn-on at I_v/n and hard turn-off at I_p/n, both against the blocking voltage 2·V_in
-//!   (the off switch sees V_in plus the reflected V_in of the other half).
+//!   turn-on at I_v/n against V_in and hard turn-off at I_p/n against the blocking voltage
+//!   2·V_in. The drain voltage of a switch is 0 during its own on-time, 2·V_in during the
+//!   on-time of the other switch (V_in plus the reflected V_in of the other half) and V_in
+//!   while both are off (both rectifiers conduct, the transformer voltage is zero; Erickson &
+//!   Maksimović, 3rd ed., ch. 6, push-pull waveforms). With D < ½ every turn-on follows such
+//!   a freewheeling interval, so the turn-on commutates V_in. The turn-off energy is scaled
+//!   at 2·V_in: the leakage inductance (not in these waveforms) has to move the rectifier
+//!   current from one secondary half to the other and drives the drain above V_in (to 2·V_in
+//!   or the clamp); simulation mode 3 ([`crate::circuit::templates::PushPullTemplate`]) uses
+//!   the same commutation voltage.
 //! - Rectifier a (and b): i_L during the on-time of switch a, i_L/2 during both freewheeling
 //!   intervals (both rectifiers conduct and share the current, the ideal transformer has
 //!   zero ampere-turns), 0 during the on-time of switch b: I_avg = I_out/2,
@@ -73,11 +81,13 @@ pub struct PushPullWaveforms {
     pub i_switch_avg: f64,
     /// RMS current of each switch √(D·(I_out² + ΔI²/12))/n in A.
     pub i_switch_rms: f64,
-    /// Switch current at its (hard) turn-on, I_v/n, in A.
+    /// Switch current at its (hard) turn-on, I_v/n, in A; the turn-on commutates V_in (the
+    /// drain voltage of the freewheeling interval before it, module docs).
     pub i_switch_on: f64,
     /// Switch current at its (hard) turn-off, I_p/n, in A.
     pub i_switch_off: f64,
-    /// Blocking voltage of an off switch, 2·V_in, in V.
+    /// Blocking voltage of an off switch, 2·V_in, in V (during the on-time of the other
+    /// switch); also the commutation voltage of the turn-off (module docs).
     pub v_switch_off: f64,
     /// Average forward current of each rectifier I_out/2 in A.
     pub i_rectifier_avg: f64,
@@ -252,8 +262,11 @@ impl PushPullOperatingPoint {
         let mut sw = [Losses::default(); 2];
         for (k, m) in switches.iter().enumerate() {
             m.validate()?;
-            let e = (m.e_on_ref * w.i_switch_on + m.e_off_ref * w.i_switch_off) / m.i_ref
-                * (w.v_switch_off / m.v_ref);
+            // Turn-on from the freewheeling interval (drain at V_in), turn-off against the
+            // blocking voltage 2·V_in (module docs).
+            let e = (m.e_on_ref * w.i_switch_on * self.v_in
+                + m.e_off_ref * w.i_switch_off * w.v_switch_off)
+                / (m.i_ref * m.v_ref);
             sw[k] = Losses {
                 conduction: m.r_ds_on_checked(t_j[k])? * w.i_switch_rms * w.i_switch_rms,
                 switching: f * e,

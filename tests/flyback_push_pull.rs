@@ -438,8 +438,13 @@ fn push_pull_conversion_ratio() {
 /// Push-pull losses at 25 °C, hand numbers: I_v = 9 A, I_p = 11 A, mean square
 /// I² + ΔI²/12 = 100.3333 A².
 /// Switch: R·D·100.3333/n² = 0.02·0.375·44.5926 = 0.334444 W;
-///   f·(E_on·I_v/n + E_off·I_p/n)/I_ref·2·V_in/V_ref = 1e5·(20e-6·6 + 10e-6·7.3333)/10·0.48
-///   = 0.928 W.
+///   f·(E_on·(I_v/n)·V_in + E_off·(I_p/n)·2·V_in)/(I_ref·V_ref)
+///   = 1e5·(20e-6·6·0.24 + 10e-6·7.3333·0.48)/10 = 0.288 + 0.352 = 0.640 W. The turn-on
+///   commutates V_in = 24 V: with D < ½ it follows a freewheeling interval in which both
+///   rectifiers conduct, the transformer voltage is zero and the drain sits at V_in (Erickson
+///   & Maksimović, 3rd ed., ch. 6, push-pull switch voltage: 2·V_g only while the other
+///   switch conducts). The turn-off is scaled at the blocking voltage 2·V_in = 48 V (module
+///   docs: the leakage drives the drain above V_in).
 /// Rectifier: the RMS² is checked by integrating the piecewise-linear rectifier current over
 /// one period (independent of the closed form D + (½ − D)/2); conduction
 /// 0.4·5 + 0.01·I_rms²; recovery 1e5·5e-6·(4.5/10)·(32/100) = 0.072 W.
@@ -459,7 +464,7 @@ fn push_pull_losses_closed_form() {
         );
         assert_close(
             s.switching,
-            1e5 * (20e-6 * 6.0 + 10e-6 * 11.0 / 1.5) / 10.0 * 0.48,
+            1e5 * (20e-6 * 6.0 * 0.24 + 10e-6 * 11.0 / 1.5 * 0.48) / 10.0,
             1e-12,
             0.0,
         );
