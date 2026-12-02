@@ -644,6 +644,31 @@ impl Engine<'_> {
         best
     }
 
+    /// Diodes/IGBTs not in `flips` that are as close to a state change in `sol` (on the step
+    /// starting at `t`, s) as the elements in `flips` in the same state: sign-change indicator
+    /// ([`Self::indicator`]) below the largest indicator of those (or 0) plus abs_tol/2.
+    fn marginal(&self, t: f64, sol: &Sol, on: &[bool], flips: &[usize]) -> Vec<usize> {
+        let level = |st: bool| {
+            flips
+                .iter()
+                .filter(|&&j| on[j] == st)
+                .filter_map(|&j| self.indicator(t, sol, j, st))
+                .fold(0.0_f64, f64::max)
+                + 0.5 * self.abs_tol
+        };
+        let (lv_on, lv_off) = (level(true), level(false));
+        on.iter()
+            .enumerate()
+            .filter(|&(j, &st)| {
+                !flips.contains(&j)
+                    && self
+                        .indicator(t, sol, j, st)
+                        .is_some_and(|g| g < if st { lv_on } else { lv_off })
+            })
+            .map(|(j, _)| j)
+            .collect()
+    }
+
     /// Switches follow their gate; an IGBT with its gate low turns off (with the gate high
     /// [`Self::settle`] decides).
     fn set_gates(&self, t: f64, on: &mut [bool]) {
@@ -888,6 +913,8 @@ impl Circuit {
         let mut pending: Option<(f64, usize)> = None;
         // Consecutive state flips at the step start without a step (guard against a loop).
         let mut zero_flips = 0;
+        // Diodes/IGBTs flipped at the step start since the last accepted step.
+        let mut flipped_at_t: Vec<usize> = Vec::new();
         let mut sys = MnaSystem::new(eng.n_nodes, eng.nb);
         while t < opts.t_stop {
             if res.steps_accepted + res.steps_rejected >= MAX_SWITCHING_STEPS {
@@ -960,7 +987,28 @@ impl Circuit {
             let mut flips: Vec<usize> = Vec::new();
             if let Some((frac, j)) = eng.crossing(t, &sol, &new, &on) {
                 let at_pending = pending.is_some_and(|(te, _)| te == t1);
-                if frac * ht <= 1e-9 * ht.max(opts.h_min) {
+                // A crossing closer to the step start than h_min is at the step start too:
+                // a pending instant that close (down to one ulp of `t`, or `t` itself after
+                // rounding) would give a step whose companion conductances swamp the matrix
+                // (a spurious `SingularMatrix`) or a zero step.
+                let at_start = frac * ht <= 1e-9 * ht.max(opts.h_min) || frac * ht < opts.h_min;
+                // Shortest retake after a state change at the step start that did not hold:
+                // short enough for the event to be at most that late, long enough for a
+                // well-conditioned step.
+                let h_retry = (1e-3 * ht).max(1e3 * opts.h_min).min(ht);
+                if at_start && flipped_at_t.contains(&j) {
+                    // `j` already changed state at `t` (or could not): flipping again would
+                    // loop. Change the state at the end of a short step instead.
+                    if !at_pending && ht > 2.0 * h_retry {
+                        res.steps_rejected += 1;
+                        pending = Some((t + h_retry, MAX_EVENT_REFINEMENTS));
+                        continue;
+                    }
+                    flips.push(j);
+                    if refinements < MAX_EVENT_REFINEMENTS {
+                        res.late_events += 1;
+                    }
+                } else if at_start {
                     // Crossing at the step start: flip now, without a step.
                     res.steps_rejected += 1;
                     zero_flips += 1;
@@ -970,23 +1018,36 @@ impl Circuit {
                         });
                     }
                     pending = None;
+                    flipped_at_t.push(j);
                     let before = sol.clone();
                     let before_on = on.clone();
-                    on[j] = !on[j];
+                    // With the elements as close to their sign change (see `Engine::marginal`).
+                    let mut group = vec![j];
+                    group.extend(eng.marginal(t, &new, &on, &[j]));
+                    for &k in &group {
+                        on[k] = !on[k];
+                    }
                     sol = eng.settle(t, &x, &mut on, false)?;
                     if on != before_on {
                         push_events(&mut res, &eng, t, &before, &before_on, &sol, &on, opts);
                         record(&mut res, t, &sol, &on);
                         restart(&sol, &x, t, &mut hist, &mut seg, &mut d0);
+                        continue;
                     }
+                    // The consistent solution at `t` keeps the state (the indicator is still
+                    // within `abs_tol` of its threshold there, the crossing is a fraction of
+                    // h_min later): take a short step and change the state at its end.
+                    sol = before;
+                    pending = Some((t + h_retry, MAX_EVENT_REFINEMENTS));
                     continue;
-                }
-                if refinements < MAX_EVENT_REFINEMENTS && !(at_pending && frac > 1.0 - 1e-9) {
+                } else if refinements < MAX_EVENT_REFINEMENTS && !(at_pending && frac > 1.0 - 1e-9)
+                {
                     res.steps_rejected += 1;
                     pending = Some((t + frac * ht, refinements + 1));
                     continue;
+                } else {
+                    flips.push(j);
                 }
-                flips.push(j);
             } else if pending.is_some_and(|(te, _)| te == t1) {
                 // Reached the located instant without a sign change: the indicator is within
                 // the interpolation error of 0, change the state here.
@@ -995,6 +1056,14 @@ impl Circuit {
             }
             if !flips.is_empty() && refinements >= MAX_EVENT_REFINEMENTS {
                 res.late_events += 1;
+            }
+            if !flips.is_empty() {
+                // Every other diode that is as close to its sign change changes state at the
+                // same event: two blocking diodes in series share the voltage and cross zero
+                // together up to rounding. Turning on only the first one leaves the second
+                // at zero voltage, so the first carries no current and turns off again.
+                let extra = eng.marginal(t, &new, &on, &flips);
+                flips.extend(extra);
             }
             pending = None;
 
@@ -1016,6 +1085,7 @@ impl Circuit {
             let shortened = t1 == bp;
             h = if shortened { h.max(ht * fac) } else { ht * fac }.min(opts.h_max);
             zero_flips = 0;
+            flipped_at_t.clear();
             t = t1;
             x = x1;
             sol = new;
@@ -1231,6 +1301,7 @@ fn dd3(s: &[(f64, f64)], p: (f64, f64), d0: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::circuit::Waveform;
 
     #[test]
     fn pwm_edges_and_states() {
@@ -1264,6 +1335,89 @@ mod tests {
             c.dc_operating_point(),
             Err(Error::InvalidParameter(_))
         ));
+    }
+
+    /// Full-bridge rectifier of a sine source into an R–L load: the diodes of a pair are in
+    /// series, so they change state together (one event time per pair, no chatter), and the
+    /// load current averages to the full-wave rectified mean 2·V̂/(π·R) (closed form of the
+    /// ideal bridge in continuous conduction, Mohan, Undeland & Robbins, *Power Electronics*,
+    /// 3rd ed., ch. 5).
+    #[test]
+    fn bridge_rectifier_pairs_switch_together() {
+        let (v_pk, f, r, l) = (10.0, 1e3, 10.0, 10e-3);
+        let mut c = Circuit::new();
+        let g = NodeId::GROUND;
+        let (s, p, m, q) = (
+            c.add_node("s"),
+            c.add_node("p"),
+            c.add_node("m"),
+            c.add_node("q"),
+        );
+        c.voltage_source(
+            "V",
+            s,
+            g,
+            Waveform::Sine {
+                offset: 0.0,
+                amplitude: v_pk,
+                f,
+                phase: 0.0,
+            },
+        )
+        .diode("D1", s, p, 1e-4, 1e9, 0.0)
+        .diode("D2", m, s, 1e-4, 1e9, 0.0)
+        .diode("D3", g, p, 1e-4, 1e9, 0.0)
+        .diode("D4", m, g, 1e-4, 1e9, 0.0)
+        .inductor("L", p, q, l, 2.0 * v_pk / (std::f64::consts::PI * r))
+        .resistor("R", q, m, r);
+        let mut opts = SwitchingOptions::new(10.0 / f, 1.0 / (200.0 * f));
+        opts.t_break = 0.5 / f;
+        let res = c.switching_transient(&opts, None).unwrap();
+        // Group the events by time: each group holds whole pairs (D1 with D4, D2 with D3).
+        let name = |e: &SwitchingEvent| c.elements[e.element].name.clone();
+        let mut k = 0;
+        while k < res.events.len() {
+            let t = res.events[k].t;
+            let group: Vec<_> = res.events[k..]
+                .iter()
+                .take_while(|e| e.t == t)
+                .map(|e| (name(e), e.on))
+                .collect();
+            for (n, on) in &group {
+                let partner = match n.as_str() {
+                    "D1" => "D4",
+                    "D4" => "D1",
+                    "D2" => "D3",
+                    _ => "D2",
+                };
+                assert!(
+                    group.iter().any(|(m, o)| m == partner && o == on),
+                    "{n} changed alone at t = {t:e}: {group:?}"
+                );
+            }
+            k += group.len();
+        }
+        // Ten periods: each diode turns on and off once per period.
+        assert!(
+            res.events.len() <= 4 * 2 * 11,
+            "{} events",
+            res.events.len()
+        );
+        // Mean load current over the last period (L/R = 1 ms: settled).
+        let i = res.current(&c, "R").unwrap();
+        let (t0, t1) = (9.0 / f, 10.0 / f);
+        let mut q_int = 0.0;
+        for j in 1..res.times.len() {
+            if res.times[j - 1] >= t0 && res.times[j] <= t1 {
+                q_int += 0.5 * (res.times[j] - res.times[j - 1]) * (i[j] + i[j - 1]);
+            }
+        }
+        let want = 2.0 * v_pk / (std::f64::consts::PI * r);
+        assert!(
+            ((q_int / (t1 - t0)) - want).abs() < 1e-3 * want,
+            "{} vs {want}",
+            q_int / (t1 - t0)
+        );
     }
 
     #[test]
