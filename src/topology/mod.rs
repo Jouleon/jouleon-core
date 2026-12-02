@@ -5,7 +5,7 @@
 //! layout.
 //! New topologies are added as sibling files and re-exported the same way.
 //!
-//! The topologies of v2.3.0 ([`boost`], [`dab`], [`full_bridge`], [`flyback`], [`push_pull`],
+//! The topologies of v2.3.0 ([`dab`], [`full_bridge`], [`flyback`], [`push_pull`],
 //! [`cllc`], [`bidirectional_cll`]) are stubs so far: their operating points are the project
 //! file contract (format v11) and their loss functions return [`Error::Unsupported`] until
 //! the topology tasks V23-CORE-02 … 06 implement them.
@@ -27,7 +27,10 @@ pub mod push_pull;
 
 pub use b6::{sine_half_wave_factor, B6Losses, B6OperatingPoint, B6ThermalResult, B6_SWITCHES};
 pub use bidirectional_cll::{bidirectional_cll_losses, BidirectionalCllOperatingPoint};
-pub use boost::{boost_losses, BoostOperatingPoint};
+pub use boost::{
+    boost_losses, BoostLosses, BoostMode, BoostOperatingPoint, BoostRectifier,
+    BoostSharedHeatsinkResult, BoostThermalResult, BoostWaveform,
+};
 pub use buck::{
     BuckInductorThermalResult, BuckLosses, BuckOperatingPoint, BuckSharedHeatsinkResult,
     BuckThermalResult, BuckTotalLosses, RIPPLE_INDUCTANCE_REL_TOL,

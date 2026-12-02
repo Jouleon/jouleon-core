@@ -7,7 +7,8 @@
 //! - [`HalfBridgeTemplate`]: DC-DC half bridge with split DC link, R-L(-EMF) load to the
 //!   midpoint;
 //! - [`B6Template`]: three-phase B6 inverter with sine PWM and R-L load per phase.
-//! - [`BoostTemplate`], [`DabTemplate`], [`FullBridgeTemplate`], [`FlybackTemplate`],
+//! - [`BoostTemplate`]: (synchronous or asynchronous) boost, R or constant-current load;
+//! - [`DabTemplate`], [`FullBridgeTemplate`], [`FlybackTemplate`],
 //!   [`PushPullTemplate`], [`CllcTemplate`], [`BidirectionalCllTemplate`]: the v2.3.0
 //!   topologies, stubs so far ([`Error::Unsupported`]) until their tasks V23-CORE-02 … 06.
 //!
@@ -212,7 +213,7 @@ pub enum PeriodicTemplate {
     HalfBridge(HalfBridgeTemplate),
     /// B6 inverter with sine PWM, period 1/f_out.
     B6(B6Template),
-    /// Boost template (stub, V23-CORE-02).
+    /// Boost converter (synchronous or diode rectifier), period 1/f_sw.
     Boost(BoostTemplate),
     /// Dab template (stub, V23-CORE-03).
     Dab(DabTemplate),
@@ -265,7 +266,7 @@ impl PeriodicTemplate {
         match self {
             PeriodicTemplate::Buck(_) | PeriodicTemplate::HalfBridge(_) => 2,
             PeriodicTemplate::B6(_) => 12,
-            PeriodicTemplate::Boost(t) => t.devices.len(),
+            PeriodicTemplate::Boost(_) => 2,
             PeriodicTemplate::Dab(t) => t.devices.len(),
             PeriodicTemplate::FullBridge(t) => t.devices.len(),
             PeriodicTemplate::Flyback(t) => t.devices.len(),
