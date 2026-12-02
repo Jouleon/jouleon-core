@@ -48,11 +48,23 @@
 //! - Rectifier: V_F0(T_j)·I_out + r_F(T_j)·I_rms² (Graovac/Pürschel) with the secondary
 //!   current n·i_m (trapezoid over (1 − D)·T in CCM, triangle over D_2·T in DCM); its average
 //!   is I_out exactly (charge balance).
+//! - **DCM with leakage, exact rectifier current.** During the reset t_r the clamp holds the
+//!   primary at −V_cl, L_m sees −n·V_out (the secondary conducts) and L_lk the rest
+//!   −(V_cl − n·V_out), so i_m falls at n·V_out/L_m and the primary current
+//!   i_p = I_pk − (V_cl − n·V_out)·t/L_lk at its own slope. The secondary carries the
+//!   difference n·(i_m − i_p), a linear rise from 0 to I_s = n·i_m(t_r) =
+//!   n·(I_pk − n·V_out·t_r/L_m); afterwards it falls at n²·V_out/L_m to zero. The
+//!   demagnetization ends at t_r + L_m·i_m(t_r)/(n·V_out) = L_m·I_pk/(n·V_out) = D_2·T, as
+//!   without the reset. So the rectifier current is a triangle 0 → I_s → 0 over D_2·T:
+//!   I_rms² = I_s²·D_2/3 and I_avg = I_s·D_2/2, which equals I_out by the DCM energy
+//!   balance above (I_s = n·I_pk·κ/L_m with κ = L_m − L_lk·n·V_out/(V_cl − n·V_out), so
+//!   I_s·D_2/2 = κ·I_pk²/(2·V_out·T) = I_out). In DCM the model is therefore exact for the
+//!   ideal circuit (the turn-on is at zero current, so there is no turn-on commutation).
 //! - Clamp: E_cl·f_sw (dissipated in the clamp resistor, reported separately).
 //!
-//! The energies scale linearly like [`MosfetParams::switching_loss`]. The reset interval and
-//! the turn-on commutation (both ≈ L_lk·I/ΔV) are neglected in the current waveforms; their
-//! relative effect on the RMS currents is of order t_r/T.
+//! The energies scale linearly like [`MosfetParams::switching_loss`]. In CCM the reset
+//! interval and the turn-on commutation (both ≈ L_lk·I/ΔV) are neglected in the current
+//! waveforms; their relative effect on the RMS currents is of order t_r/T.
 
 use serde::{Deserialize, Serialize};
 
@@ -105,6 +117,36 @@ pub struct FlybackWaveforms {
     pub i_valley: f64,
     /// Primary (magnetizing) current at the switch turn-off in A.
     pub i_peak: f64,
+    /// Mean magnetizing (= primary) current during the on-time, (I_v + I_pk)/2, in A (the
+    /// on-time current is a ramp from I_v to I_pk; I_pk/2 in DCM).
+    pub i_m_on_avg: f64,
+    /// True when the switch turns on at zero current: with leakage (L_lk > 0 limits the
+    /// di/dt of the primary current, which rises from zero while the rectifier current falls
+    /// to zero through the same leakage, so the rectifier also turns off at zero current
+    /// without reverse recovery) or in DCM (the magnetizing current is zero at turn-on).
+    /// False only for CCM without leakage: hard turn-on at I_v and recovery of the rectifier
+    /// at n·I_v. Module docs ("Losses").
+    pub zero_current_turn_on: bool,
+    /// Switch (drain → source) current at its turn-on in A: 0 when
+    /// [`Self::zero_current_turn_on`], else I_v.
+    pub i_switch_on: f64,
+    /// Switch current at its (hard) turn-off in A: I_pk.
+    pub i_switch_off: f64,
+    /// Rectifier (forward) current at its turn-on in A: n·I_pk without leakage (the
+    /// magnetizing current commutates instantly to the secondary); 0 with leakage (the
+    /// secondary current rises from zero while the clamp resets the leakage current).
+    pub i_rectifier_on: f64,
+    /// Rectifier (forward) current at its turn-off in A: 0 when
+    /// [`Self::zero_current_turn_on`] (DCM, or the leakage commutation lets it fall to zero),
+    /// else n·I_v (CCM without leakage, hard commutation with reverse recovery).
+    pub i_rectifier_off: f64,
+    /// Peak rectifier (secondary) current in A: n·I_pk, except in DCM with leakage, where
+    /// the secondary current only reaches n·i_m(t_r) = n·(I_pk − n·V_out·t_r/L_m) at the end
+    /// of the leakage reset t_r = L_lk·I_pk/(V_cl − n·V_out) (module docs).
+    pub i_rectifier_peak: f64,
+    /// Duration of the leakage reset t_r = L_lk·I_pk/(V_cl − n·V_out) in s (0 without
+    /// leakage): the clamp conducts, the primary current falls from I_pk to zero.
+    pub t_reset: f64,
     /// RMS switch current in A.
     pub i_switch_rms: f64,
     /// Average switch current in A.
@@ -255,19 +297,39 @@ impl FlybackOperatingPoint {
         let trap_ms = |a: f64, b: f64, x: f64| x * (a * a + a * b + b * b) / 3.0;
         let i_switch_rms = trap_ms(i_v, i_pk, d).sqrt();
         let i_switch_avg = 0.5 * (i_v + i_pk) * d;
-        let i_rectifier_rms = trap_ms(n * i_pk, n * i_v, d2).sqrt();
-        let (v_switch_off, p_clamp) = if l_lk > 0.0 {
+        let (v_switch_off, p_clamp, t_reset) = if l_lk > 0.0 {
             let e = 0.5 * l_lk * i_pk * i_pk * self.v_clamp / (self.v_clamp - v_r);
-            (self.v_in + self.v_clamp, e * f)
+            (
+                self.v_in + self.v_clamp,
+                e * f,
+                l_lk * i_pk / (self.v_clamp - v_r),
+            )
         } else {
-            (self.v_in + v_r, 0.0)
+            (self.v_in + v_r, 0.0, 0.0)
         };
+        // Secondary peak: n·i_m at the end of the reset in DCM (module docs, exact); the CCM
+        // waveform neglects the reset.
+        let i_rectifier_peak = if mode == FlybackMode::Discontinuous {
+            n * (i_pk - v_r * t_reset / l_m)
+        } else {
+            n * i_pk
+        };
+        let i_rectifier_rms = trap_ms(i_rectifier_peak, n * i_v, d2).sqrt();
+        let zero_current_turn_on = l_lk > 0.0 || mode == FlybackMode::Discontinuous;
         let w = FlybackWaveforms {
             mode,
             duty: d,
             d2,
             i_valley: i_v,
             i_peak: i_pk,
+            i_m_on_avg: 0.5 * (i_v + i_pk),
+            zero_current_turn_on,
+            i_switch_on: if zero_current_turn_on { 0.0 } else { i_v },
+            i_switch_off: i_pk,
+            i_rectifier_on: if l_lk > 0.0 { 0.0 } else { n * i_pk },
+            i_rectifier_off: if zero_current_turn_on { 0.0 } else { n * i_v },
+            i_rectifier_peak,
+            t_reset,
             i_switch_rms,
             i_switch_avg,
             i_rectifier_rms,
@@ -312,18 +374,18 @@ impl FlybackOperatingPoint {
         switch.validate()?;
         rectifier.validate()?;
         let f = self.f_sw;
-        let hard_on = self.l_lk == 0.0 && w.mode == FlybackMode::Continuous;
+        let hard_on = !w.zero_current_turn_on;
         let e = |e_ref: f64, i: f64, v: f64| e_ref * (i / switch.i_ref) * (v / switch.v_ref);
-        let mut e_sw = e(switch.e_off_ref, w.i_peak, w.v_switch_off);
+        let mut e_sw = e(switch.e_off_ref, w.i_switch_off, w.v_switch_off);
         if hard_on {
-            e_sw += e(switch.e_on_ref, w.i_valley, w.v_switch_off);
+            e_sw += e(switch.e_on_ref, w.i_switch_on, w.v_switch_off);
         }
         let sw = Losses {
             conduction: switch.r_ds_on_checked(t_j.0)? * w.i_switch_rms.powi(2),
             switching: f * e_sw,
         };
         let rec = if hard_on {
-            rectifier.recovery_loss(self.n * w.i_valley, w.v_rectifier_off, f, t_j.1)?
+            rectifier.recovery_loss(w.i_rectifier_off, w.v_rectifier_off, f, t_j.1)?
         } else {
             0.0
         };

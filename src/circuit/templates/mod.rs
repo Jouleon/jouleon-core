@@ -61,7 +61,9 @@ use serde::{Deserialize, Serialize};
 use super::losses::{
     circuit_losses_with_elements, CircuitLosses, DeviceSpec, ElementLosses, SwitchModel,
 };
-use super::shooting::{periodic_steady_state_observed, PeriodicOptions, PeriodicSolution};
+use super::shooting::{
+    periodic_steady_state_observed, PeriodicMode, PeriodicOptions, PeriodicSolution,
+};
 use super::{Circuit, Control, ElementKind, NodeId, Progress, Pwm, SwitchingResult};
 use crate::coupling::{solve_network_coupled, FixedPointOptions};
 use crate::losses::{
@@ -284,6 +286,38 @@ impl PeriodicTemplate {
             PeriodicTemplate::PushPull(t) => t.devices.len(),
             PeriodicTemplate::Cllc(t) => t.devices.len(),
             PeriodicTemplate::BidirectionalCll(t) => t.devices.len(),
+        }
+    }
+
+    /// Periodic-steady-state options for this template with `mode` and the largest time step
+    /// `h_max` (s): [`PeriodicOptions::new`] with the steady-state tolerances that the
+    /// template reaches reliably. Callers that take tolerances from the user override the
+    /// fields afterwards.
+    ///
+    /// - [`PeriodicTemplate::FullBridge`]: `ss_tol` = 1e-7, `loss_tol` = 1e-5. The ideal
+    ///   rectifier diodes leave a period-to-period noise of about 1e-9 of the state, so the
+    ///   defaults 1e-9 / 1e-6 are not always reached ([`FullBridgeTemplate`] docs).
+    /// - [`PeriodicTemplate::PushPull`]: `ss_tol` = 1e-7 (same rectifier noise) and
+    ///   `loss_tol` = 1e-4: the rectifier snubber's ring at [`PUSH_PULL_SNUBBER_RING`]·f_sw is
+    ///   integrated to the LTE tolerance only, so its loss differs by a few 1e-4 between the
+    ///   two periods of the loss check, up to ≈ 1e-5 of the dissipated power with real
+    ///   devices ([`PushPullTemplate`] docs). With ideal devices (only the snubber
+    ///   dissipates) the relative loss noise is ≈ 2e-4 and `loss_tol` must be raised to 1e-3.
+    /// - every other template: the defaults of [`PeriodicOptions::new`].
+    pub fn recommended_options(&self, mode: PeriodicMode, h_max: f64) -> PeriodicOptions {
+        let o = PeriodicOptions::new(mode, h_max);
+        match self {
+            PeriodicTemplate::FullBridge(_) => PeriodicOptions {
+                ss_tol: 1e-7,
+                loss_tol: 1e-5,
+                ..o
+            },
+            PeriodicTemplate::PushPull(_) => PeriodicOptions {
+                ss_tol: 1e-7,
+                loss_tol: 1e-4,
+                ..o
+            },
+            _ => o,
         }
     }
 
