@@ -36,7 +36,8 @@ pub struct CoupledResult {
 /// converge when the loss falls steeply with temperature (loop gain `R_th·dP/dT < −1`, where
 /// the plain iteration oscillates), as long as `R_th·dP/dT > 1 − 2/λ`. A runaway
 /// (`R_th·dP/dT > 1`) diverges at every λ and stays an error. `iterations` counts all
-/// iterations, including those of failed attempts.
+/// iterations, including those of failed attempts; a failure costs up to `4·max_iter` loss
+/// evaluations, while [`Error::NoConvergence`] reports `max_iter` (the limit per attempt).
 pub fn solve_junction_temperature(
     loss_at: impl Fn(f64) -> f64,
     r_th_ja: f64,
@@ -71,7 +72,12 @@ pub fn solve_junction_temperature(
                     iterations: total,
                 });
             }
-            t_j += damping * (next - t_j);
+            if damping == 1.0 {
+                // Plain iteration exactly as before damping existed.
+                t_j = next;
+            } else {
+                t_j += damping * (next - t_j);
+            }
         }
     }
     Err(Error::NoConvergence {
@@ -350,6 +356,13 @@ mod tests {
         assert!((res.loss - (p0 - c * 6.0)).abs() < 1e-8, "{res:?}");
         // The plain iteration alone fails: one attempt of 200 steps was not enough.
         assert!(res.iterations > 200, "{res:?}");
+        // R_th·c = 2.5: λ = 0.5 gives the error factor 1 − 0.5·3.5 = −0.75, so the damped
+        // iteration converges over many steps. ΔT = R_th·P0/(1 + R_th·c) = 2·12/3.5 K.
+        let c = 1.25;
+        let res = solve_junction_temperature(|t| p0 - c * (t - t_a), r, t_a, 1e-9, 200).unwrap();
+        let dt = r * p0 / (1.0 + r * c);
+        assert!((res.t_j - (t_a + dt)).abs() < 1e-8, "{res:?}");
+        assert!(res.iterations > 210, "{res:?}");
     }
 
     #[test]
