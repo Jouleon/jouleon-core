@@ -413,6 +413,24 @@ pub struct DiodeParams {
 }
 
 impl DiodeParams {
+    /// A synchronous-rectifier MOSFET `m` as an equivalent diode (ideal diode emulation): the
+    /// channel is on exactly while forward current flows, so v_F = R_DS(on)(T_j)·i with
+    /// V_F0 = 0 V, r_F(T_j) = R_DS(on),25·(1 + TC·(T_j − 25 °C)) (the linear R_DS(on) model
+    /// of [`super::MosfetParams::r_ds_on`]), and no recovery energy (the channel turns off at
+    /// zero current; body-diode conduction and recovery are neglected). The switching energies
+    /// of `m` are not used: a rectifier commutates at zero voltage or zero current.
+    pub fn synchronous_rectifier(m: &super::MosfetParams) -> Self {
+        Self {
+            t_j_ref: 25.0,
+            v_f0_ref: 0.0,
+            v_f0_tc: 0.0,
+            r_f_ref: m.r_ds_on_25,
+            r_f_tc: m.r_ds_on_tc,
+            e_rec_ref: 0.0,
+            e_scaling: EnergyScaling::linear(m.i_ref, m.v_ref, 25.0),
+        }
+    }
+
     /// Checks the ranges stated on the fields.
     pub fn validate(&self) -> Result<()> {
         check_t_j(self.t_j_ref)?;

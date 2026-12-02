@@ -26,6 +26,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::transformer::Magnetics;
 use super::{Circuit, ElementKind, SwitchingResult};
 use crate::coupling::{solve_network_coupled, FixedPointOptions};
 use crate::losses::{DiodeParams, IgbtParams, Losses, MosfetParams};
@@ -78,9 +79,11 @@ pub struct DeviceLosses {
 pub struct PowerBalance {
     /// Power delivered by the independent sources in W: −(1/T)∫ v·i dt summed over sources.
     pub p_sources: f64,
-    /// Power dissipated in resistors, switches and diodes of the circuit in W.
+    /// Power dissipated in resistors, switches, diodes and transformer winding resistances
+    /// of the circuit in W (not the core loss of [`super::transformer_losses`]).
     pub p_dissipated: f64,
-    /// Stored-energy change per time in W: (E(t_b) − E(t_a))/T with E = Σ ½Cv² + Σ ½Li².
+    /// Stored-energy change per time in W: (E(t_b) − E(t_a))/T with E = Σ ½Cv² + Σ ½Li²
+    /// + Σ ½·iᵀ·L·i (transformers, inductance matrix L).
     pub p_stored: f64,
     /// `p_sources − p_dissipated − p_stored` in W (0 for an exact integration).
     pub residual: f64,
@@ -248,7 +251,22 @@ fn prepare(
                 e_a += 0.5 * l * res.value_at(i, t_a).powi(2);
                 e_b += 0.5 * l * res.value_at(i, t_b).powi(2);
             }
+            // Copper loss R·∫i²dt/T; the magnetic energy is added per transformer below.
+            ElementKind::Transformer { r, .. } | ElementKind::Winding { r, .. } => {
+                p_diss += r * res.integrate(i, Some(i), t_a, t_b) / period;
+            }
         }
+    }
+    // Magnetic energy ½·iᵀ·L·i of every transformer (module `transformer`).
+    for g in &Magnetics::new(c, &[]).groups {
+        let at = |t: f64| -> Vec<f64> {
+            g.elements
+                .iter()
+                .map(|&j| res.value_at(&res.element_currents[j], t))
+                .collect()
+        };
+        e_a += g.energy(&at(t_a));
+        e_b += g.energy(&at(t_b));
     }
     let p_stored = (e_b - e_a) / period;
     let power = PowerBalance {

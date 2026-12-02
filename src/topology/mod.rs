@@ -3,26 +3,62 @@
 //! Each topology lives in its own submodule (e.g. [`buck`], [`half_bridge`]); its public types
 //! are re-exported here so callers use `jouleon_core::topology::<Type>` independent of the file
 //! layout.
-//! New topologies (B6 inverter, ...) are added as sibling files and re-exported
-//! the same way.
+//! New topologies are added as sibling files and re-exported the same way.
+//!
+//! All topologies of v2.3.0 are implemented ([`boost`]: V23-CORE-02, [`dab`] with single
+//! phase shift: V23-CORE-03, [`full_bridge`]: V23-CORE-04, [`flyback`] and [`push_pull`]:
+//! V23-CORE-05, the resonant converters [`cllc`] and [`bidirectional_cll`] in the
+//! first-harmonic approximation, [`resonant`]: V23-CORE-06); their operating points are the
+//! project file contract (format v11).
 //!
 //! Every topology defines its output power `p_out()` in W; [`efficiency`] turns it and the
 //! semiconductor loss into an efficiency.
 
 pub mod b6;
+pub mod bidirectional_cll;
+pub mod boost;
 pub mod buck;
+pub mod cllc;
 pub mod commutation;
+pub mod dab;
+pub mod flyback;
+pub mod full_bridge;
 pub mod half_bridge;
+pub mod push_pull;
+pub mod resonant;
 
 pub use b6::{sine_half_wave_factor, B6Losses, B6OperatingPoint, B6ThermalResult, B6_SWITCHES};
+pub use bidirectional_cll::BidirectionalCllOperatingPoint;
+pub use boost::{
+    boost_losses, BoostLosses, BoostMode, BoostOperatingPoint, BoostRectifier,
+    BoostSharedHeatsinkResult, BoostThermalResult, BoostWaveform,
+};
 pub use buck::{
     BuckInductorThermalResult, BuckLosses, BuckOperatingPoint, BuckSharedHeatsinkResult,
     BuckThermalResult, BuckTotalLosses, RIPPLE_INDUCTANCE_REL_TOL,
 };
+pub use cllc::CllcOperatingPoint;
 pub use commutation::HardSwitchedCurrents;
+pub use dab::{
+    DabCurrents, DabLosses, DabOperatingPoint, DabSharedHeatsinkResult, DabSwitch,
+    DabThermalResult, DAB_SWITCHES,
+};
+pub use flyback::{
+    flyback_losses, FlybackLosses, FlybackMode, FlybackOperatingPoint, FlybackWaveforms,
+};
+pub use full_bridge::{
+    full_bridge_losses, synchronous_rectifier, FullBridgeLosses, FullBridgeOperatingPoint,
+    FullBridgeSharedHeatsinkResult, FullBridgeThermalResult, FullBridgeWaveforms,
+    FULL_BRIDGE_DEVICES, FULL_BRIDGE_POSITIONS,
+};
 pub use half_bridge::{
     HalfBridgeLosses, HalfBridgeOperatingPoint, HalfBridgeSharedHeatsinkResult, HalfBridgeSwitch,
     HalfBridgeThermalResult,
+};
+pub use push_pull::{push_pull_losses, PushPullLosses, PushPullOperatingPoint, PushPullWaveforms};
+pub use resonant::{
+    PowerDirection, ResonantFha, ResonantLosses, ResonantSharedHeatsinkResult, ResonantSwitch,
+    ResonantThermalResult, RESONANT_SWITCHES,
 };
 
 use crate::thermal::SharedHeatsink;

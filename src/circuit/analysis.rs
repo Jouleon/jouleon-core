@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::lu::Lu;
 use super::stamp::{alpha, beta, DcMode, History, MnaSystem, StepMethod};
+use super::transformer::Magnetics;
 use super::{Circuit, ElementKind, NodeId};
 use crate::{Error, Result};
 
@@ -165,6 +166,7 @@ fn solve_dc(c: &Circuit, mode: DcMode) -> Result<(MnaSystem, Vec<Option<usize>>,
     for (e, br) in c.elements.iter().zip(&map) {
         e.stamp_dc(&mut sys, *br, 0.0, mode);
     }
+    Magnetics::new(c, &[]).stamp_refs(&mut sys);
     let x = Lu::factor(sys.a.clone(), sys.dim)?.solve(&sys.b)?;
     Ok((sys, map, x))
 }
@@ -225,7 +227,7 @@ impl Circuit {
             .map(|(e, br)| {
                 let x = match (&e.kind, br) {
                     (ElementKind::Capacitor { .. }, _) => sys0.voltage(&x0, e.a, e.b),
-                    (ElementKind::Inductor { .. }, Some(br)) => x0[sys0.branch_row(*br)],
+                    (_, Some(br)) if e.is_state() => x0[sys0.branch_row(*br)],
                     _ => 0.0,
                 };
                 History {
@@ -252,6 +254,7 @@ impl Circuit {
             .collect();
         res.record(0.0, &x0[..n_nodes], &b0);
 
+        let mag = Magnetics::new(self, &[]);
         let mut sys = MnaSystem::new(n_nodes, nb);
         let mut lu: Option<(StepMethod, Lu)> = None;
         for k in 1..=steps {
@@ -267,6 +270,7 @@ impl Circuit {
                 for (e, br) in self.elements.iter().zip(&map) {
                     e.stamp_transient(&mut sys, *br, opts.h, method);
                 }
+                mag.stamp_matrix(&mut sys, &map, opts.h, method);
                 lu = Some((method, Lu::factor(sys.a.clone(), sys.dim)?));
                 res.factorizations += 1;
             }
@@ -274,18 +278,34 @@ impl Circuit {
             for ((e, br), s) in self.elements.iter().zip(&map).zip(&hist) {
                 e.stamp_rhs(&mut sys, *br, t, opts.h, method, s);
             }
+            mag.stamp_rhs(&mut sys, &map, opts.h, method, |j| &hist[j]);
             let x = lu
                 .as_ref()
                 .map(|(_, f)| f.solve(&sys.b))
                 .expect("factorised above")?;
             // Update histories: x_(n+1) from the solution, y_(n+1) = alpha·x_(n+1) − beta.
             for ((e, br), s) in self.elements.iter().zip(&map).zip(hist.iter_mut()) {
-                let (x_new, k_el) = match (&e.kind, br) {
-                    (ElementKind::Capacitor { c, .. }, _) => (sys.voltage(&x, e.a, e.b), *c),
-                    (ElementKind::Inductor { l, .. }, Some(br)) => (x[sys.branch_row(*br)], *l),
+                let (x_new, y_new) = match (&e.kind, br) {
+                    (ElementKind::Capacitor { c, .. }, _) => {
+                        let v = sys.voltage(&x, e.a, e.b);
+                        let y = alpha(method, *c, opts.h) * v - beta(method, *c, opts.h, s);
+                        (v, y)
+                    }
+                    (ElementKind::Inductor { l, .. }, Some(br)) => {
+                        let i = x[sys.branch_row(*br)];
+                        (
+                            i,
+                            alpha(method, *l, opts.h) * i - beta(method, *l, opts.h, s),
+                        )
+                    }
+                    // Winding: y = v − R·i, the inductive voltage Σ_j L_kj·di_j/dt.
+                    (_, Some(br)) if e.is_winding() => {
+                        let i = x[sys.branch_row(*br)];
+                        let (r, _) = e.winding_r_i0().unwrap_or_default();
+                        (i, sys.voltage(&x, e.a, e.b) - r * i)
+                    }
                     _ => continue,
                 };
-                let y_new = alpha(method, k_el, opts.h) * x_new - beta(method, k_el, opts.h, s);
                 *s = History {
                     x: x_new,
                     x_prev: s.x,

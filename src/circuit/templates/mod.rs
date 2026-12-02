@@ -7,6 +7,16 @@
 //! - [`HalfBridgeTemplate`]: DC-DC half bridge with split DC link, R-L(-EMF) load to the
 //!   midpoint;
 //! - [`B6Template`]: three-phase B6 inverter with sine PWM and R-L load per phase.
+//! - [`BoostTemplate`]: (synchronous or asynchronous) boost, R or constant-current load;
+//! - [`DabTemplate`]: dual active bridge (two full bridges, transformer, single phase shift)
+//!   between two DC sources;
+//! - [`FullBridgeTemplate`]: isolated phase-shifted full bridge with diode (or ideal-diode
+//!   synchronous) rectifier, output LC and current-sink load;
+//! - [`FlybackTemplate`]: isolated flyback with RCD clamp, CCM or DCM;
+//! - [`PushPullTemplate`]: push-pull with centre-tapped primary and secondary, drain clamps,
+//!   rectifier snubber, output LC and current-sink load;
+//! - [`CllcTemplate`], [`BidirectionalCllTemplate`]: resonant converters (two full bridges,
+//!   resonant tank, transformer) between two DC sources, either power direction.
 //!
 //! Each has `from_operating_point` to build the mode-3 circuit for a mode-1 operating point
 //! ([`crate::topology`]) with the same devices and load, so the two modes can be compared.
@@ -20,19 +30,44 @@
 //! values and of mode 1.
 
 mod b6;
+mod bidirectional_cll;
+mod boost;
 mod buck;
+mod cllc;
+mod dab;
+mod flyback;
+mod full_bridge;
 mod half_bridge;
+mod push_pull;
+mod resonant;
 
 pub use b6::B6Template;
+pub use bidirectional_cll::{BidirectionalCllTemplate, CLL_SECONDARY_LEAKAGE_REL};
+pub use boost::{BoostTemplate, BOOST_V_RIPPLE};
 pub use buck::{BuckLoad, BuckTemplate};
+pub use cllc::CllcTemplate;
+pub use dab::{DabTemplate, DAB_L_M_PER_L_S, DAB_SWITCH_NAMES};
+pub use flyback::{FlybackTemplate, FLYBACK_SECONDARY_LEAKAGE_SHARE};
+pub use full_bridge::{
+    FullBridgeTemplate, FULL_BRIDGE_L_M_FACTOR, FULL_BRIDGE_SNUBBER_RING, FULL_BRIDGE_V_RIPPLE,
+};
 pub use half_bridge::HalfBridgeTemplate;
+pub use push_pull::{
+    PushPullTemplate, PUSH_PULL_CLAMP_FACTOR, PUSH_PULL_DEVICES, PUSH_PULL_LEAKAGE_FACTOR,
+    PUSH_PULL_L_M_FACTOR, PUSH_PULL_SNUBBER_RING, PUSH_PULL_V_RIPPLE,
+};
+pub use resonant::{
+    RESONANT_SNUBBER_REL, RESONANT_SR_R_OFF, RESONANT_SS_TOL, RESONANT_SWITCH_NAMES,
+};
 
 use serde::{Deserialize, Serialize};
 
 use super::losses::{
     circuit_losses_with_elements, CircuitLosses, DeviceSpec, ElementLosses, SwitchModel,
 };
-use super::shooting::{periodic_steady_state_observed, PeriodicOptions, PeriodicSolution};
+use super::shooting::{
+    periodic_steady_state_observed, PeriodicMode, PeriodicOptions, PeriodicSolution,
+};
 use super::{Circuit, Control, ElementKind, NodeId, Progress, Pwm, SwitchingResult};
 use crate::coupling::{solve_network_coupled, FixedPointOptions};
 use crate::losses::{
@@ -195,6 +230,20 @@ pub enum PeriodicTemplate {
     HalfBridge(HalfBridgeTemplate),
     /// B6 inverter with sine PWM, period 1/f_out.
     B6(B6Template),
+    /// Boost converter (synchronous or diode rectifier), period 1/f_sw.
+    Boost(BoostTemplate),
+    /// Dual active bridge, period 1/f_sw.
+    Dab(DabTemplate),
+    /// Phase-shifted full bridge, period 1/f_sw, eight devices.
+    FullBridge(FullBridgeTemplate),
+    /// Flyback converter, CCM or DCM, period 1/f_sw.
+    Flyback(FlybackTemplate),
+    /// Push-pull converter, period 1/f_sw, four devices.
+    PushPull(PushPullTemplate),
+    /// CLLC resonant converter, period 1/f_sw.
+    Cllc(CllcTemplate),
+    /// Bidirectional CLL resonant converter, period 1/f_sw.
+    BidirectionalCll(BidirectionalCllTemplate),
 }
 
 /// A template's circuit at given junction temperatures, with its loss specifications.
@@ -210,6 +259,19 @@ pub struct TemplateCircuit {
     pub x0: Vec<f64>,
 }
 
+/// Values of one transformer winding of a template circuit, as the template builds it (for a
+/// drawing of the circuit that must give the same netlist; the nodes are the template's).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TemplateWinding {
+    /// Turns N_k of the winding (dimensionless, > 0); the template docs give the ratio.
+    pub turns: f64,
+    /// Leakage inductance L_σ,k of the winding in H (> 0), on the winding's own side.
+    pub l_leak: f64,
+    /// Winding current into the dotted terminal at t = 0 in A (the start state of the
+    /// template circuit).
+    pub i0: f64,
+}
+
 impl PeriodicTemplate {
     /// Checks the template parameters ([`Error::InvalidParameter`]).
     pub fn validate(&self) -> Result<()> {
@@ -217,16 +279,90 @@ impl PeriodicTemplate {
             PeriodicTemplate::Buck(t) => t.validate(),
             PeriodicTemplate::HalfBridge(t) => t.validate(),
             PeriodicTemplate::B6(t) => t.validate(),
+            PeriodicTemplate::Boost(t) => t.validate(),
+            PeriodicTemplate::Dab(t) => t.validate(),
+            PeriodicTemplate::FullBridge(t) => t.validate(),
+            PeriodicTemplate::Flyback(t) => t.validate(),
+            PeriodicTemplate::PushPull(t) => t.validate(),
+            PeriodicTemplate::Cllc(t) => t.validate(),
+            PeriodicTemplate::BidirectionalCll(t) => t.validate(),
         }
     }
 
     /// Number of thermal devices: buck and half bridge 2 (high side, low side), B6 12 (six
-    /// IGBTs, then six diodes, see [`B6Template`]).
+    /// IGBTs, then six diodes, see [`B6Template`]); the v2.3.0 templates one per entry of
+    /// their `devices`.
     pub fn device_count(&self) -> usize {
         match self {
+            PeriodicTemplate::Buck(_) | PeriodicTemplate::HalfBridge(_) => 2,
             PeriodicTemplate::B6(_) => 12,
-            _ => 2,
+            PeriodicTemplate::Boost(_) => 2,
+            PeriodicTemplate::Dab(t) => t.devices.len(),
+            PeriodicTemplate::FullBridge(t) => t.devices.len(),
+            PeriodicTemplate::Flyback(t) => t.devices.len(),
+            PeriodicTemplate::PushPull(t) => t.devices.len(),
+            PeriodicTemplate::Cllc(t) => t.devices.len(),
+            PeriodicTemplate::BidirectionalCll(t) => t.devices.len(),
         }
+    }
+
+    /// Periodic-steady-state options for this template with `mode` and the largest time step
+    /// `h_max` (s): [`PeriodicOptions::new`] with the steady-state tolerances that the
+    /// template reaches reliably. Callers that take tolerances from the user override the
+    /// fields afterwards.
+    ///
+    /// - [`PeriodicTemplate::FullBridge`]: `ss_tol` = 1e-7, `loss_tol` = 1e-5. The ideal
+    ///   rectifier diodes leave a period-to-period noise of about 1e-9 of the state, so the
+    ///   defaults 1e-9 / 1e-6 are not always reached ([`FullBridgeTemplate`] docs).
+    /// - [`PeriodicTemplate::PushPull`]: `ss_tol` = 1e-7 (same rectifier noise) and
+    ///   `loss_tol` = 1e-4: the rectifier snubber's ring at [`PUSH_PULL_SNUBBER_RING`]·f_sw is
+    ///   integrated to the LTE tolerance only, so its loss differs by a few 1e-4 between the
+    ///   two periods of the loss check, up to ≈ 1e-5 of the dissipated power with real
+    ///   devices ([`PushPullTemplate`] docs). With ideal devices (only the snubber
+    ///   dissipates) the relative loss noise is ≈ 2e-4 and `loss_tol` must be raised to 1e-3.
+    /// - [`PeriodicTemplate::Cllc`], [`PeriodicTemplate::BidirectionalCll`]: `ss_tol` =
+    ///   [`RESONANT_SS_TOL`] (the resonant templates' numerical snubbers).
+    /// - every other template: the defaults of [`PeriodicOptions::new`].
+    pub fn recommended_options(&self, mode: PeriodicMode, h_max: f64) -> PeriodicOptions {
+        let o = PeriodicOptions::new(mode, h_max);
+        match self {
+            PeriodicTemplate::FullBridge(_) => PeriodicOptions {
+                ss_tol: 1e-7,
+                loss_tol: 1e-5,
+                ..o
+            },
+            PeriodicTemplate::PushPull(_) => PeriodicOptions {
+                ss_tol: 1e-7,
+                loss_tol: 1e-4,
+                ..o
+            },
+            PeriodicTemplate::Cllc(_) | PeriodicTemplate::BidirectionalCll(_) => PeriodicOptions {
+                ss_tol: RESONANT_SS_TOL,
+                ..o
+            },
+            _ => o,
+        }
+    }
+
+    /// Output power in W of a steady state `result` of this template, for the templates whose
+    /// transferred power is a result of the simulation rather than an input: the resonant
+    /// templates ([`PeriodicTemplate::Cllc`], [`PeriodicTemplate::BidirectionalCll`]) between
+    /// two stiff DC sources, where the load follows from the tank (the first-harmonic
+    /// approximation of mode 1 may be far off or have no operating point). It is the average
+    /// power absorbed by the receiving source: `V_2` in [`PowerDirection::Forward`], `V_1` in
+    /// [`PowerDirection::Reverse`] (≥ 0 for a converter that transfers power in its
+    /// direction). `None` for every other template (their output power is set by the
+    /// operating point) or if the source is missing from `result`.
+    ///
+    /// [`PowerDirection::Forward`]: crate::topology::PowerDirection::Forward
+    /// [`PowerDirection::Reverse`]: crate::topology::PowerDirection::Reverse
+    pub fn simulated_p_out(&self, result: &PeriodicResult) -> Option<f64> {
+        let direction = match self {
+            PeriodicTemplate::Cllc(t) => t.operating_point.direction,
+            PeriodicTemplate::BidirectionalCll(t) => t.operating_point.direction,
+            _ => return None,
+        };
+        result.power(resonant::receiving_source(direction))
     }
 
     /// The circuit with the device on-state parameters at junction temperatures `t_j` (°C,
@@ -243,6 +379,13 @@ impl PeriodicTemplate {
             PeriodicTemplate::Buck(t) => t.build(t_j),
             PeriodicTemplate::HalfBridge(t) => t.build(t_j),
             PeriodicTemplate::B6(t) => t.build(t_j),
+            PeriodicTemplate::Boost(t) => t.build(t_j),
+            PeriodicTemplate::Dab(t) => t.build(t_j),
+            PeriodicTemplate::FullBridge(t) => t.build(t_j),
+            PeriodicTemplate::Flyback(t) => t.build(t_j),
+            PeriodicTemplate::PushPull(t) => t.build(t_j),
+            PeriodicTemplate::Cllc(t) => t.build(t_j),
+            PeriodicTemplate::BidirectionalCll(t) => t.build(t_j),
         }
     }
 }
