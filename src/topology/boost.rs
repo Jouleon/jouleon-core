@@ -219,6 +219,101 @@ impl BoostOperatingPoint {
         Ok(self.v_in * self.duty() / (self.i_ripple * self.f_sw))
     }
 
+    /// Peak-to-peak inductor ripple in A of the CCM from the inductance `l` in H (finite and
+    /// positive): during the on-time D_c·T the inductor sees V_in, so `L·ΔI = V_in·D_c/f_sw`
+    /// with D_c = 1 − V_in/V_out (Erickson & Maksimović, *Fundamentals of Power Electronics*,
+    /// 3rd ed., ch. 2, boost inductor current ripple), i.e. `ΔI = V_in·D_c/(L·f_sw)`; inverse of
+    /// [`Self::inductance`]. Inputs in V, V, H, Hz. In DCM (diode rectifier) this ΔI is the
+    /// parameter that fixes L, as the field [`Self::i_ripple`] documents.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] unless `0 < v_in < v_out`, `f_sw > 0`, `l > 0`, all
+    /// finite; [`Error::NonFinite`] on overflow.
+    pub fn ripple_from_inductance(v_in: f64, v_out: f64, l: f64, f_sw: f64) -> Result<f64> {
+        let op = Self {
+            v_in,
+            v_out,
+            i_out: 0.0,
+            i_ripple: 0.0,
+            f_sw,
+        };
+        op.validate()?;
+        if !(l.is_finite() && l > 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "inductance l = {l} H must be finite and > 0"
+            )));
+        }
+        let di = v_in * op.duty() / (l * f_sw);
+        if di.is_finite() {
+            Ok(di)
+        } else {
+            Err(Error::NonFinite("boost ripple from inductance (A)".into()))
+        }
+    }
+
+    /// Operating point from the inductance `l` in H instead of the ripple: voltages in V,
+    /// output current in A, `f_sw` in Hz; `i_ripple` from [`Self::ripple_from_inductance`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ripple_from_inductance`] and [`Self::validate`].
+    pub fn from_inductance(v_in: f64, v_out: f64, i_out: f64, l: f64, f_sw: f64) -> Result<Self> {
+        Self::from_ripple_or_inductance(v_in, v_out, i_out, f_sw, None, Some(l))
+    }
+
+    /// Operating point from either the ripple `i_ripple` in A or the inductance `l` in H (or
+    /// both): with only `l`, [`Self::ripple_from_inductance`]; with only `i_ripple`, that
+    /// ripple; with both, `i_ripple` must agree with ΔI(L) within
+    /// [`super::RIPPLE_INDUCTANCE_REL_TOL`] (relative) and is used. Voltages in V, `i_out` in
+    /// A, `f_sw` in Hz. Same rules as
+    /// [`super::BuckOperatingPoint::from_ripple_or_inductance`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] when neither is given, when both are given and disagree,
+    /// or for invalid values ([`Self::validate`], [`Self::ripple_from_inductance`]).
+    pub fn from_ripple_or_inductance(
+        v_in: f64,
+        v_out: f64,
+        i_out: f64,
+        f_sw: f64,
+        i_ripple: Option<f64>,
+        l: Option<f64>,
+    ) -> Result<Self> {
+        let i_ripple = match (i_ripple, l) {
+            (None, None) => {
+                return Err(Error::InvalidParameter(
+                    "boost operating point needs i_ripple (A) or inductance l (H)".into(),
+                ))
+            }
+            (Some(di), None) => di,
+            (di, Some(l)) => {
+                let from_l = Self::ripple_from_inductance(v_in, v_out, l, f_sw)?;
+                match di {
+                    Some(di) if (di - from_l).abs() > super::RIPPLE_INDUCTANCE_REL_TOL * from_l => {
+                        return Err(Error::InvalidParameter(format!(
+                            "i_ripple = {di} A disagrees with ΔI = {from_l} A from l = {l} H \
+                             (relative tolerance {})",
+                            super::RIPPLE_INDUCTANCE_REL_TOL
+                        )))
+                    }
+                    Some(di) => di,
+                    None => from_l,
+                }
+            }
+        };
+        let op = Self {
+            v_in,
+            v_out,
+            i_out,
+            i_ripple,
+            f_sw,
+        };
+        op.validate()?;
+        Ok(op)
+    }
+
     /// Output power `P_out = V_out · I_out` in W of the ideal boost. Use it with
     /// [`super::efficiency`].
     ///
