@@ -3,27 +3,45 @@
 //! Each topology lives in its own submodule (e.g. [`buck`], [`half_bridge`]); its public types
 //! are re-exported here so callers use `jouleon_core::topology::<Type>` independent of the file
 //! layout.
-//! New topologies (B6 inverter, ...) are added as sibling files and re-exported
-//! the same way.
+//! New topologies are added as sibling files and re-exported the same way.
+//!
+//! The topologies of v2.3.0 ([`boost`], [`dab`], [`full_bridge`], [`flyback`], [`push_pull`],
+//! [`cllc`], [`bidirectional_cll`]) are stubs so far: their operating points are the project
+//! file contract (format v11) and their loss functions return [`Error::Unsupported`] until
+//! the topology tasks V23-CORE-02 … 06 implement them.
 //!
 //! Every topology defines its output power `p_out()` in W; [`efficiency`] turns it and the
 //! semiconductor loss into an efficiency.
 
 pub mod b6;
+pub mod bidirectional_cll;
+pub mod boost;
 pub mod buck;
+pub mod cllc;
 pub mod commutation;
+pub mod dab;
+pub mod flyback;
+pub mod full_bridge;
 pub mod half_bridge;
+pub mod push_pull;
 
 pub use b6::{sine_half_wave_factor, B6Losses, B6OperatingPoint, B6ThermalResult, B6_SWITCHES};
+pub use bidirectional_cll::{bidirectional_cll_losses, BidirectionalCllOperatingPoint};
+pub use boost::{boost_losses, BoostOperatingPoint};
 pub use buck::{
     BuckInductorThermalResult, BuckLosses, BuckOperatingPoint, BuckSharedHeatsinkResult,
     BuckThermalResult, BuckTotalLosses, RIPPLE_INDUCTANCE_REL_TOL,
 };
+pub use cllc::{cllc_losses, CllcOperatingPoint};
 pub use commutation::HardSwitchedCurrents;
+pub use dab::{dab_losses, DabOperatingPoint};
+pub use flyback::{flyback_losses, FlybackOperatingPoint};
+pub use full_bridge::{full_bridge_losses, FullBridgeOperatingPoint};
 pub use half_bridge::{
     HalfBridgeLosses, HalfBridgeOperatingPoint, HalfBridgeSharedHeatsinkResult, HalfBridgeSwitch,
     HalfBridgeThermalResult,
 };
+pub use push_pull::{push_pull_losses, PushPullOperatingPoint};
 
 use crate::thermal::SharedHeatsink;
 use crate::{Error, Result};

@@ -52,6 +52,9 @@ pub enum Error {
     StepTooSmall { t: f64, h: f64 },
     /// The caller's progress observer asked to stop (e.g. a cancel button); no result.
     Cancelled,
+    /// The requested model exists in the API but is not implemented yet (e.g. a converter
+    /// template whose topology task is still open); the string names the model.
+    Unsupported(String),
 }
 
 impl std::fmt::Display for Error {
@@ -72,6 +75,7 @@ impl std::fmt::Display for Error {
                 "time step too small: at t = {t} s the error control asked for h = {h} s, below h_min"
             ),
             Error::Cancelled => write!(f, "cancelled by the caller"),
+            Error::Unsupported(m) => write!(f, "not implemented yet: {m}"),
         }
     }
 }

@@ -7,6 +7,9 @@
 //! - [`HalfBridgeTemplate`]: DC-DC half bridge with split DC link, R-L(-EMF) load to the
 //!   midpoint;
 //! - [`B6Template`]: three-phase B6 inverter with sine PWM and R-L load per phase.
+//! - [`BoostTemplate`], [`DabTemplate`], [`FullBridgeTemplate`], [`FlybackTemplate`],
+//!   [`PushPullTemplate`], [`CllcTemplate`], [`BidirectionalCllTemplate`]: the v2.3.0
+//!   topologies, stubs so far ([`Error::Unsupported`]) until their tasks V23-CORE-02 … 06.
 //!
 //! Each has `from_operating_point` to build the mode-3 circuit for a mode-1 operating point
 //! ([`crate::topology`]) with the same devices and load, so the two modes can be compared.
@@ -20,12 +23,26 @@
 //! values and of mode 1.
 
 mod b6;
+mod bidirectional_cll;
+mod boost;
 mod buck;
+mod cllc;
+mod dab;
+mod flyback;
+mod full_bridge;
 mod half_bridge;
+mod push_pull;
 
 pub use b6::B6Template;
+pub use bidirectional_cll::BidirectionalCllTemplate;
+pub use boost::BoostTemplate;
 pub use buck::{BuckLoad, BuckTemplate};
+pub use cllc::CllcTemplate;
+pub use dab::DabTemplate;
+pub use flyback::FlybackTemplate;
+pub use full_bridge::FullBridgeTemplate;
 pub use half_bridge::HalfBridgeTemplate;
+pub use push_pull::PushPullTemplate;
 
 use serde::{Deserialize, Serialize};
 
@@ -195,6 +212,20 @@ pub enum PeriodicTemplate {
     HalfBridge(HalfBridgeTemplate),
     /// B6 inverter with sine PWM, period 1/f_out.
     B6(B6Template),
+    /// Boost template (stub, V23-CORE-02).
+    Boost(BoostTemplate),
+    /// Dab template (stub, V23-CORE-03).
+    Dab(DabTemplate),
+    /// FullBridge template (stub, V23-CORE-04).
+    FullBridge(FullBridgeTemplate),
+    /// Flyback template (stub, V23-CORE-05).
+    Flyback(FlybackTemplate),
+    /// PushPull template (stub, V23-CORE-05).
+    PushPull(PushPullTemplate),
+    /// Cllc template (stub, V23-CORE-06).
+    Cllc(CllcTemplate),
+    /// BidirectionalCll template (stub, V23-CORE-06).
+    BidirectionalCll(BidirectionalCllTemplate),
 }
 
 /// A template's circuit at given junction temperatures, with its loss specifications.
@@ -217,15 +248,30 @@ impl PeriodicTemplate {
             PeriodicTemplate::Buck(t) => t.validate(),
             PeriodicTemplate::HalfBridge(t) => t.validate(),
             PeriodicTemplate::B6(t) => t.validate(),
+            PeriodicTemplate::Boost(t) => t.validate(),
+            PeriodicTemplate::Dab(t) => t.validate(),
+            PeriodicTemplate::FullBridge(t) => t.validate(),
+            PeriodicTemplate::Flyback(t) => t.validate(),
+            PeriodicTemplate::PushPull(t) => t.validate(),
+            PeriodicTemplate::Cllc(t) => t.validate(),
+            PeriodicTemplate::BidirectionalCll(t) => t.validate(),
         }
     }
 
     /// Number of thermal devices: buck and half bridge 2 (high side, low side), B6 12 (six
-    /// IGBTs, then six diodes, see [`B6Template`]).
+    /// IGBTs, then six diodes, see [`B6Template`]); the v2.3.0 templates one per entry of
+    /// their `devices`.
     pub fn device_count(&self) -> usize {
         match self {
+            PeriodicTemplate::Buck(_) | PeriodicTemplate::HalfBridge(_) => 2,
             PeriodicTemplate::B6(_) => 12,
-            _ => 2,
+            PeriodicTemplate::Boost(t) => t.devices.len(),
+            PeriodicTemplate::Dab(t) => t.devices.len(),
+            PeriodicTemplate::FullBridge(t) => t.devices.len(),
+            PeriodicTemplate::Flyback(t) => t.devices.len(),
+            PeriodicTemplate::PushPull(t) => t.devices.len(),
+            PeriodicTemplate::Cllc(t) => t.devices.len(),
+            PeriodicTemplate::BidirectionalCll(t) => t.devices.len(),
         }
     }
 
@@ -243,6 +289,13 @@ impl PeriodicTemplate {
             PeriodicTemplate::Buck(t) => t.build(t_j),
             PeriodicTemplate::HalfBridge(t) => t.build(t_j),
             PeriodicTemplate::B6(t) => t.build(t_j),
+            PeriodicTemplate::Boost(t) => t.build(t_j),
+            PeriodicTemplate::Dab(t) => t.build(t_j),
+            PeriodicTemplate::FullBridge(t) => t.build(t_j),
+            PeriodicTemplate::Flyback(t) => t.build(t_j),
+            PeriodicTemplate::PushPull(t) => t.build(t_j),
+            PeriodicTemplate::Cllc(t) => t.build(t_j),
+            PeriodicTemplate::BidirectionalCll(t) => t.build(t_j),
         }
     }
 }
