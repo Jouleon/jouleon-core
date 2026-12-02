@@ -12,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::cllc::PowerDirection;
 use crate::losses::Losses;
 use crate::{Error, Result};
 
@@ -35,6 +36,10 @@ pub struct BidirectionalCllOperatingPoint {
     /// Switching frequency in Hz (finite, > 0); with both DC sides fixed it sets the
     /// transferred power (frequency control).
     pub f_sw: f64,
+    /// Power flow direction (default forward, V_dc → V_bat; omitted in the project file
+    /// then).
+    #[serde(default, skip_serializing_if = "PowerDirection::is_forward")]
+    pub direction: PowerDirection,
 }
 
 /// Mode-1 semiconductor losses of the bidirectional CLL resonant converter at `op`: one
@@ -63,6 +68,7 @@ mod tests {
             l_s: 5.0,
             l_p: 6.0,
             f_sw: 7.0,
+            direction: PowerDirection::Forward,
         }
     }
 

@@ -12,6 +12,26 @@ use serde::{Deserialize, Serialize};
 use crate::losses::Losses;
 use crate::{Error, Result};
 
+/// Power flow direction of a bidirectional resonant converter. Stub of the type that
+/// V23-CORE-06 defines in `topology::resonant` (the file format is the same: `"forward"` is
+/// the default and omitted, `"reverse"` is written).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerDirection {
+    /// From V_1 (`v_in`) to V_2 (`v_out`).
+    #[default]
+    Forward,
+    /// From V_2 to V_1.
+    Reverse,
+}
+
+impl PowerDirection {
+    /// `true` for [`PowerDirection::Forward`] (serde: the field is omitted then).
+    pub fn is_forward(&self) -> bool {
+        *self == PowerDirection::Forward
+    }
+}
+
 /// Operating point of the CLLC resonant converter (SI units, angles in rad).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CllcOperatingPoint {
@@ -37,6 +57,9 @@ pub struct CllcOperatingPoint {
     /// Switching frequency in Hz (finite, > 0); with both DC sides fixed it sets the
     /// transferred power (frequency control).
     pub f_sw: f64,
+    /// Power flow direction (default forward, V_1 → V_2; omitted in the project file then).
+    #[serde(default, skip_serializing_if = "PowerDirection::is_forward")]
+    pub direction: PowerDirection,
 }
 
 /// Mode-1 semiconductor losses of the CLLC resonant converter at `op`: one [`Losses`] (W)
@@ -67,6 +90,7 @@ mod tests {
             c_r2: 7.0,
             l_m: 8.0,
             f_sw: 9.0,
+            direction: PowerDirection::Forward,
         }
     }
 
