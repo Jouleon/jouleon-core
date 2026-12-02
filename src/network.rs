@@ -123,11 +123,17 @@ pub fn solve_dense(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Result<Vec<f64>> {
             "dense system: matrix is not {n} × {n} for a right-hand side of length {n}"
         )));
     }
+    // Singularity test relative to the size of the entries (as in `circuit::lu`): an absolute
+    // threshold would call a system of very small conductances singular and miss a singular
+    // system of very large ones.
+    let scale = a.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let tol = scale * f64::EPSILON * n as f64;
     for col in 0..n {
         let pivot = (col..n)
             .max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))
             .ok_or(Error::SingularMatrix)?;
-        if a[pivot][col].abs() < 1e-15 {
+        let p = a[pivot][col].abs();
+        if p.is_nan() || p <= tol {
             return Err(Error::SingularMatrix);
         }
         a.swap(col, pivot);
@@ -200,6 +206,29 @@ mod tests {
             .add_current_source(None, f64::MAX)
             .add_current_source(Some(0), 1.0);
         assert_eq!(net.solve(), Ok(vec![2.0]));
+    }
+
+    #[test]
+    fn small_and_large_conductances_scale_correctly() {
+        // Same divider as above with every resistance scaled by k: node voltages scale by k
+        // (V = I·R), independent of the size of the matrix entries. k = 1e16 gives
+        // conductances of 1e-16 S, which the former absolute pivot threshold 1e-15 called
+        // singular.
+        for k in [1e-12, 1.0, 1e16] {
+            let mut net = Network::new(2);
+            net.add_resistance(Some(0), Some(1), 2.0 * k)
+                .add_resistance(Some(1), None, 3.0 * k)
+                .add_current_source(Some(0), 1.0);
+            let v = net.solve().unwrap();
+            assert!((v[0] / k - 5.0).abs() < 1e-12, "k = {k}: {v:?}");
+            assert!((v[1] / k - 3.0).abs() < 1e-12, "k = {k}: {v:?}");
+        }
+        // A floating node stays singular at any scale.
+        for k in [1e-12, 1e16] {
+            let mut net = Network::new(2);
+            net.add_resistance(Some(0), None, k);
+            assert_eq!(net.solve(), Err(Error::SingularMatrix), "k = {k}");
+        }
     }
 
     #[test]

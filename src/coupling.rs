@@ -29,6 +29,15 @@ pub struct CoupledResult {
 /// while dissipating), `t_ambient` in °C finite and above −273.15 °C and `tol` in K finite and
 /// `> 0`; otherwise [`Error::InvalidParameter`]. Thermal runaway and a non-finite loss show up
 /// as [`Error::NoConvergence`].
+///
+/// The plain iteration is tried first. When it does not converge within `max_iter`
+/// iterations, it is repeated with the damped update `T ← T + λ·(T_a + R_th·P(T) − T)` for
+/// λ = 0.5, 0.25 and 0.1. Damping does not move the fixed point; it makes the iteration
+/// converge when the loss falls steeply with temperature (loop gain `R_th·dP/dT < −1`, where
+/// the plain iteration oscillates), as long as `R_th·dP/dT > 1 − 2/λ`. A runaway
+/// (`R_th·dP/dT > 1`) diverges at every λ and stays an error. `iterations` counts all
+/// iterations, including those of failed attempts; a failure costs up to `4·max_iter` loss
+/// evaluations, while [`Error::NoConvergence`] reports `max_iter` (the limit per attempt).
 pub fn solve_junction_temperature(
     loss_at: impl Fn(f64) -> f64,
     r_th_ja: f64,
@@ -42,25 +51,34 @@ pub fn solve_junction_temperature(
             "tolerance tol = {tol} K must be finite and > 0"
         )));
     }
-    let mut t_j = t_ambient;
-    for iterations in 1..=max_iter {
-        let loss = loss_at(t_j);
-        let next = t_ambient + r_th_ja * loss;
-        if !next.is_finite() {
-            break;
-        }
-        if (next - t_j).abs() < tol {
-            let loss = loss_at(next);
-            if !loss.is_finite() {
+    let mut total = 0;
+    for damping in [1.0, 0.5, 0.25, 0.1] {
+        let mut t_j = t_ambient;
+        for _ in 0..max_iter {
+            total += 1;
+            let loss = loss_at(t_j);
+            let next = t_ambient + r_th_ja * loss;
+            if !next.is_finite() {
                 break;
             }
-            return Ok(CoupledResult {
-                t_j: next,
-                loss,
-                iterations,
-            });
+            if (next - t_j).abs() < tol {
+                let loss = loss_at(next);
+                if !loss.is_finite() {
+                    break;
+                }
+                return Ok(CoupledResult {
+                    t_j: next,
+                    loss,
+                    iterations: total,
+                });
+            }
+            if damping == 1.0 {
+                // Plain iteration exactly as before damping existed.
+                t_j = next;
+            } else {
+                t_j += damping * (next - t_j);
+            }
         }
-        t_j = next;
     }
     Err(Error::NoConvergence {
         iterations: max_iter,
@@ -325,6 +343,26 @@ mod tests {
             .unwrap();
         let exact = (ta + r * p0 * (1.0 - 25.0 * alpha)) / (1.0 - r * p0 * alpha);
         assert!((res.t_j - exact).abs() < 1e-6, "{} vs {}", res.t_j, exact);
+    }
+
+    #[test]
+    fn steeply_falling_loss_converges_with_damping() {
+        // P(T) = P0 − c·(T − T_a) with R_th·c = 3: the plain iteration multiplies the error by
+        // −3 per step and diverges, the damped one converges. Closed-form fixed point:
+        // T − T_a = R_th·P0 / (1 + R_th·c) = 2·12/(1 + 3) = 6 K.
+        let (p0, c, r, t_a) = (12.0, 1.5, 2.0, 40.0);
+        let res = solve_junction_temperature(|t| p0 - c * (t - t_a), r, t_a, 1e-9, 200).unwrap();
+        assert!((res.t_j - (t_a + 6.0)).abs() < 1e-8, "{res:?}");
+        assert!((res.loss - (p0 - c * 6.0)).abs() < 1e-8, "{res:?}");
+        // The plain iteration alone fails: one attempt of 200 steps was not enough.
+        assert!(res.iterations > 200, "{res:?}");
+        // R_th·c = 2.5: λ = 0.5 gives the error factor 1 − 0.5·3.5 = −0.75, so the damped
+        // iteration converges over many steps. ΔT = R_th·P0/(1 + R_th·c) = 2·12/3.5 K.
+        let c = 1.25;
+        let res = solve_junction_temperature(|t| p0 - c * (t - t_a), r, t_a, 1e-9, 200).unwrap();
+        let dt = r * p0 / (1.0 + r * c);
+        assert!((res.t_j - (t_a + dt)).abs() < 1e-8, "{res:?}");
+        assert!(res.iterations > 210, "{res:?}");
     }
 
     #[test]
