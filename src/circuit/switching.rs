@@ -20,20 +20,62 @@
 //! inconsistent derivative at a discontinuity, and the right limit carries the consistent
 //! capacitor currents and inductor voltages (Vlach & Singhal ch. 13); a BE start step would
 //! instead leave its first-order secant derivative as an undamped trapezoidal alternation.
+//! (Stiff off-state loops are the exception, see below: they are not held but relaxed.)
 //!
 //! **Ideal elements.** r_on = 0 is exact: the on-state is the branch equation v_a − v_b = V_F0
 //! (no 1/r_on conductance), so "r_on = 0 means ideal switch" needs no tiny substitute value.
 //! The off state keeps a finite r_off, so that no node floats and the consistent solve stays
 //! regular; its leakage V/r_off is part of the result. An ideal switch or on-diode in a loop
-//! with only voltage sources or capacitors is a short and gives [`Error::SingularMatrix`].
+//! with only voltage sources or capacitors is a short and gives [`Error::SingularMatrix`]; so
+//! does a cut set of only inductors, windings and current sources (e.g. the centre tap and
+//! output of a centre-tapped rectifier with an output inductor), whose node potentials the
+//! consistent solve, with the inductors as current sources, cannot fix (the converter
+//! templates close it with an RC snubber).
+//!
+//! **Stiff off-state loops.** An inductor or transformer winding whose current can only flow
+//! through off-state switches and diodes (a primary half winding of a push-pull while its
+//! switch and clamp block, the secondary of a flyback during the on-time, a DCM inductor while
+//! both its switch and its diode block) forms a loop with the time constant τ = L/r_off
+//! (1e-16 s for 0.1 µH and 1e9 Ω). The trapezoidal rule does not damp such a mode: its
+//! amplification (1 − h/(2τ))/(1 + h/(2τ)) tends to −1 for h ≫ τ, so any change of the
+//! quasi-static current (V/r_off, e.g. when the emf of the other windings changes) leaves an
+//! undamped alternation that the error control cannot reduce, and the run ends with
+//! [`Error::StepTooSmall`]. Such elements are detected per switch state (graph test, below)
+//! and treated as quasi-static:
+//! - their branch rows use backward Euler, which is L-stable (amplification
+//!   1/(1 + h/τ) → 0; Hairer & Wanner, *Solving ODEs II*, §IV.3), so the mode relaxes to its
+//!   quasi-static value within one step; the other rows of the step keep the trapezoidal rule
+//!   (each row discretises its own winding equation, so the rule may differ per row;
+//!   `Magnetics::stamp_matrix_rows`), and these states are left out of the error control;
+//! - at an event the consistent right limit first holds their currents (a large current in
+//!   such a loop drives v = i·r_off and so turns on the clamp or diode that takes it over);
+//!   if no diode changes, the loops are relaxed: their current becomes free and their own
+//!   di/dt zero (the limit τ → 0: a stiff inductor is a short, a stiff winding carries the
+//!   emf Σ_l L_kl·di_l/dt of the conducting windings l of its transformer). This places a
+//!   diode turn-on driven by that emf (the flyback rectifier at the switch turn-off) at the
+//!   event itself instead of a located crossing after it. The relaxed currents replace the
+//!   held ones in the state; a current that no diode takes over is dissipated at the event
+//!   (physically in the off-state resistance within a few τ).
+//!
+//! Detection: in the graph of the conducting non-inductive elements (resistors, capacitors,
+//! voltage sources, switches and diodes in the on state), an inductor or winding is stiff
+//! when its terminals lie in different components, it is the only inductive element between
+//! them (a bridge of the graph of those components and the inductive elements; an inductive
+//! element that shares a cut set with others, e.g. a secondary winding in series with an
+//! output inductor, keeps the trapezoidal rule), and the bound τ ≤ L̂·G_cut ≤
+//! [`STIFF_TIME_CONSTANT_FRACTION`]·h_max holds, with G_cut the summed off-state conductance
+//! across its cut and L̂ its inductance (for a winding the trace of its transformer's
+//! inductance matrix, an upper bound of every eigenvalue). A loop through a moderate r_off
+//! (τ resolvable by the steps) stays trapezoidal and error-controlled.
 //!
 //! **Step control.** The local truncation error (LTE) of each state x (capacitor voltage,
-//! inductor current) is estimated from divided differences of the accepted points since the
-//! last event: trapezoidal LTE = h³/12·|x‴| with x‴ = 6·f[t₀,…,t₃] (third divided
-//! difference; Hermite form f[t₀,t₀,t₁,t₂] with the exact x′₀ of the right limit on the second
-//! step after an event). The first step after an event has no x‴ estimate yet; its LTE is
-//! estimated by step doubling, 4/3·|x(two h/2 steps) − x(one h step)| (Richardson
-//! extrapolation for order 2; Hairer, Nørsett & Wanner I, §II.4). A
+//! inductor current; not the stiff off-state loops) is estimated from divided differences of
+//! the accepted points since the last event: trapezoidal LTE = h³/12·|x‴| with
+//! x‴ = 6·f[t₀,…,t₃] (third divided difference; Hermite form f[t₀,t₀,t₁,t₂] with the exact
+//! x′₀ of the right limit on the second step after an event). The first step after an event
+//! has no x‴ estimate yet; its LTE is estimated by step doubling,
+//! 4/3·|x(two h/2 steps) − x(one h step)| (Richardson extrapolation for order 2; Hairer,
+//! Nørsett & Wanner I, §II.4). A
 //! step is accepted when LTE ≤ `abs_tol + rel_tol·max|x|` (max over the run) for every state;
 //! the next step is h·min(2, max(0.2, 0.9·r^(−1/(p+1)))) with r the worst ratio and p the order.
 //! A rejected step that would need h < `h_min` returns [`Error::StepTooSmall`]. Steps cut short
@@ -45,7 +87,7 @@ use serde::{Deserialize, Serialize};
 
 use super::lu::Lu;
 use super::stamp::{alpha, beta, History, MnaSystem, StepMethod};
-use super::transformer::Magnetics;
+use super::transformer::{find, union, Magnetics};
 use super::{Circuit, ElementKind, NodeId};
 use crate::{Error, Result};
 
@@ -54,6 +96,12 @@ pub const MAX_SWITCHING_STEPS: usize = 20_000_000;
 
 /// Maximum number of retakes to locate one diode sign change inside a step.
 pub const MAX_EVENT_REFINEMENTS: usize = 6;
+
+/// Stiff off-state loops (module docs): an inductor or transformer winding whose current can
+/// only flow through off-state switches and diodes is integrated with backward Euler when the
+/// bound L·G_cut on the time constant of that loop is at most this fraction of
+/// [`SwitchingOptions::h_max`] (dimensionless).
+pub const STIFF_TIME_CONSTANT_FRACTION: f64 = 1e-3;
 
 /// Pulse-width-modulated gate signal of a [`ElementKind::Switch`] or [`ElementKind::Igbt`].
 ///
@@ -468,6 +516,9 @@ struct Engine<'c> {
     dc: bool,
     /// Transformers and isolated-winding references.
     mag: Magnetics,
+    /// Largest time constant (s) of an off-state loop that counts as stiff (0: none; module
+    /// docs).
+    tau_stiff: f64,
 }
 
 fn layout(c: &Circuit, with_caps: bool) -> (Vec<Option<usize>>, usize) {
@@ -518,6 +569,7 @@ impl<'c> Engine<'c> {
             abs_tol,
             dc,
             mag: Magnetics::new(c, &[]),
+            tau_stiff: 0.0,
         };
         (eng, state_elements)
     }
@@ -530,14 +582,61 @@ impl Engine<'_> {
     }
 
     /// Consistent solution at `t` for states `x` and switch states `on`.
-    fn consistent(&self, t: f64, x: &[f64], on: &[bool]) -> Result<Sol> {
-        let mut sys = MnaSystem::new(self.n_nodes, self.nb_c);
+    ///
+    /// With `relax`, the inductors and windings marked in it (stiff off-state loops of
+    /// `on`) are relaxed to their quasi-static state instead of holding their current (module
+    /// docs): their current is free and their own di/dt is 0, so a stiff inductor is a short
+    /// and a stiff winding k carries the voltage R_k·i_k + Σ_l L_kl·di_l/dt of the
+    /// non-stiff windings l of its transformer, whose di_l/dt are extra unknowns with the
+    /// rows v_l − R_l·i_l = Σ_m L_lm·di_m/dt (m non-stiff).
+    fn consistent(&self, t: f64, x: &[f64], on: &[bool], relax: Option<&[bool]>) -> Result<Sol> {
+        let is_relaxed = |j: usize| relax.is_some_and(|r| r[j]);
+        // Extra unknown di_l/dt per non-stiff winding of a transformer with a stiff winding.
+        let mut extra: Vec<Option<usize>> = vec![None; self.c.elements.len()];
+        let mut n_extra = 0;
+        if relax.is_some() {
+            for g in &self.mag.groups {
+                if g.elements.iter().any(|&e| is_relaxed(e)) {
+                    for &e in g.elements.iter().filter(|&&e| !is_relaxed(e)) {
+                        extra[e] = Some(self.nb_c + n_extra);
+                        n_extra += 1;
+                    }
+                }
+            }
+        }
+        let mut sys = MnaSystem::new(self.n_nodes, self.nb_c + n_extra);
         for (j, e) in self.c.elements.iter().enumerate() {
             if self.dc {
                 e.stamp_dc_switched(&mut sys, self.map_c[j], t, on[j]);
+            } else if let (true, Some(br)) = (is_relaxed(j), self.map_c[j]) {
+                // Free current, v_a − v_b − R·i − (coupling below) = 0.
+                let r = e.winding_r_i0().map_or(0.0, |(r, _)| r);
+                sys.resistive_branch(br, e.a, e.b, r);
             } else {
                 let s = self.state_of[j].map_or(0.0, |k| x[k]);
                 e.stamp_consistent(&mut sys, self.map_c[j], t, s, on[j]);
+            }
+        }
+        for g in &self.mag.groups {
+            for (k, &ek) in g.elements.iter().enumerate() {
+                // Row of winding k: its branch row (stiff) or its extra row (non-stiff).
+                let row = match (extra[ek], self.map_c[ek]) {
+                    (Some(d), _) => {
+                        let e = &self.c.elements[ek];
+                        sys.voltage_row(d, e.a, e.b);
+                        let r = e.winding_r_i0().map_or(0.0, |(r, _)| r);
+                        let i = self.state_of[ek].map_or(0.0, |s| x[s]);
+                        sys.branch_rhs(d, r * i);
+                        d
+                    }
+                    (None, Some(br)) if is_relaxed(ek) => br,
+                    _ => continue,
+                };
+                for (l, &el) in g.elements.iter().enumerate() {
+                    if let Some(d) = extra[el] {
+                        sys.add_branch_entry(row, d, -g.l(k, l));
+                    }
+                }
             }
         }
         self.mag.stamp_refs(&mut sys);
@@ -558,38 +657,140 @@ impl Engine<'_> {
         Ok(sol)
     }
 
-    /// Settles the diode and IGBT states at `t` (module docs). With `reset` all diodes and
-    /// IGBTs start off. An IGBT may only turn on while its gate is high.
-    fn settle(&self, t: f64, x: &[f64], on: &mut [bool], reset: bool) -> Result<Sol> {
+    /// The diode or IGBT whose state contradicts `sol` the most (the most negative on-state
+    /// current, else the largest forward voltage of an off element whose gate allows it),
+    /// beyond the hysteresis `abs_tol`; `None` when all are consistent.
+    fn violating(&self, t: f64, sol: &Sol, on: &[bool], diodes: &[usize]) -> Option<usize> {
+        let (mut off_j, mut off_i) = (None, -self.abs_tol);
+        let (mut on_j, mut on_v) = (None, self.abs_tol);
+        for &j in diodes {
+            let v_f0 = self.forward_drop(j).unwrap_or(0.0);
+            if on[j] && sol.i[j] < off_i {
+                (off_j, off_i) = (Some(j), sol.i[j]);
+            }
+            let over = self.ev(sol, j) - v_f0;
+            if !on[j] && over > on_v && self.gate_allows(t, j) {
+                (on_j, on_v) = (Some(j), over);
+            }
+        }
+        off_j.or(on_j)
+    }
+
+    /// Settles the diode and IGBT states at `t` (module docs) from the states `x`. With
+    /// `reset` all diodes and IGBTs start off. An IGBT may only turn on while its gate is
+    /// high. Each round first holds every state (a current in a stiff loop drives its
+    /// off-state voltage v = i·r_off and so turns on the diode that takes it over), then, if
+    /// no diode or IGBT changes, relaxes the stiff off-state loops (whose emf may turn a
+    /// diode on). Returns the solution and the states with the relaxed currents of the stiff
+    /// loops.
+    fn settle(&self, t: f64, x: &[f64], on: &mut [bool], reset: bool) -> Result<(Sol, Vec<f64>)> {
         let diodes: Vec<usize> = (0..on.len())
             .filter(|&j| self.forward_drop(j).is_some())
             .collect();
         if reset {
             diodes.iter().for_each(|&j| on[j] = false);
         }
+        let mut x = x.to_vec();
         let max_iter = 4 * diodes.len() + 4;
         for _ in 0..max_iter {
-            let sol = self.consistent(t, x, on)?;
-            let (mut off_j, mut off_i) = (None, -self.abs_tol);
-            let (mut on_j, mut on_v) = (None, self.abs_tol);
-            for &j in &diodes {
-                let v_f0 = self.forward_drop(j).unwrap_or(0.0);
-                if on[j] && sol.i[j] < off_i {
-                    (off_j, off_i) = (Some(j), sol.i[j]);
-                }
-                let over = self.ev(&sol, j) - v_f0;
-                if !on[j] && over > on_v && self.gate_allows(t, j) {
-                    (on_j, on_v) = (Some(j), over);
+            let sol = self.consistent(t, &x, on, None)?;
+            if let Some(j) = self.violating(t, &sol, on, &diodes) {
+                on[j] = !on[j];
+                continue;
+            }
+            let stiff = self.stiff_elements(on);
+            if !stiff.iter().any(|&s| s) {
+                return Ok((sol, x));
+            }
+            let sol = self.consistent(t, &x, on, Some(&stiff))?;
+            for (j, s) in self.state_of.iter().enumerate() {
+                if let (true, Some(k)) = (stiff[j], s) {
+                    x[*k] = sol.i[j];
                 }
             }
-            match off_j.or(on_j) {
+            match self.violating(t, &sol, on, &diodes) {
                 Some(j) => on[j] = !on[j],
-                None => return Ok(sol),
+                None => return Ok((sol, x)),
             }
         }
         Err(Error::NoConvergence {
             iterations: max_iter,
         })
+    }
+
+    /// The inductors and transformer windings that are stiff off-state loops in the switch
+    /// states `on` (true per element; module docs, "Stiff off-state loops").
+    fn stiff_elements(&self, on: &[bool]) -> Vec<bool> {
+        let c = self.c;
+        let mut stiff = vec![false; c.elements.len()];
+        if self.tau_stiff <= 0.0 {
+            return stiff;
+        }
+        let inductive = |k: &ElementKind| {
+            matches!(
+                k,
+                ElementKind::Inductor { .. }
+                    | ElementKind::Transformer { .. }
+                    | ElementKind::Winding { .. }
+            )
+        };
+        // Components of the conducting non-inductive elements.
+        let mut comp: Vec<usize> = (0..=self.n_nodes).collect();
+        for (j, e) in c.elements.iter().enumerate() {
+            let conducts = match e.kind {
+                ElementKind::Resistor { .. }
+                | ElementKind::Capacitor { .. }
+                | ElementKind::VoltageSource(_) => true,
+                _ => e.is_switched() && on[j],
+            };
+            if conducts {
+                union(&mut comp, e.a.0, e.b.0);
+            }
+        }
+        let roots: Vec<usize> = (0..=self.n_nodes).map(|n| find(&mut comp, n)).collect();
+        for (j, e) in c.elements.iter().enumerate() {
+            if !inductive(&e.kind) || roots[e.a.0] == roots[e.b.0] {
+                continue;
+            }
+            // Bridge test: the other inductive elements do not join its terminals.
+            let mut side = roots.clone();
+            for (k, o) in c.elements.iter().enumerate() {
+                if k != j && inductive(&o.kind) {
+                    union(&mut side, o.a.0, o.b.0);
+                }
+            }
+            let ra = find(&mut side, e.a.0);
+            if ra == find(&mut side, e.b.0) {
+                continue;
+            }
+            // Conductance of the off-state elements across the cut.
+            let mut g_cut = 0.0;
+            for (k, o) in c.elements.iter().enumerate() {
+                let r_off = match o.kind {
+                    ElementKind::Switch { r_off, .. }
+                    | ElementKind::Diode { r_off, .. }
+                    | ElementKind::Igbt { r_off, .. } => r_off,
+                    _ => continue,
+                };
+                if !on[k] && (find(&mut side, o.a.0) == ra) != (find(&mut side, o.b.0) == ra) {
+                    g_cut += 1.0 / r_off;
+                }
+            }
+            // Upper bound of the loop inductance: L, or the trace of the transformer's
+            // inductance matrix.
+            let l = match e.kind {
+                ElementKind::Inductor { l, .. } => l,
+                _ => match self.mag.winding_of[j] {
+                    Some((g, _)) => {
+                        let grp = &self.mag.groups[g];
+                        (0..grp.n.len()).map(|k| grp.l(k, k)).sum()
+                    }
+                    None => continue,
+                },
+            };
+            stiff[j] = g_cut > 0.0 && l * g_cut <= self.tau_stiff;
+        }
+        stiff
     }
 
     /// Forward drop (V) of a sign-switched element: `v_f0` of a diode, `v_ce0` of an IGBT;
@@ -797,7 +998,7 @@ impl Circuit {
         let (eng, state_elements) = Engine::new(self, abs_tol, true);
         let mut on = vec![false; self.elements.len()];
         eng.set_gates(t, &mut on);
-        let sol = eng.settle(t, &[], &mut on, true)?;
+        let (sol, _) = eng.settle(t, &[], &mut on, true)?;
         let x: Vec<f64> = state_elements
             .iter()
             .map(|&j| match self.elements[j].kind {
@@ -827,7 +1028,8 @@ impl Circuit {
         self.validate()?;
         opts.validate()?;
         let ne = self.elements.len();
-        let (eng, state_elements) = Engine::new(self, opts.abs_tol, false);
+        let (mut eng, state_elements) = Engine::new(self, opts.abs_tol, false);
+        eng.tau_stiff = STIFF_TIME_CONSTANT_FRACTION * opts.h_max;
         let ns = state_elements.len();
         let mut x: Vec<f64> = match x0 {
             Some(x0) if x0.len() == ns && x0.iter().all(|v| v.is_finite()) => x0.to_vec(),
@@ -845,7 +1047,8 @@ impl Circuit {
         let mut t = opts.t_start;
         let mut on = vec![false; ne];
         eng.set_gates(t, &mut on);
-        let mut sol = eng.settle(t, &x, &mut on, true)?;
+        let mut sol;
+        (sol, x) = eng.settle(t, &x, &mut on, true)?;
         let mut res = SwitchingResult {
             times: Vec::new(),
             node_voltages: vec![Vec::new(); eng.n_nodes],
@@ -916,6 +1119,8 @@ impl Circuit {
         // Diodes/IGBTs flipped at the step start since the last accepted step.
         let mut flipped_at_t: Vec<usize> = Vec::new();
         let mut sys = MnaSystem::new(eng.n_nodes, eng.nb);
+        // Stiff off-state loops of the switch states `stiff_on` (recomputed when they change).
+        let (mut stiff_on, mut stiff) = (on.clone(), eng.stiff_elements(&on));
         while t < opts.t_stop {
             if res.steps_accepted + res.steps_rejected >= MAX_SWITCHING_STEPS {
                 return Err(Error::InvalidParameter(format!(
@@ -934,7 +1139,11 @@ impl Circuit {
             }
             let ht = t1 - t;
 
-            let (new, x1, y1) = eng.step(&mut sys, &mut lu_cache, t1, ht, &hist, &on)?;
+            if stiff_on != on {
+                stiff = eng.stiff_elements(&on);
+                stiff_on.clone_from(&on);
+            }
+            let (new, x1, y1) = eng.step(&mut sys, &mut lu_cache, t1, ht, &hist, &on, &stiff)?;
             // First step after an event: no x‴ estimate from the segment yet; estimate the
             // LTE by step doubling (two half steps, Richardson: LTE ≈ 4/3·|x_h/2 − x_h| for a
             // second-order method).
@@ -942,14 +1151,17 @@ impl Circuit {
                 // Both half steps use the same length hh (one factorisation for the pair).
                 let hh = 0.5 * ht;
                 let tm = t + hh;
-                let (_, xm, ym) = eng.step(&mut sys, &mut lu_half, tm, hh, &hist, &on)?;
+                let (_, xm, ym) = eng.step(&mut sys, &mut lu_half, tm, hh, &hist, &on, &stiff)?;
                 let hm: Vec<History> = xm
                     .iter()
                     .zip(&ym)
                     .zip(&hist)
                     .map(|((&x, &y), h0)| History { x, x_prev: h0.x, y })
                     .collect();
-                Some(eng.step(&mut sys, &mut lu_half, t1, hh, &hm, &on)?.1)
+                Some(
+                    eng.step(&mut sys, &mut lu_half, t1, hh, &hm, &on, &stiff)?
+                        .1,
+                )
             } else {
                 None
             };
@@ -957,6 +1169,10 @@ impl Circuit {
             // Local truncation error.
             let mut r: f64 = 0.0;
             for k in 0..ns {
+                if stiff[state_elements[k]] {
+                    // Quasi-static (backward Euler, module docs): no error control.
+                    continue;
+                }
                 let s = &seg[k];
                 let lte = if let Some(xh) = &x_half {
                     (xh[k] - x1[k]).abs() * 4.0 / 3.0
@@ -1027,8 +1243,10 @@ impl Circuit {
                     for &k in &group {
                         on[k] = !on[k];
                     }
-                    sol = eng.settle(t, &x, &mut on, false)?;
+                    let x_new;
+                    (sol, x_new) = eng.settle(t, &x, &mut on, false)?;
                     if on != before_on {
+                        x = x_new;
                         push_events(&mut res, &eng, t, &before, &before_on, &sol, &on, opts);
                         record(&mut res, t, &sol, &on);
                         restart(&sol, &x, t, &mut hist, &mut seg, &mut d0);
@@ -1114,8 +1332,10 @@ impl Circuit {
                 for j in flips {
                     on[j] = !on[j];
                 }
-                sol = eng.settle(t, &x, &mut on, gate_event)?;
+                let x_new;
+                (sol, x_new) = eng.settle(t, &x, &mut on, gate_event)?;
                 if on != before_on {
+                    x = x_new;
                     push_events(&mut res, &eng, t, &before, &before_on, &sol, &on, opts);
                     record(&mut res, t, &sol, &on);
                     restart(&sol, &x, t, &mut hist, &mut seg, &mut d0);
@@ -1130,9 +1350,12 @@ impl Circuit {
 }
 
 impl Engine<'_> {
-    /// One trapezoidal step to `t1` (s) of length `ht` (s) from the histories `hist` with
-    /// switch states `on`. Returns the solution and the new states x and y = k·dx/dt. The LU
-    /// factors are cached per (step, states).
+    /// One step to `t1` (s) of length `ht` (s) from the histories `hist` with switch states
+    /// `on`: trapezoidal, backward Euler for the elements marked in `stiff` (stiff off-state
+    /// loops of `on`, module docs). Returns the solution and the new states x and
+    /// y = k·dx/dt. The LU factors are cached per (step, states); `stiff` is a function of
+    /// `on`.
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &self,
         sys: &mut MnaSystem,
@@ -1141,26 +1364,34 @@ impl Engine<'_> {
         ht: f64,
         hist: &[History],
         on: &[bool],
+        stiff: &[bool],
     ) -> Result<(Sol, Vec<f64>, Vec<f64>)> {
         let method = StepMethod::Trapezoidal;
+        let method_of = |j: usize| {
+            if stiff[j] {
+                StepMethod::BackwardEuler
+            } else {
+                method
+            }
+        };
         let (ne, ns) = (self.c.elements.len(), hist.len());
         let key: LuKey = (method, ht.to_bits(), on.to_vec());
         if lu_cache.as_ref().map(|(k, _)| k) != Some(&key) {
             sys.a.iter_mut().for_each(|v| *v = 0.0);
             for (j, e) in self.c.elements.iter().enumerate() {
-                e.stamp_transient(sys, self.map[j], ht, method);
+                e.stamp_transient(sys, self.map[j], ht, method_of(j));
                 if let Some(br) = self.map[j].filter(|_| e.is_switched()) {
                     e.stamp_switched(sys, br, on[j]);
                 }
             }
-            self.mag.stamp_matrix(sys, &self.map, ht, method);
+            self.mag.stamp_matrix_rows(sys, &self.map, ht, method_of);
             *lu_cache = Some((key, Lu::factor(sys.a.clone(), sys.dim)?));
         }
         sys.b.iter_mut().for_each(|v| *v = 0.0);
         let none = History::default();
         for (j, e) in self.c.elements.iter().enumerate() {
             let hs = self.state_of[j].map_or(&none, |k| &hist[k]);
-            e.stamp_rhs(sys, self.map[j], t1, ht, method, hs);
+            e.stamp_rhs(sys, self.map[j], t1, ht, method_of(j), hs);
             // Right-hand side of an on-diode or IGBT: v_f0 / v_ce0 (stamp_switched, matrix
             // done above).
             if let (Some(br), Some(v_f0)) = (self.map[j], self.forward_drop(j)) {
@@ -1171,7 +1402,7 @@ impl Engine<'_> {
             }
         }
         self.mag
-            .stamp_rhs(sys, &self.map, ht, method, |j| match self.state_of[j] {
+            .stamp_rhs_rows(sys, &self.map, ht, method_of, |j| match self.state_of[j] {
                 Some(k) => &hist[k],
                 None => &none,
             });

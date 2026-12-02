@@ -293,10 +293,16 @@ fn dcm_diode_turn_off_is_located_inside_the_step() {
         assert_eq!(off.len(), 3);
         // First period starts at exactly i_L = 0: linear current, the interpolation is exact.
         assert_close(off[0], want, 1e-9, 0.0);
-        // Later periods start from the off-state equilibrium i_L ≈ (48 − 2·12)/R_off = 24 µA
-        // (divider of the two R_off), shifting t_off by ≈ 24 µA·L/36 V ≈ 7e-12 s (rel 1e-6).
+        // Later periods start from the off-state equilibrium of the idle interval: v_L = 0,
+        // so v_sw = 12 V and i_L = (48 − 12)/R_off − 12/R_off = 24 µA (the switch feeds the
+        // node, the reverse-biased diode drains it), which shifts t_off by
+        // 24 µA·L/(12 V + V_F0) (2e-11 s for V_F0 = 0). The idle inductor is a stiff
+        // off-state loop (τ = L/(R_off/2) = 2e-11 s ≪ h_max), so the engine must reach this
+        // equilibrium (backward Euler, module docs of `switching`) and not alternate around
+        // it (trapezoidal rule).
+        let want_later = want + 24.0 / R_OFF * l / (v_o + v_f0);
         for t_off in &off[1..] {
-            assert_close(*t_off, want, 1e-6, 0.0);
+            assert_close(*t_off, want_later, 1e-9, 0.0);
         }
         assert_eq!(res.late_events, 0);
     }
