@@ -7,7 +7,9 @@
 //! - [`HalfBridgeTemplate`]: DC-DC half bridge with split DC link, R-L(-EMF) load to the
 //!   midpoint;
 //! - [`B6Template`]: three-phase B6 inverter with sine PWM and R-L load per phase.
-//! - [`BoostTemplate`], [`DabTemplate`], [`FullBridgeTemplate`], [`FlybackTemplate`],
+//! - [`FullBridgeTemplate`]: isolated phase-shifted full bridge with diode (or ideal-diode
+//!   synchronous) rectifier, output LC and current-sink load;
+//! - [`BoostTemplate`], [`DabTemplate`], [`FlybackTemplate`],
 //!   [`PushPullTemplate`], [`CllcTemplate`], [`BidirectionalCllTemplate`]: the v2.3.0
 //!   topologies, stubs so far ([`Error::Unsupported`]) until their tasks V23-CORE-02 … 06.
 //!
@@ -40,7 +42,9 @@ pub use buck::{BuckLoad, BuckTemplate};
 pub use cllc::CllcTemplate;
 pub use dab::DabTemplate;
 pub use flyback::FlybackTemplate;
-pub use full_bridge::FullBridgeTemplate;
+pub use full_bridge::{
+    FullBridgeTemplate, FULL_BRIDGE_L_M_FACTOR, FULL_BRIDGE_SNUBBER_RING, FULL_BRIDGE_V_RIPPLE,
+};
 pub use half_bridge::HalfBridgeTemplate;
 pub use push_pull::PushPullTemplate;
 
@@ -216,7 +220,7 @@ pub enum PeriodicTemplate {
     Boost(BoostTemplate),
     /// Dab template (stub, V23-CORE-03).
     Dab(DabTemplate),
-    /// FullBridge template (stub, V23-CORE-04).
+    /// Phase-shifted full bridge, period 1/f_sw, eight devices.
     FullBridge(FullBridgeTemplate),
     /// Flyback template (stub, V23-CORE-05).
     Flyback(FlybackTemplate),
