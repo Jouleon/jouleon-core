@@ -39,7 +39,7 @@ pub use boost::BoostTemplate;
 pub use buck::{BuckLoad, BuckTemplate};
 pub use cllc::CllcTemplate;
 pub use dab::DabTemplate;
-pub use flyback::FlybackTemplate;
+pub use flyback::{FlybackTemplate, FLYBACK_SECONDARY_LEAKAGE_SHARE};
 pub use full_bridge::FullBridgeTemplate;
 pub use half_bridge::HalfBridgeTemplate;
 pub use push_pull::PushPullTemplate;
@@ -218,9 +218,10 @@ pub enum PeriodicTemplate {
     Dab(DabTemplate),
     /// FullBridge template (stub, V23-CORE-04).
     FullBridge(FullBridgeTemplate),
-    /// Flyback template (stub, V23-CORE-05).
+    /// Flyback converter in CCM (V23-CORE-05), period 1/f_sw.
     Flyback(FlybackTemplate),
-    /// PushPull template (stub, V23-CORE-05).
+    /// Push-pull template: not available in modes 2/3 yet ([`Error::Unsupported`],
+    /// [`PushPullTemplate`]).
     PushPull(PushPullTemplate),
     /// Cllc template (stub, V23-CORE-06).
     Cllc(CllcTemplate),
