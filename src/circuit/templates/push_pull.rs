@@ -1,7 +1,15 @@
 //! Push-pull converter template (simulation modes 2 and 3).
 //!
-//! **Stub** (V23-INT-01): the type exists so that `PeriodicTemplate` and the project
-//! mapping compile; the circuit follows in V23-CORE-05 (#237).
+//! **Not available yet.** V23-CORE-05 (#237) implemented the mode-1 model
+//! ([`crate::topology::push_pull`]) but not this circuit: with the multi-winding transformer
+//! element (leakage on every winding), each primary half winding lies in a loop of off-state
+//! elements (its switch and clamp, r_off = 1e9 Ω) while the other half conducts. The
+//! switching of the other half excites that stiff loop (time constant L_σ/r_off ≈ 1e-17 s),
+//! and the finite-difference monodromy of the shooting method perturbs its current; the
+//! trapezoidal engine then fails with `StepTooSmall` (or the snubbed variants with a singular
+//! consistent solve). The circuit needs an engine extension (L-stable damping of stiff
+//! off-state loops, or states excluded from the perturbation); until then
+//! [`PushPullTemplate::validate`] returns [`Error::Unsupported`].
 
 use serde::{Deserialize, Serialize};
 
@@ -10,8 +18,8 @@ use crate::topology::PushPullOperatingPoint;
 use crate::{Error, Result};
 
 /// Mode-2/3 circuit of the push-pull converter: two primary switches on a centre-tapped
-/// primary, centre-tapped secondary with two rectifiers, output LC filter. Not implemented
-/// yet (V23-CORE-05): [`Self::validate`] and the build return [`Error::Unsupported`].
+/// primary, centre-tapped secondary with two rectifiers, output LC filter. Not available yet
+/// (module docs): [`Self::validate`] and the build return [`Error::Unsupported`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PushPullTemplate {
     /// Mode-1 operating point the circuit is built for (SI units).
@@ -42,7 +50,7 @@ impl PushPullTemplate {
     ///
     /// # Errors
     ///
-    /// Always [`Error::Unsupported`] until V23-CORE-05 implements the template.
+    /// Always [`Error::Unsupported`] (module docs).
     pub fn validate(&self) -> Result<()> {
         Err(unsupported())
     }
@@ -54,5 +62,9 @@ impl PushPullTemplate {
 }
 
 fn unsupported() -> Error {
-    Error::Unsupported("mode-2/3 template of the push-pull converter (V23-CORE-05)".into())
+    Error::Unsupported(
+        "push-pull converter in the switching / shooting modes (the transformer circuit needs \
+         an engine extension for stiff off-state winding loops); use the analytic mode"
+            .into(),
+    )
 }
