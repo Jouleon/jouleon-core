@@ -1,7 +1,8 @@
 //! Periodic steady state (PSS) of switched circuits: brute-force period integration and Newton
 //! shooting (simulation mode 3).
 //!
-//! The state x is the vector of capacitor voltages (V) and inductor currents (A) in the order of
+//! The state x is the vector of capacitor voltages (V) and inductor and transformer winding
+//! currents (A, the flux state of a transformer) in the order of
 //! [`SwitchingResult::state_elements`]. One period integration Φ(x₀) = x(T; x₀) is a
 //! [`Circuit::switching_transient`] run over [0, T] from x₀. The circuit must be T-periodic
 //! (every gate signal and source repeats with period T, counted from t = 0). The periodic
@@ -384,15 +385,12 @@ pub fn periodic_steady_state_observed(
     }
 }
 
-/// `v0`/`i0` of the capacitors and inductors in element order.
+/// `v0`/`i0` of the capacitors, inductors and transformer windings in element order.
 fn initial_state(c: &Circuit) -> Vec<f64> {
     c.elements
         .iter()
-        .filter_map(|e| match e.kind {
-            ElementKind::Capacitor { v0, .. } => Some(v0),
-            ElementKind::Inductor { i0, .. } => Some(i0),
-            _ => None,
-        })
+        .filter(|e| e.is_state())
+        .filter_map(|e| e.initial_state())
         .collect()
 }
 

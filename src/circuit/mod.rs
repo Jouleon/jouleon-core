@@ -8,8 +8,8 @@
 //!
 //! **MNA formulation** (Ho, Ruehli, Brennan, "The modified nodal approach to network analysis",
 //! IEEE Trans. Circuits Syst. 22(6), 1975): the unknowns are the node voltages (V, ground
-//! excluded) followed by one branch current (A) per voltage source and per inductor, in element
-//! order. Reactive elements become companion models per step (Vlach & Singhal, *Computer Methods
+//! excluded) followed by one branch current (A) per voltage source, inductor and transformer
+//! winding, in element order. Reactive elements become companion models per step (Vlach & Singhal, *Computer Methods
 //! for Circuit Analysis and Design*, 2nd ed., ch. 13).
 //!
 //! **Assembly is separated from solving.** Each element stamps itself (`stamp_dc`,
@@ -34,6 +34,11 @@
 //!   operating point as start state; [`waveform`] holds the pure post-processing (ringdown
 //!   measure, min/max decimation) that every interface uses.
 //!
+//! - [`ElementKind::Transformer`] with [`ElementKind::Winding`]s (module [`transformer`]):
+//!   a multi-winding transformer (2 to [`MAX_WINDINGS`] windings) with magnetizing
+//!   inductance, leakage and resistance per winding, stamped through its inductance matrix;
+//!   [`transformer_losses`] gives the copper and core losses from switching waveforms.
+//!
 //! **Extending the element set.** [`ElementKind`] is a `#[non_exhaustive]` enum: a new element
 //! kind (ideal switch, diode with state changes) is a new variant plus its arms in the three
 //! stamp functions of `stamp.rs`. Elements whose stamp depends on a discrete state will add that
@@ -53,6 +58,7 @@ mod shooting;
 mod stamp;
 mod switching;
 pub mod templates;
+pub mod transformer;
 pub mod waveform;
 
 use serde::{Deserialize, Serialize};
@@ -72,6 +78,10 @@ pub use shooting::{
 pub use switching::{
     Control, Progress, Pwm, SineModulation, SwitchingEvent, SwitchingOptions, SwitchingResult,
     MAX_EVENT_REFINEMENTS, MAX_SWITCHING_STEPS,
+};
+pub use transformer::{
+    transformer_losses, TransformerCore, TransformerLosses, TransformerWinding,
+    TransformerWindingLoss, MAX_WINDINGS,
 };
 pub use waveform::Waveform;
 
@@ -130,6 +140,49 @@ pub enum ElementKind {
         /// Gate signal.
         gate: Pwm,
     },
+    /// Winding 1 of a multi-winding transformer, from its dotted terminal `a` to `b`, which
+    /// also carries the magnetizing inductance and the optional core data. Windings 2 … 4
+    /// are [`ElementKind::Winding`] elements that name this element (module `transformer`).
+    ///
+    /// Model (per winding k, current i_k from `a` through the winding to `b`, i.e. into the
+    /// dot): v_k = R_k·i_k + L_σk·di_k/dt + (N_k/N_1)·L_m·di_m/dt with the magnetizing
+    /// current referred to winding 1 i_m = Σ_j (N_j/N_1)·i_j; i.e. the inductance matrix
+    /// L_kj = L_m·n_k·n_j + δ_kj·L_σk, n_k = N_k/N_1 (ideal coupling of the magnetizing
+    /// inductances, k = 1, plus explicit leakage). Only [`Circuit::transient`],
+    /// [`Circuit::transient_coupled`], [`Circuit::switching_transient`] and the analyses
+    /// built on them simulate it; [`Circuit::dc_operating_point`] sees R_1 (a short for
+    /// R_1 = 0).
+    Transformer {
+        /// Turns N_1 of winding 1 (finite, > 0). Only the ratios N_k/N_1 enter the circuit;
+        /// N_1 sets the flux density B = L_m·i_m/(N_1·A_e) of the core loss.
+        turns: f64,
+        /// Magnetizing inductance L_m referred to winding 1, in H (finite, > 0).
+        l_m: f64,
+        /// Winding resistance R_1 in Ω (finite, ≥ 0).
+        r: f64,
+        /// Leakage inductance L_σ1 in H (finite, > 0).
+        l_leak: f64,
+        /// Winding current i_1 (A, a → b) at t = 0 for [`InitialCondition::Elements`].
+        i0: f64,
+        /// Core data for the core loss (iGSE of the magnetizing flux), `None` for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        core: Option<TransformerCore>,
+    },
+    /// Winding k ≥ 2 of the transformer element called `transformer`
+    /// ([`ElementKind::Transformer`]), from its dotted terminal `a` to `b`; the element must
+    /// come after its transformer element, at most three windings per transformer.
+    Winding {
+        /// Name of the [`ElementKind::Transformer`] element (winding 1) of this winding.
+        transformer: String,
+        /// Turns N_k (finite, > 0).
+        turns: f64,
+        /// Winding resistance R_k in Ω (finite, ≥ 0).
+        r: f64,
+        /// Leakage inductance L_σk in H (finite, > 0).
+        l_leak: f64,
+        /// Winding current i_k (A, a → b) at t = 0 for [`InitialCondition::Elements`].
+        i0: f64,
+    },
 }
 
 /// A two-terminal circuit element between nodes `a` and `b`.
@@ -146,12 +199,53 @@ pub struct Element {
 }
 
 impl Element {
-    /// True if the element has an MNA branch-current unknown (voltage sources, inductors).
+    /// True if the element has an MNA branch-current unknown (voltage sources, inductors,
+    /// transformer windings).
     pub fn has_branch_current(&self) -> bool {
         matches!(
             self.kind,
-            ElementKind::VoltageSource(_) | ElementKind::Inductor { .. }
+            ElementKind::VoltageSource(_)
+                | ElementKind::Inductor { .. }
+                | ElementKind::Transformer { .. }
+                | ElementKind::Winding { .. }
         )
+    }
+
+    /// True for the windings of a transformer ([`ElementKind::Transformer`] and
+    /// [`ElementKind::Winding`]).
+    pub fn is_winding(&self) -> bool {
+        matches!(
+            self.kind,
+            ElementKind::Transformer { .. } | ElementKind::Winding { .. }
+        )
+    }
+
+    /// Winding resistance R_k (Ω) and initial current i0 (A) of a transformer winding.
+    pub(crate) fn winding_r_i0(&self) -> Option<(f64, f64)> {
+        match &self.kind {
+            ElementKind::Transformer { r, i0, .. } | ElementKind::Winding { r, i0, .. } => {
+                Some((*r, *i0))
+            }
+            _ => None,
+        }
+    }
+
+    /// True for the reactive state elements: capacitors, inductors, transformer windings.
+    pub(crate) fn is_state(&self) -> bool {
+        matches!(
+            self.kind,
+            ElementKind::Capacitor { .. } | ElementKind::Inductor { .. }
+        ) || self.is_winding()
+    }
+
+    /// Initial state of a state element: `v0` (V) of a capacitor, `i0` (A) of an inductor
+    /// or winding.
+    pub(crate) fn initial_state(&self) -> Option<f64> {
+        match &self.kind {
+            ElementKind::Capacitor { v0, .. } => Some(*v0),
+            ElementKind::Inductor { i0, .. } => Some(*i0),
+            _ => self.winding_r_i0().map(|(_, i0)| i0),
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -202,6 +296,37 @@ impl Element {
                 }
                 gate.validate(name)
             }
+            ElementKind::Transformer {
+                turns,
+                l_m,
+                r,
+                l_leak,
+                i0,
+                core,
+            } => {
+                check("turns", *turns, true, "(dimensionless)")?;
+                check("l_m", *l_m, true, "H")?;
+                check_winding(name, *r, *l_leak, *i0)?;
+                match core {
+                    Some(core) => core.validate(name),
+                    None => Ok(()),
+                }
+            }
+            ElementKind::Winding {
+                transformer,
+                turns,
+                r,
+                l_leak,
+                i0,
+            } => {
+                if transformer.is_empty() {
+                    return Err(Error::InvalidParameter(format!(
+                        "{name}.transformer must name a transformer element"
+                    )));
+                }
+                check("turns", *turns, true, "(dimensionless)")?;
+                check_winding(name, *r, *l_leak, *i0)
+            }
         }
     }
 
@@ -220,6 +345,27 @@ impl Element {
             _ => None,
         }
     }
+}
+
+/// Winding resistance `r` (Ω, finite, ≥ 0), leakage `l_leak` (H, finite, > 0), `i0` (A, finite).
+fn check_winding(name: &str, r: f64, l_leak: f64, i0: f64) -> Result<()> {
+    if !(r.is_finite() && r >= 0.0) {
+        return Err(Error::InvalidParameter(format!(
+            "{name}.r must be finite and >= 0 Ω"
+        )));
+    }
+    if !(l_leak.is_finite() && l_leak > 0.0) {
+        return Err(Error::InvalidParameter(format!(
+            "{name}.l_leak must be finite and > 0 H (an ideal transformer needs a small \
+             leakage inductance)"
+        )));
+    }
+    if !i0.is_finite() {
+        return Err(Error::InvalidParameter(format!(
+            "{name}.i0 must be finite A"
+        )));
+    }
+    Ok(())
 }
 
 /// `r_on` (Ω) finite and ≥ 0, `r_off` (Ω) finite and > `r_on`.
@@ -400,6 +546,53 @@ impl Circuit {
         self.diode(&d, emitter, collector, diode_r_on, r_off, diode_v_f0)
     }
 
+    /// Adds a transformer `name` with magnetizing inductance `l_m` (H, referred to winding 1)
+    /// and 2 to [`MAX_WINDINGS`] `windings` (terminals, turns, resistance, leakage, initial
+    /// current; terminal `a` is the dotted end), plus optional `core` data for the core loss.
+    /// Winding 1 becomes the [`ElementKind::Transformer`] element `name`, winding k ≥ 2 the
+    /// [`ElementKind::Winding`] element `"{name}.{k}"` (e.g. `T1.2`). A centre-tapped winding
+    /// is two windings that share the tap node. The count and the parameters are checked by
+    /// [`Circuit::validate`] (and every analysis), not here.
+    pub fn transformer(
+        &mut self,
+        name: &str,
+        l_m: f64,
+        windings: &[TransformerWinding],
+        core: Option<TransformerCore>,
+    ) -> &mut Self {
+        for (k, w) in windings.iter().enumerate() {
+            if k == 0 {
+                self.add(
+                    name,
+                    w.a,
+                    w.b,
+                    ElementKind::Transformer {
+                        turns: w.turns,
+                        l_m,
+                        r: w.r,
+                        l_leak: w.l_leak,
+                        i0: w.i0,
+                        core: core.clone(),
+                    },
+                );
+            } else {
+                self.add(
+                    &format!("{name}.{}", k + 1),
+                    w.a,
+                    w.b,
+                    ElementKind::Winding {
+                        transformer: name.to_string(),
+                        turns: w.turns,
+                        r: w.r,
+                        l_leak: w.l_leak,
+                        i0: w.i0,
+                    },
+                );
+            }
+        }
+        self
+    }
+
     /// Checks names (unique, non-empty), node references, distinct terminals and element
     /// parameters. Errors are [`Error::InvalidParameter`] naming the parameter and its range.
     pub fn validate(&self) -> Result<()> {
@@ -428,6 +621,6 @@ impl Circuit {
             }
             e.validate()?;
         }
-        Ok(())
+        transformer::validate_groups(self)
     }
 }
