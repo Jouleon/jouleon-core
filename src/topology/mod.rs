@@ -5,11 +5,11 @@
 //! layout.
 //! New topologies are added as sibling files and re-exported the same way.
 //!
-//! The topologies of v2.3.0 are implemented step by step ([`boost`]: V23-CORE-02, [`dab`]
-//! with single phase shift: V23-CORE-03, [`full_bridge`]: V23-CORE-04, [`flyback`] and
-//! [`push_pull`]: V23-CORE-05); the others ([`cllc`], [`bidirectional_cll`]) are stubs so far:
-//! their operating points are the project file contract (format v11) and their loss functions
-//! return [`Error::Unsupported`] until the topology task V23-CORE-06 implements them.
+//! All topologies of v2.3.0 are implemented ([`boost`]: V23-CORE-02, [`dab`] with single
+//! phase shift: V23-CORE-03, [`full_bridge`]: V23-CORE-04, [`flyback`] and [`push_pull`]:
+//! V23-CORE-05, the resonant converters [`cllc`] and [`bidirectional_cll`] in the
+//! first-harmonic approximation, [`resonant`]: V23-CORE-06); their operating points are the
+//! project file contract (format v11).
 //!
 //! Every topology defines its output power `p_out()` in W; [`efficiency`] turns it and the
 //! semiconductor loss into an efficiency.
@@ -25,9 +25,10 @@ pub mod flyback;
 pub mod full_bridge;
 pub mod half_bridge;
 pub mod push_pull;
+pub mod resonant;
 
 pub use b6::{sine_half_wave_factor, B6Losses, B6OperatingPoint, B6ThermalResult, B6_SWITCHES};
-pub use bidirectional_cll::{bidirectional_cll_losses, BidirectionalCllOperatingPoint};
+pub use bidirectional_cll::BidirectionalCllOperatingPoint;
 pub use boost::{
     boost_losses, BoostLosses, BoostMode, BoostOperatingPoint, BoostRectifier,
     BoostSharedHeatsinkResult, BoostThermalResult, BoostWaveform,
@@ -36,7 +37,7 @@ pub use buck::{
     BuckInductorThermalResult, BuckLosses, BuckOperatingPoint, BuckSharedHeatsinkResult,
     BuckThermalResult, BuckTotalLosses, RIPPLE_INDUCTANCE_REL_TOL,
 };
-pub use cllc::{cllc_losses, CllcOperatingPoint};
+pub use cllc::CllcOperatingPoint;
 pub use commutation::HardSwitchedCurrents;
 pub use dab::{
     DabCurrents, DabLosses, DabOperatingPoint, DabSharedHeatsinkResult, DabSwitch,
@@ -55,6 +56,10 @@ pub use half_bridge::{
     HalfBridgeThermalResult,
 };
 pub use push_pull::{push_pull_losses, PushPullLosses, PushPullOperatingPoint};
+pub use resonant::{
+    PowerDirection, ResonantFha, ResonantLosses, ResonantSharedHeatsinkResult, ResonantSwitch,
+    ResonantThermalResult, RESONANT_SWITCHES,
+};
 
 use crate::thermal::SharedHeatsink;
 use crate::{Error, Result};

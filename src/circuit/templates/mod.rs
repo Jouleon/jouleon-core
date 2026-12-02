@@ -16,8 +16,8 @@
 //! - [`PushPullTemplate`]: push-pull, not available in modes 2/3 yet
 //!   ([`Error::Unsupported`]; its mode-1 model exists, the circuit needs an engine extension,
 //!   see the module docs);
-//! - [`CllcTemplate`], [`BidirectionalCllTemplate`]: v2.3.0 topologies that are still stubs
-//!   ([`Error::Unsupported`]) until their task V23-CORE-06.
+//! - [`CllcTemplate`], [`BidirectionalCllTemplate`]: resonant converters (two full bridges,
+//!   resonant tank, transformer) between two DC sources, either power direction.
 //!
 //! Each has `from_operating_point` to build the mode-3 circuit for a mode-1 operating point
 //! ([`crate::topology`]) with the same devices and load, so the two modes can be compared.
@@ -40,9 +40,10 @@ mod flyback;
 mod full_bridge;
 mod half_bridge;
 mod push_pull;
+mod resonant;
 
 pub use b6::B6Template;
-pub use bidirectional_cll::BidirectionalCllTemplate;
+pub use bidirectional_cll::{BidirectionalCllTemplate, CLL_SECONDARY_LEAKAGE_REL};
 pub use boost::BoostTemplate;
 pub use buck::{BuckLoad, BuckTemplate};
 pub use cllc::CllcTemplate;
@@ -53,6 +54,9 @@ pub use full_bridge::{
 };
 pub use half_bridge::HalfBridgeTemplate;
 pub use push_pull::PushPullTemplate;
+pub use resonant::{
+    RESONANT_SNUBBER_REL, RESONANT_SR_R_OFF, RESONANT_SS_TOL, RESONANT_SWITCH_NAMES,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -233,9 +237,9 @@ pub enum PeriodicTemplate {
     /// Push-pull template: not available in modes 2/3 yet ([`Error::Unsupported`],
     /// [`PushPullTemplate`]).
     PushPull(PushPullTemplate),
-    /// Cllc template (stub, V23-CORE-06).
+    /// CLLC resonant converter, period 1/f_sw.
     Cllc(CllcTemplate),
-    /// BidirectionalCll template (stub, V23-CORE-06).
+    /// Bidirectional CLL resonant converter, period 1/f_sw.
     BidirectionalCll(BidirectionalCllTemplate),
 }
 
