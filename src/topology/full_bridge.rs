@@ -21,38 +21,48 @@
 //! # Waveforms (one half period T_h = 1/(2·f_sw), t = 0 at the lagging-leg transition)
 //!
 //! Assumptions: ideal switches and rectifiers (no conduction drops in the waveforms), no dead
-//! time, infinite magnetizing inductance, output inductor large against the leakage referred
-//! to the secondary (L_o ≫ L_lk/n², so the output-inductor slopes are those of an ideal buck),
-//! output inductor in CCM. Sources: Sabate, Vlatkovic, Ridley, Lee, Cho, "Design
-//! considerations for high-voltage high-power full-bridge zero-voltage-switched PWM
-//! converter", IEEE APEC 1990, pp. 275–284 (intervals, duty-cycle loss, ZVS energy of the two
-//! legs); Mohan, Undeland, Robbins, *Power Electronics*, 3rd ed., ch. 10 (full-bridge
-//! forward-derived converter, V_o = 2·(N_s/N_p)·D_M·V_d with D_M ≤ 0.5 per switch pair, i.e.
-//! V_o = D·V_d/n with D = 2·D_M); Erickson & Maksimović, *Fundamentals of Power Electronics*,
-//! 3rd ed., ch. 6 (full-bridge isolated buck, M = D/n with n = N_p/N_s here).
+//! time, infinite magnetizing inductance, output inductor in CCM. Sources: Sabate,
+//! Vlatkovic, Ridley, Lee, Cho, "Design considerations for high-voltage high-power
+//! full-bridge zero-voltage-switched PWM converter", IEEE APEC 1990, pp. 275–284 (intervals,
+//! duty-cycle loss, ZVS energy of the two legs); Mohan, Undeland, Robbins, *Power
+//! Electronics*, 3rd ed., ch. 10 (full-bridge forward-derived converter, V_o =
+//! 2·(N_s/N_p)·D_M·V_d with D_M ≤ 0.5 per switch pair, i.e. V_o = D·V_d/n with D = 2·D_M);
+//! Erickson & Maksimović, *Fundamentals of Power Electronics*, 3rd ed., ch. 6 (full-bridge
+//! isolated buck, M = D/n with n = N_p/N_s here). The given ripple ΔI fixes the output
+//! inductance L_o, which the model determines (step 3).
 //!
-//! 1. **Effective duty.** The rectifier output is V_in/n during the effective duty D_eff·T_h
-//!    and 0 otherwise. Volt-second balance on L_o gives `V_out = D_eff·V_in/n`, so
-//!    `D_eff = n·V_out/V_in` (dimensionless, < 1).
-//! 2. **Output inductor.** It rises by the peak-to-peak ripple ΔI during D_eff·T_h from the
-//!    valley `I_v = I_out − ΔI/2` to the peak `I_p = I_out + ΔI/2` and falls with
-//!    `m_f = V_out/L_o = ΔI/((1 − D_eff)·T_h)` (A/s) otherwise (buck triangle, mean I_out).
-//!    `L_o = V_out·(1 − D_eff)·T_h/ΔI`.
-//! 3. **Commutation (duty-cycle loss).** At t = 0 the lagging leg applies V_in while the
-//!    primary still carries −I_0/n. All four rectifiers conduct, the secondary is shorted and
-//!    V_in drives the primary current up through L_lk at V_in/L_lk until it meets the reflected
-//!    inductor current, which keeps falling at m_f:
-//!    `−I_0/n + V_in·t_c/L_lk = (I_0 − m_f·t_c)/n` with `I_0 = I_v + m_f·t_c`, so
+//! 1. **Commutation** [0, t_c] (duty-cycle loss). At t = 0 the lagging leg applies V_in
+//!    while the primary still carries −I_0/n. All four rectifiers conduct, the secondary is
+//!    shorted and V_in drives the primary current up through L_lk at V_in/L_lk until it meets
+//!    the reflected inductor current, which keeps falling at `m_f = V_out/L_o` (A/s) from I_0
+//!    to the valley I_v:
 //!
-//!    `t_c = 2·L_lk·I_v/(n·V_in − L_lk·m_f)`,  `ΔD = t_c/T_h`,  `D = D_eff + ΔD`.
+//!    `(I_0 + I_v)/n = V_in·t_c/L_lk`,  `I_0 − I_v = m_f·t_c`,  so
+//!    `t_c = 2·L_lk·I_v/(n·V_in − L_lk·m_f)`.
+//! 2. **Power transfer** [t_c, t_c + t_p]: one rectifier pair conducts, the primary current is
+//!    i_L/n and the secondary leakage L_lk/n² is in series with L_o, so i_L rises from I_v to
+//!    the peak `I_p = I_v + ΔI` at (V_in/n − V_out)/L′ with `L′ = L_o + L_lk/n²`:
+//!    `t_p = ΔI·L′/(V_in/n − V_out)`. The effective duty is `D_eff = t_p/T_h`.
+//! 3. **Freewheeling** [t_c + t_p, T_h] (after the leading-leg transition): the primary is
+//!    shorted by the lower (or upper) switches, the same pair conducts and i_L falls at
+//!    V_out/L′ from I_p back to I_0: `t_f = (I_p − I_0)·L′/V_out`. The primary duty is
+//!    `D = (t_c + t_p)/T_h`, the duty-cycle loss `ΔD = t_c/T_h`.
 //!
-//!    For ΔI → 0 this is the textbook duty-cycle loss `ΔD = 4·L_lk·f_sw·I_out/(n·V_in)`
-//!    (Sabate et al. 1990). I_0 is the output-inductor current at the start of the
-//!    commutation (A).
-//! 4. **Power transfer** (D_eff·T_h): primary current `i_L/n` from I_v/n to I_p/n.
-//! 5. **Freewheeling** ((1 − D)·T_h, after the leading-leg transition): the primary is
-//!    shorted by the lower (or upper) switches, the primary current follows `i_L/n` from
-//!    I_p/n down to I_0/n.
+//!    The unknowns I_v, t_c and L_o follow from t_c + t_p + t_f = T_h (periodicity) and the
+//!    mean of the three linear segments of i_L being I_out. For a trial L_o the commutation
+//!    gives t_c = k·I_v and I_0 = (1 + k·m_f)·I_v with k = 2·L_lk/(n·V_in − L_lk·m_f), so
+//!    the mean condition is a quadratic in I_v (its smaller root, which tends to
+//!    I_out − ΔI/2 for L_lk → 0); the remaining residual t_c + t_p + t_f − T_h grows with
+//!    L_o (t_p and t_f are proportional to L′) and is solved by a bracketed regula falsi
+//!    (Illinois) from the first-order L_o = V_out·(1 − n·V_out/V_in)·T_h/ΔI to the floating
+//!    point limit. Without leakage (L_lk = 0) the solution is the buck triangle in closed
+//!    form: `D = D_eff = n·V_out/V_in`, `I_v,p = I_out ∓ ΔI/2`,
+//!    `L_o = V_out·(1 − D_eff)·T_h/ΔI`; without ripple (ΔI = 0, L_o infinite) the
+//!    commutation gives the textbook duty-cycle loss `ΔD = 4·L_lk·f_sw·I_out/(n·V_in)`
+//!    exactly (Sabate et al. 1990). The exact solution conserves the energy of the lossless
+//!    circuit, V_in·I_in = V_out·I_out (the leakage energy taken during the commutation is
+//!    returned during the power transfer), and equals the piecewise-linear oracle of the
+//!    reference case `topology/full-bridge-psfb-duty-loss`.
 //!
 //! The negative half period mirrors the positive one.
 //!
@@ -61,7 +71,7 @@
 //! The primary current is piecewise linear; a segment from x to y over τ has `∫i = τ·(x+y)/2`
 //! and `∫i² = τ·(x² + x·y + y²)/3` (Erickson & Maksimović, app. A). With the segment integrals
 //! `Q_1` (commutation, −I_0/n → I_v/n over t_c), `Q_2` (power transfer, I_v/n → I_p/n over
-//! D_eff·T_h) and `Q_3` (freewheeling, I_p/n → I_0/n over (1 − D)·T_h):
+//! t_p) and `Q_3` (freewheeling, I_p/n → I_0/n over t_f):
 //!
 //! - every primary switch carries the primary current during one half period, so
 //!   `I_rms,sw² = I_rms,pri²/2` for all four;
@@ -70,7 +80,7 @@
 //!   half period in reverse, a lagging switch that of its own half period forward);
 //! - each rectifier conducts `(i_L + n·i_p)/2` during both commutations (the bridge splits
 //!   the currents symmetrically while all four conduct) and `i_L` between them: segments
-//!   0 → I_v (t_c), I_v → I_p (D_eff·T_h), I_p → I_0 ((1 − D)·T_h), I_0 → 0 (t_c), then
+//!   0 → I_v (t_c), I_v → I_p (t_p), I_p → I_0 (t_f), I_0 → 0 (t_c), then
 //!   zero; its mean is I_out/2.
 //!
 //! # Switching losses and ZVS
@@ -101,11 +111,7 @@
 //! Magnetizing current (it would help the lagging-leg ZVS), dead time and its body-diode
 //! conduction, the duration of the ZVS transitions, conduction drops in the waveforms (they
 //! would raise D), the rectifier ringing with the transformer capacitance, DCM of the output
-//! inductor (I_v < 0 is rejected) and transformer and inductor losses. The secondary leakage
-//! L_lk/n² is in series with L_o whenever one rectifier pair conducts; neglecting it (the
-//! assumption L_o ≫ L_lk/n²) overstates the ripple by about the factor 1 + L_lk/(n²·L_o)
-//! and so the turn-off currents by that share of ΔI/2 (quantified against mode 3 in
-//! `tests/full_bridge_reference.rs`). Simulation mode 3
+//! inductor (I_out < ΔI/2 is rejected) and transformer and inductor losses. Simulation mode 3
 //! ([`crate::circuit::templates::FullBridgeTemplate`]) has no output capacitances: it agrees
 //! with this model for `c_oss = 0`, and it sees the rectifier current decay to zero during
 //! the commutation, so it charges no recovery energy.
@@ -157,26 +163,28 @@ fn is_zero(x: &f64) -> bool {
 }
 
 /// Waveform quantities of the phase-shifted full bridge at an operating point (module
-/// documentation, steps 1 to 5).
+/// documentation, steps 1 to 3).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FullBridgeWaveforms {
     /// Primary duty D = D_eff + ΔD (dimensionless, 0 ≤ D ≤ 1): fraction of each half period
     /// with ±V_in on the primary; the phase shift between the legs is π·D rad.
     pub duty: f64,
-    /// Effective (secondary) duty D_eff = n·V_out/V_in (dimensionless, 0 < D_eff < 1).
+    /// Effective (secondary) duty D_eff = t_p/T_h (dimensionless, 0 < D_eff < 1): the
+    /// power-transfer interval (module docs, step 2); n·V_out/V_in without leakage.
     pub duty_eff: f64,
     /// Duty-cycle loss ΔD = t_c/T_h (dimensionless, ≥ 0).
     pub duty_loss: f64,
     /// Commutation (rectifier overlap) time t_c in s (≥ 0).
     pub t_commutation: f64,
-    /// Output inductance L_o = V_out·(1 − D_eff)·T_h/ΔI in H; `None` for ΔI = 0 (infinite).
+    /// Output inductance L_o in H that gives the ripple ΔI (module docs, step 3; without
+    /// leakage V_out·(1 − D_eff)·T_h/ΔI); `None` for ΔI = 0 (infinite).
     pub l_out: Option<f64>,
     /// Output-inductor valley current I_v = I_out − ΔI/2 in A (≥ 0), at the end of the
     /// commutation.
     pub i_valley: f64,
     /// Output-inductor peak current I_p = I_out + ΔI/2 in A, at the leading-leg transition.
     pub i_peak: f64,
-    /// Output-inductor current I_0 = I_v + m_f·t_c in A at the lagging-leg transition (start
+    /// Output-inductor current I_0 = I_v + V_out·t_c/L_o in A at the lagging-leg transition (start
     /// of the commutation).
     pub i_commutation: f64,
     /// RMS primary (transformer) current in A.
@@ -327,11 +335,177 @@ fn residual_voltage(v_in: f64, c_oss: f64, l: Option<f64>, i: f64) -> f64 {
     }
 }
 
+/// The intervals of the positive half period (module docs, steps 2 and 3).
+#[derive(Debug, Clone, Copy)]
+struct Intervals {
+    /// Output inductance L_o in H (`None` for ΔI = 0).
+    l_out: Option<f64>,
+    /// Output-inductor valley current I_v at the end of the commutation in A.
+    i_v: f64,
+    /// Commutation time t_c in s.
+    t_c: f64,
+    /// Power-transfer time t_p in s.
+    t_p: f64,
+    /// Effective duty t_p/T_h (dimensionless).
+    d_eff: f64,
+    /// Freewheeling time t_f in s (< 0: the operating point is not reachable).
+    t_f: f64,
+    /// Output-inductor current I_0 at the lagging-leg transition in A.
+    i_0: f64,
+}
+
+/// Iteration limit of the bracket search and of the root finder of
+/// [`FullBridgeOperatingPoint::waveforms`] (module docs, step 3).
+const MAX_ITERATIONS: usize = 200;
+
 impl FullBridgeOperatingPoint {
+    /// The intervals for a trial output inductance `l_o` (H): the commutation, the
+    /// power-transfer and the freewheeling interval with the valley current that makes the
+    /// mean of the piecewise-linear inductor current I_out (module docs, step 3). `None` if
+    /// the trial has no such waveform (n·V_in ≤ L_lk·V_out/L_o, or no real valley current).
+    fn trial_intervals(&self, t_h: f64, l_o: f64) -> Option<Intervals> {
+        let (n, v_in, v_out, d_i) = (self.n, self.v_in, self.v_out, self.i_ripple);
+        let a = v_out / l_o;
+        let l_eff = l_o + self.l_lk / (n * n);
+        let den = n * v_in - self.l_lk * a;
+        if den.is_nan() || den <= 0.0 {
+            return None;
+        }
+        // t_c = k·I_v, I_0 = (1 + a·k)·I_v, t_f = c_0 − c_1·I_v.
+        let k = 2.0 * self.l_lk / den;
+        let t_p = d_i * l_eff / (v_in / n - v_out);
+        let c_0 = d_i * l_eff / v_out;
+        let c_1 = a * k * l_eff / v_out;
+        // Mean over the three segments equal to I_out: q_2·I_v² + q_1·I_v + q_0 = 0.
+        let g = 2.0 + a * k;
+        let q_2 = (k - c_1) * g;
+        let q_1 = 2.0 * t_p + 2.0 * c_0 - 2.0 * self.i_out * (k - c_1);
+        let q_0 = (t_p + c_0) * (d_i - 2.0 * self.i_out);
+        let disc = q_1 * q_1 - 4.0 * q_2 * q_0;
+        if disc.is_nan() || disc < 0.0 {
+            return None;
+        }
+        // The smaller root (the one that tends to I_out − ΔI/2 for L_lk → 0), in the form
+        // without cancellation.
+        let i_v = -2.0 * q_0 / (q_1 + disc.sqrt());
+        let t_c = k * i_v;
+        let t_f = c_0 - c_1 * i_v;
+        let iv = Intervals {
+            l_out: Some(l_o),
+            i_v,
+            t_c,
+            t_p,
+            d_eff: t_p / t_h,
+            t_f,
+            i_0: (1.0 + a * k) * i_v,
+        };
+        [i_v, t_c, t_p, t_f, iv.i_0]
+            .iter()
+            .all(|x| x.is_finite())
+            .then_some(iv)
+    }
+
+    /// Residual t_c + t_p + t_f − T_h in s of [`Self::trial_intervals`].
+    fn interval_residual(&self, t_h: f64, l_o: f64) -> Option<(f64, Intervals)> {
+        self.trial_intervals(t_h, l_o)
+            .map(|iv| (iv.t_c + iv.t_p + iv.t_f - t_h, iv))
+    }
+
+    /// Exact intervals for L_lk > 0 and ΔI > 0 (module docs, step 3): the root in L_o of
+    /// [`Self::interval_residual`], bracketed from the first-order L_o = V_out·(1 −
+    /// n·V_out/V_in)·T_h/ΔI and refined by regula falsi (Illinois variant) to the floating
+    /// point limit.
+    fn exact_intervals(&self, t_h: f64) -> Result<Intervals> {
+        let unreachable = || {
+            Error::InvalidParameter(format!(
+                "full-bridge: the duty-cycle loss leaves no operating point with D ≤ 1 for \
+                 L_lk = {} H, ΔI = {} A (reduce L_lk or n·V_out/V_in)",
+                self.l_lk, self.i_ripple
+            ))
+        };
+        let d_eff = self.n * self.v_out / self.v_in;
+        let mut l = self.v_out * (1.0 - d_eff) * t_h / self.i_ripple;
+        // A valid start (the trial may have no waveform at the first-order L_o).
+        let mut start = None;
+        for _ in 0..MAX_ITERATIONS {
+            if let Some(r) = self.interval_residual(t_h, l) {
+                start = Some((l, r.0));
+                break;
+            }
+            l *= 2.0;
+        }
+        let (l, f) = start.ok_or_else(unreachable)?;
+        // Bracket [lo, hi] with residual(lo) < 0 < residual(hi). The residual grows with L_o
+        // (t_p and t_f are proportional to L_o + L_lk/n²); towards the lower limit
+        // L_lk·V_out/(n·V_in) the commutation takes over and the trial loses its waveform.
+        let (mut lo, mut f_lo, mut hi, mut f_hi) = (l, f, l, f);
+        let l_min = self.l_lk * self.v_out / (self.n * self.v_in);
+        let mut k = 0;
+        while f_lo >= 0.0 && f_hi > 0.0 {
+            k += 1;
+            if k > MAX_ITERATIONS {
+                return Err(unreachable());
+            }
+            let x = l_min + 0.5 * (lo - l_min);
+            let (fx, _) = self.interval_residual(t_h, x).ok_or_else(unreachable)?;
+            (hi, f_hi) = (lo, f_lo);
+            (lo, f_lo) = (x, fx);
+        }
+        while f_hi < 0.0 {
+            k += 1;
+            if k > MAX_ITERATIONS {
+                return Err(unreachable());
+            }
+            let x = 2.0 * hi;
+            let (fx, _) = self.interval_residual(t_h, x).ok_or_else(unreachable)?;
+            (lo, f_lo) = (hi, f_hi);
+            (hi, f_hi) = (x, fx);
+        }
+        // Regula falsi with the Illinois modification (Dowell & Jarratt, BIT 11, 1971).
+        let mut side = 0i8;
+        let mut best = None;
+        for _ in 0..MAX_ITERATIONS {
+            if f_lo == 0.0 || f_hi == 0.0 {
+                best = Some(if f_lo == 0.0 { lo } else { hi });
+                break;
+            }
+            let mut x = (lo * f_hi - hi * f_lo) / (f_hi - f_lo);
+            if !(x > lo && x < hi) {
+                x = 0.5 * (lo + hi);
+            }
+            let Some((fx, _)) = self.interval_residual(t_h, x) else {
+                return Err(unreachable());
+            };
+            if fx.abs() <= 4.0 * f64::EPSILON * t_h || hi - lo <= 4.0 * f64::EPSILON * hi {
+                best = Some(x);
+                break;
+            }
+            if (fx < 0.0) == (f_lo < 0.0) {
+                (lo, f_lo) = (x, fx);
+                if side == -1 {
+                    f_hi *= 0.5;
+                }
+                side = -1;
+            } else {
+                (hi, f_hi) = (x, fx);
+                if side == 1 {
+                    f_lo *= 0.5;
+                }
+                side = 1;
+            }
+        }
+        let best = best.ok_or(Error::NoConvergence {
+            iterations: MAX_ITERATIONS,
+        })?;
+        let (_, iv) = self.interval_residual(t_h, best).ok_or_else(unreachable)?;
+        Ok(iv)
+    }
+
     /// Checks the operating point: all fields finite; `v_in`, `v_out`, `n`, `f_sw` > 0;
-    /// `i_out`, `l_lk`, `i_ripple`, `c_oss` ≥ 0; D_eff = n·V_out/V_in < 1; output inductor in
-    /// CCM (ΔI ≤ 2·I_out); `n·V_in > L_lk·m_f` (the primary current rises faster than the
-    /// reflected inductor current falls) and D = D_eff + ΔD ≤ 1 (the duty-cycle loss leaves
+    /// `i_out`, `l_lk`, `i_ripple`, `c_oss` ≥ 0; n·V_out/V_in < 1; output inductor in
+    /// CCM (ΔI ≤ 2·I_out); an interval solution (module docs, step 3) with
+    /// `n·V_in > L_lk·V_out/L_o` (the primary current rises faster than the reflected
+    /// inductor current falls) and D = D_eff + ΔD ≤ 1 (the duty-cycle loss leaves
     /// the operating point reachable). Returns [`Error::InvalidParameter`] otherwise.
     pub fn validate(&self) -> Result<()> {
         self.waveforms().map(drop)
@@ -359,12 +533,13 @@ impl FullBridgeOperatingPoint {
         Ok(())
     }
 
-    /// The waveform quantities of the module documentation (steps 1 to 5, currents, ZVS).
+    /// The waveform quantities of the module documentation (steps 1 to 3, currents, ZVS).
     ///
     /// # Errors
     ///
     /// [`Error::InvalidParameter`] for an operating point that [`Self::validate`] rejects or
-    /// a non-finite result.
+    /// a non-finite result; [`Error::NoConvergence`] if the interval root finder stops
+    /// without reaching its tolerance (not observed).
     pub fn waveforms(&self) -> Result<FullBridgeWaveforms> {
         self.check_fields()?;
         let bad = |m: String| Err(Error::InvalidParameter(format!("full-bridge: {m}")));
@@ -380,36 +555,48 @@ impl FullBridgeOperatingPoint {
             ));
         }
         let i_v = self.i_out - 0.5 * self.i_ripple;
-        let i_p = self.i_out + 0.5 * self.i_ripple;
         if i_v < 0.0 {
             return bad(format!(
                 "the output inductor is in DCM (I_out − ΔI/2 = {i_v} A < 0); only CCM is \
                  modelled"
             ));
         }
-        // Falling slope of the output-inductor current (A/s): V_out/L_o.
-        let m_f = self.i_ripple / ((1.0 - d_eff) * t_h);
-        let den = n * self.v_in - self.l_lk * m_f;
-        if den <= 0.0 {
-            return bad(format!(
-                "n·V_in = {} V must exceed L_lk·V_out/L_o = {} V (output inductor too small \
-                 against the leakage)",
-                n * self.v_in,
-                self.l_lk * m_f
-            ));
-        }
-        let t_c = 2.0 * self.l_lk * i_v / den;
+        let iv = if self.l_lk > 0.0 && self.i_ripple > 0.0 {
+            self.exact_intervals(t_h)?
+        } else {
+            // L_lk = 0 or ΔI = 0: the intervals in closed form (module docs, step 3).
+            let m_f = self.i_ripple / ((1.0 - d_eff) * t_h);
+            let t_c = 2.0 * self.l_lk * i_v / (n * self.v_in);
+            Intervals {
+                l_out: (self.i_ripple > 0.0)
+                    .then(|| self.v_out * (1.0 - d_eff) * t_h / self.i_ripple),
+                i_v,
+                t_c,
+                t_p: d_eff * t_h,
+                d_eff,
+                t_f: t_h - t_c - d_eff * t_h,
+                i_0: i_v + m_f * t_c,
+            }
+        };
+        let Intervals {
+            l_out,
+            i_v,
+            t_c,
+            t_p: t_a,
+            d_eff,
+            i_0,
+            ..
+        } = iv;
         let duty_loss = t_c / t_h;
         let duty = d_eff + duty_loss;
-        if duty > 1.0 {
+        if iv.t_f < 0.0 || duty > 1.0 {
             return bad(format!(
                 "the duty-cycle loss ΔD = {duty_loss} makes D = D_eff + ΔD = {duty} > 1: the \
                  operating point is not reachable (reduce L_lk or n·V_out/V_in)"
             ));
         }
-        let i_0 = i_v + m_f * t_c;
-        let t_a = d_eff * t_h;
-        let t_f = (t_h - t_c - t_a).max(0.0);
+        let i_p = i_v + self.i_ripple;
+        let t_f = iv.t_f.max(0.0);
         // Primary current segments of the positive half period (A).
         let segs = [
             (t_c, -i_0 / n, i_v / n),
@@ -428,7 +615,6 @@ impl FullBridgeOperatingPoint {
         ];
         let ms_rect = rect.iter().map(|&(t, x, y)| seg_sq(t, x, y)).sum::<f64>() / period;
         let avg_rect = rect.iter().map(|&(t, x, y)| seg_int(t, x, y)).sum::<f64>() / period;
-        let l_out = (self.i_ripple > 0.0).then(|| self.v_out * (1.0 - d_eff) * t_h / self.i_ripple);
         let i_leading = i_p / n;
         let i_lagging = i_0 / n;
         let l_leading = l_out.map(|l| self.l_lk + n * n * l);
@@ -732,34 +918,102 @@ mod tests {
         (a - b).abs() / b.abs().max(1e-300)
     }
 
-    /// Hand values of the default point (module docs, steps 1–3):
-    /// T_h = 5 µs, D_eff = 4·48/400 = 0.48, I_v = 18 A, I_p = 22 A,
-    /// m_f = 4/(0.52·5e-6) = 1.538 461 5e6 A/s, L_o = 48·0.52·5e-6/4 = 31.2 µH,
-    /// t_c = 2·5e-6·18/(1600 − 5e-6·1.538 461 5e6) = 1.8e-4/1592.307 69 = 113.043 48 ns,
-    /// ΔD = t_c/T_h = 0.022 608 7, I_0 = 18 + 1.538 461 5e6·113.043 48e-9 = 18.173 913 A.
+    /// Exact interval solution of the registry default point. Expected values: the
+    /// independent oracle `tests/oracle/v23_full_bridge.py` (Newton on the interval equations
+    /// to 1e-15, confirmed by a brute-force simulation of the ideal circuit), as listed in
+    /// `tests/reference/topology/full-bridge-psfb-duty-loss` (case.json, README): valley
+    /// 17.999 562 7 A, peak 21.999 562 7 A, I_0 = n·4.543 799 7 A, D = 0.502 719, D_eff =
+    /// 0.480 110, ΔD = 0.022 609, L_o = 30.8946 µH. Both are root finders on the same
+    /// equations (different algorithms), so they agree to far below the case's 1e-6.
     #[test]
-    fn default_point_by_hand() {
-        let w = op().waveforms().unwrap();
-        assert!(rel(w.duty_eff, 0.48) < 1e-12);
-        assert!(rel(w.l_out.unwrap(), 31.2e-6) < 1e-12);
-        assert!(
-            rel(
-                w.t_commutation,
-                1.8e-4 / (1600.0 - 5e-6 * 4.0 / (0.52 * 5e-6))
-            ) < 1e-12
-        );
-        assert!(rel(w.t_commutation, 113.043_478e-9) < 1e-7);
-        assert!(rel(w.duty_loss, 0.022_608_7) < 1e-5);
-        assert!(rel(w.duty, 0.502_608_7) < 1e-6);
-        assert!(rel(w.i_commutation, 18.173_913) < 1e-7);
-        assert_eq!((w.i_valley, w.i_peak), (18.0, 22.0));
-        assert!(rel(w.i_leading, 5.5) < 1e-12);
-        assert!(rel(w.i_lagging, 18.173_913 / 4.0) < 1e-7);
-        // Lagging-leg ZVS energy ½·L_lk·(I_0/n)² = ½·5e-6·4.543 478² = 51.607 µJ.
-        assert!(rel(w.e_zvs_lagging, 0.5 * 5e-6 * (18.173_913 / 4.0f64).powi(2)) < 1e-7);
-        assert!(rel(w.e_zvs_lagging, 51.608e-6) < 1e-4);
+    fn default_point_matches_the_interval_oracle() {
+        let o = op();
+        let w = o.waveforms().unwrap();
+        let tol = 1e-9;
+        assert!(rel(w.duty, 0.502_718_998_537_002_2) < tol, "{}", w.duty);
+        assert!(rel(w.duty_eff, 0.480_109_772_582_497_4) < tol);
+        assert!(rel(w.duty_loss, 0.022_609_225_954_504_823) < tol);
+        assert!(rel(w.i_valley, 17.999_562_697_606_045) < tol);
+        assert!(rel(w.i_peak, 21.999_562_697_606_045) < tol);
+        assert!(rel(w.i_commutation, 4.0 * 4.543_799_707_400_417) < tol);
+        assert!(rel(w.i_primary_rms, 4.977_460_415_153_094) < tol);
+        assert!(rel(w.e_zvs_lagging, 5.161_528_945_243_03e-5) < tol);
+        assert!(rel(w.i_switch_avg_leading, -0.048_634_102_861_684_84) < 1e-8);
+        assert!(rel(w.i_switch_avg_lagging, 2.448_634_102_861_686) < tol);
+        assert!(rel(w.i_rectifier_rms, 14.122_097_898_568_088) < tol);
+        assert!(rel(w.l_out.unwrap(), 30.8946e-6) < 2e-6);
+        // The interval equations themselves (module docs, steps 1–3), to rounding.
+        let (n, t_h) = (4.0, 5e-6);
+        let l_o = w.l_out.unwrap();
+        let l_eff = l_o + 5e-6 / (n * n);
+        let (i_0, i_v, t_c) = (w.i_commutation, w.i_valley, w.t_commutation);
+        assert!(rel((i_0 + i_v) / n, 400.0 * t_c / 5e-6) < 1e-12);
+        assert!(rel(i_0 - i_v, 48.0 / l_o * t_c) < 1e-12);
+        let t_p = w.duty_eff * t_h;
+        assert!(rel(t_p, 4.0 * l_eff / (100.0 - 48.0)) < 1e-12);
+        let t_f = (1.0 - w.duty) * t_h;
+        assert!(rel(t_f, (w.i_peak - i_0) * l_eff / 48.0) < 1e-9);
         // Rectifier mean: the two rectifiers of a bridge leg share i_L, so I_out/2.
         assert!(rel(w.i_rectifier_avg, 10.0) < 1e-12);
+        // First order (V23-CORE-04): t_c = 2·L_lk·I_v/(n·V_in − L_lk·m_f) with I_v = 18 A,
+        // m_f = ΔI/((1 − D_eff)·T_h) is 113.043 ns; the exact value is 3e-5 longer.
+        assert!(rel(w.t_commutation, 113.043_478e-9) < 1e-4);
+    }
+
+    /// A point with a large duty-cycle loss (ΔD = 5.5 %, L_lk/(n²·L_o) = 4 %, the second
+    /// point of `tests/full_bridge_reference.rs`). Expected values: `solve()` of the oracle
+    /// `tests/oracle/v23_full_bridge.py` (Newton on the interval equations; its brute-force
+    /// circuit simulation reproduces I_out and ΔI to 3e-11): I_0 = 26.486 831 A, I_v =
+    /// 25.491 145 A, D = 0.536 505, ΔD = 0.055 443, L_o = 8.352 51 µH.
+    #[test]
+    fn large_duty_loss_matches_the_interval_oracle() {
+        let o = FullBridgeOperatingPoint {
+            v_in: 300.0,
+            v_out: 24.0,
+            i_out: 30.0,
+            n: 6.0,
+            l_lk: 12e-6,
+            i_ripple: 9.0,
+            f_sw: 80e3,
+            c_oss: 0.0,
+        };
+        let w = o.waveforms().unwrap();
+        assert!(rel(w.i_commutation, 26.486_830_597_802_978) < 1e-9);
+        assert!(rel(w.i_valley, 25.491_144_685_808_216) < 1e-9);
+        assert!(rel(w.i_peak, 34.491_144_685_808_216) < 1e-9);
+        assert!(rel(w.t_commutation, 3.465_198_352_240_746_7e-7) < 1e-9);
+        assert!(rel(w.duty, 0.536_505_238_608_646_4) < 1e-9);
+        assert!(rel(w.duty_loss, 0.055_443_173_635_851_946) < 1e-9);
+        assert!(rel(w.l_out.unwrap(), 8.352_509_506_453_232e-6) < 1e-9);
+    }
+
+    /// The exact solution is continuous into its closed-form limits: L_lk → 0 (buck
+    /// triangle, D = n·V_out/V_in) and ΔI → 0 (textbook ΔD = 4·L_lk·f_sw·I_out/(n·V_in)); the
+    /// deviations are first order in L_lk/(n²·L_o) and in ΔI/I_out. At the CCM boundary
+    /// ΔI = 2·I_out the valley is 0 A, so there is no commutation.
+    #[test]
+    fn exact_solution_tends_to_the_closed_form_limits() {
+        let tiny_lk = FullBridgeOperatingPoint {
+            l_lk: 1e-13,
+            ..op()
+        };
+        let w = tiny_lk.waveforms().unwrap();
+        assert!(rel(w.duty, 0.48) < 1e-6, "{}", w.duty);
+        assert!(rel(w.i_valley, 18.0) < 1e-6);
+        assert!(rel(w.l_out.unwrap(), 31.2e-6) < 1e-6);
+        let tiny_ripple = FullBridgeOperatingPoint {
+            i_ripple: 1e-7,
+            ..op()
+        };
+        let w = tiny_ripple.waveforms().unwrap();
+        assert!(rel(w.duty_loss, 0.025) < 1e-7, "{}", w.duty_loss);
+        let boundary = FullBridgeOperatingPoint { i_out: 2.0, ..op() };
+        let w = boundary.waveforms().unwrap();
+        assert!(w.i_valley.abs() < 1e-12 && w.t_commutation.abs() < 1e-18);
+        // Without commutation the triangle has the slopes of L_o + L_lk/n² (module docs):
+        // D = t_p/T_h with t_p = ΔI·L′/(V_in/n − V_out) and t_f = ΔI·L′/V_out = T_h − t_p,
+        // i.e. D = V_out/(V_in/n) = 0.48 exactly as without leakage.
+        assert!(rel(w.duty, 0.48) < 1e-12);
     }
 
     /// Without leakage the primary current is i_L/n with alternating sign over the whole
@@ -807,19 +1061,29 @@ mod tests {
         assert!(rel(w.i_primary_rms, ms.sqrt()) < 1e-12);
     }
 
-    /// Energy balance of the ideal waveforms: P_in = V_out·I_out up to the leakage energy
-    /// the model neglects in the power-transfer interval (L_o ≫ L_lk/n²): the commutation
-    /// segment integral is −m_f·t_c²/(2n), so P_in = V_out·I_out − V_in·m_f·t_c²/(2·n·T_h),
-    /// here 0.197 W of 960 W.
+    /// Energy balance of the lossless ideal circuit: P_in = V_in·I_in = V_out·I_out
+    /// (conservation; the leakage energy taken during the commutation is returned during the
+    /// power transfer), at the default point and at a point with a large duty-cycle loss.
+    /// Limited by the root finder (residual ≈ 1e-16 of T_h).
     #[test]
     fn energy_balance() {
-        let o = op();
-        let w = o.waveforms().unwrap();
-        let p_in = o.v_in * w.i_in_avg;
-        let m_f = 4.0 / (0.52 * 5e-6);
-        let expected = 960.0 - 400.0 * m_f * w.t_commutation.powi(2) / (2.0 * 4.0 * 5e-6);
-        assert!(rel(p_in, expected) < 1e-12, "{p_in} {expected}");
-        assert!(rel(p_in, 960.0) < 3e-4);
+        for o in [
+            op(),
+            FullBridgeOperatingPoint {
+                v_in: 300.0,
+                v_out: 24.0,
+                i_out: 30.0,
+                n: 6.0,
+                l_lk: 12e-6,
+                i_ripple: 9.0,
+                f_sw: 80e3,
+                c_oss: 0.0,
+            },
+        ] {
+            let w = o.waveforms().unwrap();
+            let p_in = o.v_in * w.i_in_avg;
+            assert!(rel(p_in, o.v_out * o.i_out) < 1e-12, "{p_in}");
+        }
     }
 
     #[test]
@@ -836,20 +1100,21 @@ mod tests {
         for k in 0..4 {
             assert!(rel(l.primary[k].conduction, w.i_switch_rms.powi(2) * 0.05) < 1e-12);
         }
-        // E_off scaled linearly at I_p/n = 5.5 A (leading) and I_0/n (lagging), 400 V; no
-        // C_oss, so no turn-on loss: P = f·5 µJ·I/15 A.
-        let lead = 1e5 * 5e-6 * 5.5 / 15.0;
-        let lag = 1e5 * 5e-6 * (18.173_913 / 4.0) / 15.0;
-        assert!(rel(l.primary[0].switching, lead) < 1e-12);
-        assert!(rel(l.primary[1].switching, lead) < 1e-12);
-        assert!(rel(l.primary[2].switching, lag) < 1e-7);
-        assert!(rel(l.primary[3].switching, lag) < 1e-7);
+        // E_off scaled linearly at I_p/n (leading) and I_0/n (lagging) of the interval oracle
+        // (`default_point_matches_the_interval_oracle`), 400 V; no C_oss, so no turn-on loss:
+        // P = f·5 µJ·I/15 A.
+        let lead = 1e5 * 5e-6 * (21.999_562_697_606_045 / 4.0) / 15.0;
+        let lag = 1e5 * 5e-6 * 4.543_799_707_400_417 / 15.0;
+        assert!(rel(l.primary[0].switching, lead) < 1e-9);
+        assert!(rel(l.primary[1].switching, lead) < 1e-9);
+        assert!(rel(l.primary[2].switching, lag) < 1e-9);
+        assert!(rel(l.primary[3].switching, lag) < 1e-9);
         // Rectifier: 0.7 V·10 A + 10 mΩ·I_rms²; E_rec = 20 µJ·(I_0/20 A)·(100 V/100 V).
         let cond = 0.7 * 10.0 + 0.01 * w.i_rectifier_rms.powi(2);
-        let rec = 1e5 * 20e-6 * 18.173_913 / 20.0;
+        let rec = 1e5 * 20e-6 * (4.0 * 4.543_799_707_400_417) / 20.0;
         for k in 0..4 {
             assert!(rel(l.rectifier[k].conduction, cond) < 1e-12);
-            assert!(rel(l.rectifier[k].switching, rec) < 1e-7);
+            assert!(rel(l.rectifier[k].switching, rec) < 1e-9);
         }
         assert!(rel(l.total(), l.devices().iter().map(Losses::total).sum()) < 1e-15);
         // Synchronous rectifier: R_DS(on)·I_rms² only.
@@ -871,7 +1136,8 @@ mod tests {
     /// V_in − (I_0/n)·√(L_lk/(2·C_oss)) and the turn-on loss f·C_oss·V_r².
     #[test]
     fn zvs_condition_and_partial_zvs() {
-        let i_lag = 18.173_913_043_478_26 / 4.0;
+        // I_0/n of the interval oracle (`default_point_matches_the_interval_oracle`).
+        let i_lag = 4.543_799_707_400_417;
         let c_crit = 5e-6 * i_lag * i_lag / (2.0 * 400.0 * 400.0);
         let below = FullBridgeOperatingPoint {
             c_oss: 0.99 * c_crit,
@@ -880,12 +1146,12 @@ mod tests {
         let w = below.waveforms().unwrap();
         assert!(w.zvs_lagging && w.zvs_leading, "{w:?}");
         // At the boundary the stored energy equals C_oss·V_in².
-        assert!(rel(w.e_zvs_lagging, c_crit * 400.0 * 400.0) < 1e-12);
+        assert!(rel(w.e_zvs_lagging, c_crit * 400.0 * 400.0) < 1e-9);
         let c = 2.0 * c_crit;
         let above = FullBridgeOperatingPoint { c_oss: c, ..op() };
         let w = above.waveforms().unwrap();
         assert!(!w.zvs_lagging);
-        // The leading leg has the reflected output inductor: n²·L_o = 499.2 µH.
+        // The leading leg has the reflected output inductor: n²·L_o = 494.3 µH.
         assert!(w.zvs_leading);
         let v_r = 400.0 - i_lag * (5e-6 / (2.0 * c)).sqrt();
         assert!(rel(w.v_residual_lagging, v_r) < 1e-9);
@@ -900,9 +1166,11 @@ mod tests {
             .unwrap();
         let e_off = 5e-6 * i_lag / 15.0;
         assert!(rel(l.primary[2].switching, 1e5 * (e_off + c * v_r * v_r)) < 1e-9);
-        // Leading-leg boundary: ½·(L_lk + n²·L_o)·(I_p/n)² = C·V_in².
-        let l_lead = 5e-6 + 16.0 * 31.2e-6;
-        let c_lead = l_lead * 5.5 * 5.5 / (2.0 * 400.0 * 400.0);
+        // Leading-leg boundary: ½·(L_lk + n²·L_o)·(I_p/n)² = C·V_in² (L_o, I_p of the
+        // interval oracle).
+        let i_lead = 21.999_562_697_606_045 / 4.0;
+        let l_lead = 5e-6 + 16.0 * 30.8946e-6;
+        let c_lead = l_lead * i_lead * i_lead / (2.0 * 400.0 * 400.0);
         let w = FullBridgeOperatingPoint {
             c_oss: 1.01 * c_lead,
             ..op()
