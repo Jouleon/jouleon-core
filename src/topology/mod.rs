@@ -5,8 +5,9 @@
 //! layout.
 //! New topologies are added as sibling files and re-exported the same way.
 //!
-//! The topologies of v2.3.0 ([`boost`], [`dab`], [`full_bridge`], [`flyback`], [`push_pull`],
-//! [`cllc`], [`bidirectional_cll`]) are stubs so far: their operating points are the project
+//! The dual active bridge ([`dab`], single phase shift) is implemented. The other topologies
+//! of v2.3.0 ([`boost`], [`full_bridge`], [`flyback`], [`push_pull`], [`cllc`],
+//! [`bidirectional_cll`]) are stubs so far: their operating points are the project
 //! file contract (format v11) and their loss functions return [`Error::Unsupported`] until
 //! the topology tasks V23-CORE-02 … 06 implement them.
 //!
@@ -34,7 +35,10 @@ pub use buck::{
 };
 pub use cllc::{cllc_losses, CllcOperatingPoint};
 pub use commutation::HardSwitchedCurrents;
-pub use dab::{dab_losses, DabOperatingPoint};
+pub use dab::{
+    DabCurrents, DabLosses, DabOperatingPoint, DabSharedHeatsinkResult, DabSwitch,
+    DabThermalResult, DAB_SWITCHES,
+};
 pub use flyback::{flyback_losses, FlybackOperatingPoint};
 pub use full_bridge::{full_bridge_losses, FullBridgeOperatingPoint};
 pub use half_bridge::{
