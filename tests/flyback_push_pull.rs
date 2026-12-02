@@ -7,8 +7,9 @@
 //!   buck-boost family, M = D/√K, K = 2·L/(R·T_s)).
 //! - Graovac/Pürschel (diode conduction V_F0·I_avg + r_F·I_rms²), linear energy scaling as
 //!   `MosfetParams::switching_loss`.
-//! - Mode 3: the circuit engine as reference solver for the flyback (energy balance of the
-//!   clamp source, device losses from the simulated waveforms).
+//! - Mode 3: the circuit engine as reference solver (energy balance of the clamp source,
+//!   device losses from the simulated waveforms) for the flyback in CCM and DCM (V23-CORE-07,
+//!   issue #245: M = D/√K in DCM) and the push-pull (M = 2·D/n, mode 1 against mode 3).
 //!
 //! Every expected value is written out from the closed forms in the test (hand-calculated
 //! numbers in the comments), never taken from the code under test.
@@ -17,9 +18,10 @@ mod common;
 
 use common::assert_close;
 use jouleon_core::circuit::templates::{
-    simulate_periodic, FlybackTemplate, JunctionTemperature, PeriodicTemplate, PushPullTemplate,
+    simulate_periodic, FlybackTemplate, JunctionTemperature, PeriodicResult, PeriodicTemplate,
+    PushPullTemplate, TemplateDevice,
 };
-use jouleon_core::circuit::{PeriodicMode, PeriodicOptions};
+use jouleon_core::circuit::{NodeId, PeriodicMode, PeriodicOptions};
 use jouleon_core::losses::{DiodeParams, EnergyScaling, MosfetParams};
 use jouleon_core::topology::{FlybackMode, FlybackOperatingPoint, PushPullOperatingPoint};
 use jouleon_core::Error;
@@ -281,11 +283,119 @@ fn flyback_mode1_matches_mode3_in_ccm() {
 }
 
 #[test]
-fn flyback_template_rejects_dcm_and_zero_leakage() {
+fn flyback_template_accepts_dcm_and_rejects_zero_leakage() {
     let dcm = FlybackTemplate::from_operating_point(&flyback(0.5, 1e-6), 1e-4, &fet(), &diode());
-    assert!(matches!(dcm, Err(Error::Unsupported(_))));
+    assert!(dcm.is_ok(), "{dcm:?}");
     let no_lk = FlybackTemplate::from_operating_point(&flyback(2.0, 0.0), 1e-4, &fet(), &diode());
     assert!(matches!(no_lk, Err(Error::InvalidParameter(_))));
+}
+
+/// Ideal switch and rectifier (no on-state drops, no switching energies).
+fn ideal_switch() -> TemplateDevice {
+    TemplateDevice::Resistive { r_on: 0.0 }
+}
+
+fn ideal_diode() -> TemplateDevice {
+    TemplateDevice::Diode(DiodeParams {
+        v_f0_ref: 0.0,
+        r_f_ref: 0.0,
+        e_rec_ref: 0.0,
+        ..diode()
+    })
+}
+
+/// Shooting with the tolerances the transformer templates reach reliably (ideal rectifiers
+/// leave a period-to-period noise of a few 1e-9 of the state, `FullBridgeTemplate` docs).
+fn shooting_opts(f_sw: f64) -> PeriodicOptions {
+    PeriodicOptions {
+        ss_tol: 1e-7,
+        loss_tol: 1e-5,
+        ..PeriodicOptions::new(PeriodicMode::Shooting, 1.0 / (100.0 * f_sw))
+    }
+}
+
+/// Average output voltage (V) of a converter template result with output node `out` and
+/// return node `ret` (`"0"` is ground).
+fn v_out(r: &PeriodicResult, out: &str, ret: &str) -> f64 {
+    let c = &r.template.circuit;
+    let w = &r.solution.waveforms;
+    let node = |n: &str| {
+        if n == "0" {
+            NodeId::GROUND
+        } else {
+            c.node(n).unwrap()
+        }
+    };
+    let (a, b) = (w.voltage(node(out)), w.voltage(node(ret)));
+    let v: Vec<f64> = a.iter().zip(&b).map(|(x, y)| x - y).collect();
+    w.integrate(&v, None, 0.0, r.solution.period) / r.solution.period
+}
+
+/// Flyback in DCM, mode 3 with ideal devices and 10 nH leakage (V23-CORE-07): the stored
+/// magnetizing energy ½·L_m·I_pk² per period, I_pk = V_in·D·T/(L_m + L_lk), reaches the
+/// current-sink load, so V_out = ½·L_m·I_pk²·f_sw/I_out, which is E&M's DCM conversion ratio
+/// M = D/√K, K = 2·L_m/(R·T_s) with R = V_out/I_out (Erickson & Maksimović, 3rd ed., ch. 5,
+/// buck-boost family; the turns ratio drops out of the energy balance). Hand numbers for
+/// L_lk → 0: D = 0.228218, I_pk = 1.095445 A, V_out = ½·1e-4·1.2·1e5/0.5 = 12 V.
+/// Error budget: the clamp takes from the magnetizing branch n·V_out·½·I_pk·t_r with
+/// t_r = L_lk·I_pk/(V_cl − n·V_out), relative n·V_out·L_lk/(L_m·(V_cl − n·V_out)) = 6.7e-5;
+/// the quasi-static off-state currents V/r_off ≈ 1e-7 A against 0.5 A. Tolerance 1e-3.
+#[test]
+fn flyback_dcm_mode3_conversion_ratio() {
+    let op = flyback(0.5, 1e-8);
+    let d = op.waveforms().unwrap().duty;
+    let tpl = FlybackTemplate {
+        operating_point: op,
+        c_out: 100e-6,
+        devices: vec![ideal_switch(), ideal_diode()],
+    };
+    let r = simulate_periodic(
+        &PeriodicTemplate::Flyback(tpl),
+        &JunctionTemperature::Fixed(25.0),
+        &shooting_opts(op.f_sw),
+    )
+    .unwrap();
+    let (l_m, l_lk, t) = (100e-6, 1e-8, 1e-5);
+    let i_pk = 48.0 * d * t / (l_m + l_lk);
+    let want = 0.5 * l_m * i_pk * i_pk / t / 0.5;
+    let v = v_out(&r, "out", "0");
+    assert_close(v, want, 1e-3, 0.0);
+    assert_close(want, 12.0, 2e-4, 0.0);
+    // M = D/√K at R = V_out/I_out.
+    let k = 2.0 * l_m / ((v / 0.5) * t);
+    assert_close(v / 48.0, d / k.sqrt(), 1e-3, 0.0);
+    // DCM: the rectifier current returns to zero before the next turn-on.
+    let i_d = r.current_stats("D").unwrap();
+    assert!(i_d.min.abs() < 1e-6, "{i_d:?}");
+    assert_close(i_d.avg, 0.5, 1e-4, 0.0);
+}
+
+/// Mode 1 against mode 3 in DCM (I_out = 0.5 A, L_lk = 1 µH, T_j = 100 °C): the switch
+/// current is the triangle 0 → I_pk in both modes (same duty), the rectifier triangle
+/// n·I_pk → 0 lasts L_m·I_pk/(n·(V_out + V_F)) in mode 3, where the energy balance of the
+/// current-sink load sets V_out + V_F to the mode-1 V_out. Differences: the leakage reset
+/// t_r = L_lk·I_pk/(V_cl − n·V_out) = 1e-6·1.1/36 = 31 ns (0.3 % of T) and the on-state drops
+/// on the energy split. Tolerance 1 % on the device losses and the clamp power.
+#[test]
+fn flyback_mode1_matches_mode3_in_dcm() {
+    let op = flyback(0.5, 1e-6);
+    let t_j = 100.0;
+    let m1 = op.losses(&fet(), &diode(), (t_j, t_j)).unwrap();
+    let tpl = FlybackTemplate::from_operating_point(&op, 100e-6, &fet(), &diode()).unwrap();
+    let r = simulate_periodic(
+        &PeriodicTemplate::Flyback(tpl),
+        &JunctionTemperature::Fixed(t_j),
+        &shooting_opts(op.f_sw),
+    )
+    .unwrap();
+    let sw = r.losses.devices[0].losses;
+    let rect = r.losses.devices[1].losses;
+    assert_close(sw.conduction, m1.switch.conduction, 1e-2, 0.0);
+    assert_close(sw.switching, m1.switch.switching, 1e-2, 0.0);
+    assert_close(rect.conduction, m1.rectifier.conduction, 1e-2, 0.0);
+    assert!(rect.switching.abs() <= 1e-6 * rect.conduction);
+    assert_close(r.power("V_cl").unwrap(), m1.p_clamp, 1e-2, 0.0);
+    assert_close(r.current_stats("D").unwrap().avg, 0.5, 1e-4, 0.0);
 }
 
 fn push_pull() -> PushPullOperatingPoint {
@@ -380,7 +490,7 @@ fn push_pull_losses_closed_form() {
 }
 
 #[test]
-fn push_pull_rejects_invalid_and_has_no_circuit_template_yet() {
+fn push_pull_rejects_invalid_operating_points() {
     for op in [
         PushPullOperatingPoint {
             v_out: 16.0, // ≥ V_in/n
@@ -397,6 +507,165 @@ fn push_pull_rejects_invalid_and_has_no_circuit_template_yet() {
     ] {
         assert!(matches!(op.validate(), Err(Error::InvalidParameter(_))));
     }
-    let t = PushPullTemplate::from_operating_point(&push_pull(), Vec::new());
-    assert!(matches!(t, Err(Error::Unsupported(_))));
+}
+
+fn push_pull_devices(switch: TemplateDevice, rectifier: TemplateDevice) -> Vec<TemplateDevice> {
+    vec![switch.clone(), switch, rectifier.clone(), rectifier]
+}
+
+fn fet_device() -> TemplateDevice {
+    TemplateDevice::Mosfet {
+        params: fet(),
+        body_diode: None,
+    }
+}
+
+#[test]
+fn push_pull_template_checks_devices_and_clamp() {
+    let op = push_pull();
+    let ok = PushPullTemplate::from_operating_point(
+        &op,
+        10e-6,
+        push_pull_devices(fet_device(), TemplateDevice::Diode(diode())),
+    )
+    .unwrap();
+    // Defaults: L_out = 7.5 µH (ripple 2 A), l_lk = 1e-3·n²·L_out, L_m = 100·n²·L_out,
+    // V_cl = 1.5·2·V_in = 72 V.
+    assert_close(ok.l_out, 7.5e-6, 1e-12, 0.0);
+    assert_close(ok.l_lk, 1e-3 * 2.25 * 7.5e-6, 1e-12, 0.0);
+    assert_close(ok.l_m, 100.0 * 2.25 * 7.5e-6, 1e-12, 0.0);
+    assert_close(ok.v_clamp, 72.0, 1e-12, 0.0);
+    assert_close(ok.duty, 0.375, 1e-12, 0.0);
+    let bad = [
+        // Three devices.
+        PushPullTemplate {
+            devices: ok.devices[..3].to_vec(),
+            ..ok.clone()
+        },
+        // A diode in a switch position.
+        PushPullTemplate {
+            devices: push_pull_devices(TemplateDevice::Diode(diode()), fet_device()),
+            ..ok.clone()
+        },
+        // The clamp would conduct while the other switch is on.
+        PushPullTemplate {
+            v_clamp: 48.0,
+            ..ok.clone()
+        },
+        PushPullTemplate {
+            duty: 0.5,
+            ..ok.clone()
+        },
+    ];
+    for t in bad {
+        assert!(
+            matches!(t.validate(), Err(Error::InvalidParameter(_))),
+            "{t:?}"
+        );
+    }
+    // No ripple: no output inductor to size.
+    let flat = PushPullOperatingPoint {
+        i_ripple: 0.0,
+        ..op
+    };
+    assert!(PushPullTemplate::from_operating_point(&flat, 10e-6, ok.devices.clone()).is_err());
+}
+
+/// Push-pull mode 3 with ideal devices (V23-CORE-07, issue #245): the averaged rectifier
+/// output is V_in/n during both on-times D·T and 0 in between, so V_out = 2·D·V_in/n
+/// (Erickson & Maksimović, 3rd ed., ch. 6, push-pull isolated buck: M = 2·D/n with
+/// n = N_p/N_s) = 2·0.375·24/1.5 = 12 V with the current-sink load (charge balance of C_out
+/// gives ⟨i_L⟩ = I_out, volt-second balance of L_out gives ⟨v_p⟩ = V_out). Error budget: the
+/// leakage commutation at each turn-on, t_c ≈ (leakage loop ≤ 1.5·l_lk/n² = 11 nH)·
+/// (I_v/2 = 4.5 A)/(V_in/n = 16 V) = 3.2 ns, loses at most t_c/(D·T) = 8.5e-4 of the
+/// volt-seconds; the clamp reset after each turn-off ends within 2 ns. Tolerance 2e-3.
+#[test]
+fn push_pull_mode3_conversion_ratio() {
+    let op = push_pull();
+    let tpl = PushPullTemplate::from_operating_point(
+        &op,
+        10e-6,
+        push_pull_devices(ideal_switch(), ideal_diode()),
+    )
+    .unwrap();
+    let r = simulate_periodic(
+        &PeriodicTemplate::PushPull(tpl),
+        &JunctionTemperature::Fixed(25.0),
+        // The only dissipation with ideal devices is the snubber R_sn (≈ 35 mW). Its 100 MHz
+        // ring after each commutation is integrated to the LTE tolerance (rel_tol 1e-4), so two
+        // periods with different step sequences differ by ≈ 2e-4 in dissipated power while the
+        // state residual is below 1e-9 (seen with h_max T/100 and T/1000 alike). The loss
+        // criterion is therefore relaxed to 1e-3; the state criterion ss_tol stays 1e-7.
+        &PeriodicOptions {
+            loss_tol: 1e-3,
+            ..shooting_opts(op.f_sw)
+        },
+    )
+    .unwrap();
+    let v = v_out(&r, "out", "m");
+    assert_close(v / 24.0, 2.0 * 0.375 / 1.5, 2e-3, 0.0);
+    assert!(v < 12.0, "the commutation can only lose volt-seconds: {v}");
+    // Charge balance: ⟨i_L⟩ = I_out, each rectifier carries half.
+    assert_close(r.current_stats("L_out").unwrap().avg, 10.0, 1e-6, 0.0);
+    for d in ["D_a", "D_b"] {
+        assert_close(r.current_stats(d).unwrap().avg, 5.0, 1e-4, 0.0);
+    }
+    // Output inductor ripple ΔI = 2 A at 2·f_sw (the template sizes L_out for it).
+    assert_close(r.current_stats("L_out").unwrap().pp(), 2.0, 1e-2, 0.0);
+    // Input power = output power for ideal devices, minus the clamp and snubber losses.
+    let p_in = -r.power("V_in").unwrap();
+    let p_loss = r.power("V_cl").unwrap() + r.power("R_sn").unwrap();
+    assert_close(p_in, v * 10.0 + p_loss, 1e-3, 0.0);
+}
+
+/// Mode 1 against mode 3 for the push-pull with the generic example MOSFETs and diodes at
+/// T_j = 25 °C (hand numbers of `push_pull_losses_closed_form`).
+///
+/// - Conduction (switches and rectifiers): same currents up to the magnetizing current
+///   (ripple ΔI_m = V_in·D·T/L_m = 24·3.75e-6/1.6875e-3 = 0.053 A, 0.7 % of I_p/n, which
+///   enters the RMS² by about ΔI_m²/12) and the commutation intervals (3 ns): 1 %.
+/// - Switch turn-off: hard in both modes, at I_p/n + ΔI_m/2 = 7.3333 + 0.0267 = 7.36 A in
+///   mode 3: E_off part 1e5·10e-6·7.36/10·0.48 = 0.3533 W (mode 1: 0.352 W at 7.333 A),
+///   1 %.
+/// - Switch turn-on and rectifier recovery: zero in mode 3. The leakage makes the turn-on
+///   a zero-current one and lets the outgoing rectifier's current fall to zero before it
+///   blocks; mode 1 (no leakage) charges E_on at I_v/n and E_rec at I_v/2.
+/// - Clamp: each turn-off resets the primary half's leakage l_lk/2 in series with the two
+///   secondary halves in parallel (n²·l_lk/(4·n²)), L_eff = 0.75·l_lk = 12.66 nH, against
+///   V_cl − V_in (the secondary freewheels, emf ≈ 0): P = 2·f_sw·½·L_eff·I_off²·V_cl/(V_cl −
+///   V_in) = 2e5·½·12.66e-9·7.36²·72/48 = 0.1028 W, 3 % (rectifier drops shift the emf).
+#[test]
+fn push_pull_mode1_matches_mode3() {
+    let op = push_pull();
+    let m1 = op
+        .losses([&fet(), &fet()], [&diode(), &diode()], [25.0; 4])
+        .unwrap();
+    let tpl = PushPullTemplate::from_operating_point(
+        &op,
+        PushPullTemplate::nominal_c_out(&op).unwrap(),
+        push_pull_devices(fet_device(), TemplateDevice::Diode(diode())),
+    )
+    .unwrap();
+    let r = simulate_periodic(
+        &PeriodicTemplate::PushPull(tpl),
+        &JunctionTemperature::Fixed(25.0),
+        &shooting_opts(op.f_sw),
+    )
+    .unwrap();
+    let i_off = 11.0 / 1.5 + 0.5 * 24.0 * 0.375e-5 / (100.0 * 2.25 * 7.5e-6);
+    for k in 0..2 {
+        let sw = r.losses.devices[k].losses;
+        let rect = r.losses.devices[2 + k].losses;
+        assert_close(sw.conduction, m1.switches[k].conduction, 1e-2, 0.0);
+        assert_close(sw.switching, 1e5 * 10e-6 * i_off / 10.0 * 0.48, 1e-2, 0.0);
+        assert!(sw.switching < m1.switches[k].switching);
+        assert_close(rect.conduction, m1.rectifiers[k].conduction, 1e-2, 0.0);
+        assert!(rect.switching.abs() <= 1e-6 * rect.conduction, "{rect:?}");
+    }
+    let l_eff = 0.75 * 1e-3 * 2.25 * 7.5e-6;
+    let p_clamp = 2.0 * 1e5 * 0.5 * l_eff * i_off * i_off * 72.0 / 48.0;
+    assert_close(r.power("V_cl").unwrap(), p_clamp, 3e-2, 0.0);
+    // Symmetry of the two halves.
+    let (a, b) = (r.losses.devices[0].losses, r.losses.devices[1].losses);
+    assert_close(a.total(), b.total(), 1e-4, 0.0);
 }

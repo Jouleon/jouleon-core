@@ -141,8 +141,22 @@ impl MnaSystem {
         self.b[k] = i;
     }
 
+    /// Adds v_a − v_b to row `br` (a voltage law without KCL columns, for an auxiliary
+    /// unknown that is not a branch current).
+    pub(crate) fn voltage_row(&mut self, br: usize, a: NodeId, b: NodeId) {
+        let k = Some(self.n_nodes + br);
+        self.add_a(k, row(a), 1.0);
+        self.add_a(k, row(b), -1.0);
+    }
+
+    /// Adds `v` to the matrix entry (row of branch `row_br`, column of branch `col_br`).
+    pub(crate) fn add_branch_entry(&mut self, row_br: usize, col_br: usize, v: f64) {
+        let (r, c) = (self.n_nodes + row_br, self.n_nodes + col_br);
+        self.a[r * self.dim + c] += v;
+    }
+
     /// Adds v to the right-hand side of branch row `br` (V or A).
-    fn branch_rhs(&mut self, br: usize, v: f64) {
+    pub(crate) fn branch_rhs(&mut self, br: usize, v: f64) {
         let k = self.n_nodes + br;
         self.b[k] += v;
     }

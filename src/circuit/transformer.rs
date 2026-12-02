@@ -252,7 +252,7 @@ pub(crate) struct Magnetics {
     pub refs: Vec<NodeId>,
 }
 
-fn find(p: &mut [usize], mut i: usize) -> usize {
+pub(super) fn find(p: &mut [usize], mut i: usize) -> usize {
     while p[i] != i {
         p[i] = p[p[i]];
         i = p[i];
@@ -260,7 +260,7 @@ fn find(p: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-fn union(p: &mut [usize], a: usize, b: usize) {
+pub(super) fn union(p: &mut [usize], a: usize, b: usize) {
     let (ra, rb) = (find(p, a), find(p, b));
     if ra != rb {
         p[ra.max(rb)] = ra.min(rb);
@@ -347,10 +347,26 @@ impl Magnetics {
         h: f64,
         method: StepMethod,
     ) {
+        self.stamp_matrix_rows(sys, map, h, |_| method);
+    }
+
+    /// [`Self::stamp_matrix`] with the integration rule chosen per branch row:
+    /// `method_of(element)` for the row of winding `element`. Each row is the discretisation
+    /// of its own winding equation v_k = R_k·i_k + Σ_j L_kj·di_j/dt, so the rows may use
+    /// different rules (the switching engine damps stiff off-state windings with backward
+    /// Euler, `switching` module docs).
+    pub fn stamp_matrix_rows(
+        &self,
+        sys: &mut MnaSystem,
+        map: &[Option<usize>],
+        h: f64,
+        method_of: impl Fn(usize) -> StepMethod,
+    ) {
         self.stamp_refs(sys);
         for g in &self.groups {
             for (k, &ek) in g.elements.iter().enumerate() {
                 let Some(bk) = map[ek] else { continue };
+                let method = method_of(ek);
                 let row = sys.branch_row(bk);
                 for (j, &ej) in g.elements.iter().enumerate() {
                     let Some(bj) = map[ej] else { continue };
@@ -371,9 +387,23 @@ impl Magnetics {
         method: StepMethod,
         hist: impl Fn(usize) -> &'h History,
     ) {
+        self.stamp_rhs_rows(sys, map, h, |_| method, hist);
+    }
+
+    /// [`Self::stamp_rhs`] with the integration rule `method_of(element)` per branch row (see
+    /// [`Self::stamp_matrix_rows`]).
+    pub fn stamp_rhs_rows<'h>(
+        &self,
+        sys: &mut MnaSystem,
+        map: &[Option<usize>],
+        h: f64,
+        method_of: impl Fn(usize) -> StepMethod,
+        hist: impl Fn(usize) -> &'h History,
+    ) {
         for g in &self.groups {
             for (k, &ek) in g.elements.iter().enumerate() {
                 let Some(bk) = map[ek] else { continue };
+                let method = method_of(ek);
                 let mut b = match method {
                     StepMethod::Trapezoidal => hist(ek).y,
                     _ => 0.0,
