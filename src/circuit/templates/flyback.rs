@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{check, TemplateCircuit, TemplateDevice};
 use crate::circuit::{Circuit, NodeId, Pwm, TransformerWinding, Waveform};
 use crate::losses::{DiodeParams, MosfetParams};
-use crate::topology::{FlybackMode, FlybackOperatingPoint};
+use crate::topology::FlybackOperatingPoint;
 use crate::{Error, Result};
 
 /// Part of the leakage inductance put on the secondary winding (referred to the primary),
@@ -14,7 +14,7 @@ use crate::{Error, Result};
 /// [`crate::topology::flyback`]), so the split does not change the model.
 pub const FLYBACK_SECONDARY_LEAKAGE_SHARE: f64 = 1e-3;
 
-/// Mode-2/3 circuit of the flyback converter in CCM.
+/// Mode-2/3 circuit of the flyback converter (CCM or DCM).
 ///
 /// Netlist (nodes `in`, `d`, `cl`, `s`, `out`; elements in this order):
 ///
@@ -38,9 +38,13 @@ pub const FLYBACK_SECONDARY_LEAKAGE_SHARE: f64 = 1e-3;
 /// voltage (V). Period T = 1/f_sw.
 ///
 /// The duty cycle is the mode-1 value ([`FlybackOperatingPoint::waveforms`], including the
-/// leakage divider). Only CCM is supported: in DCM the idle magnetizing current rings in
-/// loops of off-state elements, which the trapezoidal engine does not resolve
-/// ([`Error::Unsupported`]).
+/// leakage divider), in CCM and in DCM. In DCM the idle interval (switch, clamp and rectifier
+/// off) leaves both windings in loops of off-state elements only; the switching engine treats
+/// them as stiff off-state loops (quasi-static, module docs of `circuit::switching`), so the
+/// magnetizing current stays at its quasi-static value V/r_off instead of ringing (the
+/// output capacitance of the switch, which would ring with L_m in a real converter, is not
+/// modelled). With the current-sink load the DCM output voltage follows from the energy
+/// balance ½·L_m·I_pk²·f_sw = (V_out + rectifier drop)·I_out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlybackTemplate {
     /// Mode-1 operating point the circuit is built for (SI units; l_lk > 0 here).
@@ -79,25 +83,16 @@ impl FlybackTemplate {
         Ok(t)
     }
 
-    /// Checks the template: a valid operating point with l_lk > 0 (H) in CCM, c_out > 0 (F),
-    /// two devices: a switch, then a diode ([`Error::InvalidParameter`]);
-    /// [`Error::Unsupported`] for DCM.
+    /// Checks the template: a valid operating point with l_lk > 0 (H), c_out > 0 (F), two
+    /// devices: a switch, then a diode ([`Error::InvalidParameter`]).
     pub fn validate(&self) -> Result<()> {
         let op = &self.operating_point;
-        let w = op.waveforms()?;
+        op.waveforms()?;
         check("c_out", self.c_out, true, "F")?;
         if op.l_lk <= 0.0 {
             return Err(Error::InvalidParameter(
                 "the flyback circuit template needs a leakage inductance l_lk > 0 H (the \
                  transformer element has a leakage on every winding)"
-                    .into(),
-            ));
-        }
-        if w.mode == FlybackMode::Discontinuous {
-            return Err(Error::Unsupported(
-                "flyback in discontinuous conduction mode in the switching / shooting modes \
-                 (the idle magnetizing current rings in off-state loops); use the analytic \
-                 mode or a smaller L_m·f_sw / larger load"
                     .into(),
             ));
         }
@@ -138,7 +133,7 @@ impl FlybackTemplate {
         c.voltage_source("V_in", n_in, g, Waveform::Dc { value: op.v_in });
         let mut w2 = TransformerWinding::new(g, s, 1.0, 0.0, eps * op.l_lk / (n * n));
         // At t = 0 the leakage is reset (primary current 0) and the rectifier carries the
-        // magnetizing valley current n·I_v.
+        // magnetizing valley current n·I_v (0 in DCM).
         w2.i0 = n * w.i_valley;
         let w1 = TransformerWinding::new(n_in, d, n, 0.0, (1.0 - eps) * op.l_lk);
         c.transformer("T", op.l_m, &[w1, w2], None);

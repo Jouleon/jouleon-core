@@ -12,10 +12,9 @@
 //!   between two DC sources;
 //! - [`FullBridgeTemplate`]: isolated phase-shifted full bridge with diode (or ideal-diode
 //!   synchronous) rectifier, output LC and current-sink load;
-//! - [`FlybackTemplate`]: isolated flyback in CCM (DCM is [`Error::Unsupported`]);
-//! - [`PushPullTemplate`]: push-pull, not available in modes 2/3 yet
-//!   ([`Error::Unsupported`]; its mode-1 model exists, the circuit needs an engine extension,
-//!   see the module docs);
+//! - [`FlybackTemplate`]: isolated flyback with RCD clamp, CCM or DCM;
+//! - [`PushPullTemplate`]: push-pull with centre-tapped primary and secondary, drain clamps,
+//!   rectifier snubber, output LC and current-sink load;
 //! - [`CllcTemplate`], [`BidirectionalCllTemplate`]: v2.3.0 topologies that are still stubs
 //!   ([`Error::Unsupported`]) until their task V23-CORE-06.
 //!
@@ -52,7 +51,10 @@ pub use full_bridge::{
     FullBridgeTemplate, FULL_BRIDGE_L_M_FACTOR, FULL_BRIDGE_SNUBBER_RING, FULL_BRIDGE_V_RIPPLE,
 };
 pub use half_bridge::HalfBridgeTemplate;
-pub use push_pull::PushPullTemplate;
+pub use push_pull::{
+    PushPullTemplate, PUSH_PULL_CLAMP_FACTOR, PUSH_PULL_DEVICES, PUSH_PULL_LEAKAGE_FACTOR,
+    PUSH_PULL_L_M_FACTOR, PUSH_PULL_SNUBBER_RING, PUSH_PULL_V_RIPPLE,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -228,10 +230,9 @@ pub enum PeriodicTemplate {
     Dab(DabTemplate),
     /// Phase-shifted full bridge, period 1/f_sw, eight devices.
     FullBridge(FullBridgeTemplate),
-    /// Flyback converter in CCM (V23-CORE-05), period 1/f_sw.
+    /// Flyback converter, CCM or DCM, period 1/f_sw.
     Flyback(FlybackTemplate),
-    /// Push-pull template: not available in modes 2/3 yet ([`Error::Unsupported`],
-    /// [`PushPullTemplate`]).
+    /// Push-pull converter, period 1/f_sw, four devices.
     PushPull(PushPullTemplate),
     /// Cllc template (stub, V23-CORE-06).
     Cllc(CllcTemplate),
