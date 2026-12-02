@@ -1,71 +1,215 @@
 //! Push-pull converter (centre-tapped primary and secondary), simulation mode 1.
 //!
-//! **Stub** (V23-INT-01): the operating point below is the project-file contract (format
-//! v11, `jouleon_io::Study`); the loss model follows in V23-CORE-05 (#237), which may
-//! refine the fields.
+//! Circuit: two primary switches S_a, S_b, each from one end of a centre-tapped primary to
+//! ground (centre tap at V_in), centre-tapped secondary with two rectifiers (diodes, or
+//! MOSFETs as synchronous rectifiers, [`DiodeParams::synchronous_rectifier`]) and an output
+//! LC filter. n = N_p/N_s is the ratio of one primary half over one secondary half.
 //!
-//! Circuit: two primary switches on a centre-tapped primary, centre-tapped secondary with
-//! two rectifiers, output LC filter.
+//! # Model (ideal transformer, CCM of the output inductor)
+//!
+//! Erickson & Maksimović, *Fundamentals of Power Electronics*, 3rd ed. (2020), ch. 6
+//! (push-pull isolated buck converter): each switch conducts for D·T_s per switching period
+//! T_s = 1/f_sw (0 < D < ½, the two on-times are half a period apart), the rectified
+//! secondary voltage is V_in/n during both on-times and 0 in between, so the output inductor
+//! sees the frequency 2·f_sw and V_out = 2·D·V_in/n, i.e. D = n·V_out/(2·V_in) (the book's
+//! M = 2·n·D with its 1:n = N_p:N_s). Magnetizing current and leakage are neglected.
+//!
+//! - Output inductor: valley I_v = I_out − ΔI/2, peak I_p = I_out + ΔI/2 (CCM needs
+//!   I_v ≥ 0); trapezoidal current over every interval, mean square I_out² + ΔI²/12.
+//! - Switch a (and b): i_L/n during its own D·T: I_rms² = D·(I_out² + ΔI²/12)/n²; hard
+//!   turn-on at I_v/n and hard turn-off at I_p/n, both against the blocking voltage 2·V_in
+//!   (the off switch sees V_in plus the reflected V_in of the other half).
+//! - Rectifier a (and b): i_L during the on-time of switch a, i_L/2 during both freewheeling
+//!   intervals (both rectifiers conduct and share the current, the ideal transformer has
+//!   zero ampere-turns), 0 during the on-time of switch b: I_avg = I_out/2,
+//!   I_rms² = (I_out² + ΔI²/12)·(D + (½ − D)/2). Rectifier b turns off when switch a turns
+//!   on, at the commutated current I_v/2 against 2·V_in/n (reverse recovery once per period
+//!   per rectifier).
+//!
+//! The energies scale linearly like [`MosfetParams::switching_loss`]; conduction of the
+//! rectifiers is V_F0(T_j)·I_avg + r_F(T_j)·I_rms² (Graovac/Pürschel).
 
 use serde::{Deserialize, Serialize};
 
-use crate::losses::Losses;
+use crate::losses::{DiodeParams, Losses, MosfetParams};
 use crate::{Error, Result};
 
-/// Operating point of the push-pull converter (SI units, angles in rad).
+/// Operating point of the push-pull converter (SI units).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PushPullOperatingPoint {
     /// Input DC voltage in V (finite, > 0).
     pub v_in: f64,
-    /// Output DC voltage in V (finite, > 0).
+    /// Output DC voltage in V (finite, > 0, below V_in/n: D < ½).
     pub v_out: f64,
-    /// Output (load) DC current in A (finite, ≥ 0).
+    /// Output (load) DC current in A (finite, ≥ ΔI/2: CCM).
     pub i_out: f64,
     /// Turns ratio N_p/N_s of one primary half winding over one secondary half winding
     /// (dimensionless, finite, > 0).
     pub n: f64,
     /// Peak-to-peak output inductor ripple current in A (finite, ≥ 0).
     pub i_ripple: f64,
-    /// Switching frequency in Hz (finite, > 0).
+    /// Switching frequency of each switch in Hz (finite, > 0); the output inductor sees
+    /// 2·f_sw.
     pub f_sw: f64,
 }
 
-/// Mode-1 semiconductor losses of the push-pull converter at `op`: one [`Losses`] (W) per
-/// switch position, in the order of the study's part roles (`jouleon_io` template
-/// registry).
+/// Mode-1 losses of the push-pull converter, in W, per position (a, b).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PushPullLosses {
+    /// Primary switches a and b: conduction and switching loss in W.
+    pub switches: [Losses; 2],
+    /// Rectifiers a and b: conduction and reverse-recovery loss (as `switching`) in W.
+    pub rectifiers: [Losses; 2],
+}
+
+impl PushPullLosses {
+    /// Total semiconductor loss in W.
+    pub fn total(&self) -> f64 {
+        self.switches
+            .iter()
+            .chain(&self.rectifiers)
+            .map(Losses::total)
+            .sum()
+    }
+}
+
+fn invalid(m: String) -> Error {
+    Error::InvalidParameter(format!("push-pull operating point: {m}"))
+}
+
+impl PushPullOperatingPoint {
+    /// Checks the ranges stated on the fields ([`Error::InvalidParameter`]).
+    pub fn validate(&self) -> Result<()> {
+        let fields = [
+            ("v_in", self.v_in),
+            ("v_out", self.v_out),
+            ("i_out", self.i_out),
+            ("n", self.n),
+            ("i_ripple", self.i_ripple),
+            ("f_sw", self.f_sw),
+        ];
+        if let Some((name, x)) = fields.iter().find(|(_, x)| !x.is_finite()) {
+            return Err(invalid(format!("{name} = {x} must be finite")));
+        }
+        for (name, x) in [
+            ("v_in (V)", self.v_in),
+            ("v_out (V)", self.v_out),
+            ("n", self.n),
+            ("f_sw (Hz)", self.f_sw),
+        ] {
+            if x <= 0.0 {
+                return Err(invalid(format!("{name} = {x} must be > 0")));
+            }
+        }
+        if self.i_ripple < 0.0 {
+            return Err(invalid("i_ripple (A) must be >= 0".into()));
+        }
+        if self.v_out >= self.v_in / self.n {
+            return Err(invalid(format!(
+                "v_out = {} V must be below V_in/n = {} V (duty D < 1/2 per switch)",
+                self.v_out,
+                self.v_in / self.n
+            )));
+        }
+        if self.i_out < 0.5 * self.i_ripple {
+            return Err(invalid(format!(
+                "i_out = {} A below i_ripple/2 = {} A: the output inductor would enter DCM, \
+                 which the model does not cover",
+                self.i_out,
+                0.5 * self.i_ripple
+            )));
+        }
+        Ok(())
+    }
+
+    /// Duty cycle D = n·V_out/(2·V_in) of each switch (dimensionless, 0 < D < ½).
+    pub fn duty(&self) -> f64 {
+        self.n * self.v_out / (2.0 * self.v_in)
+    }
+
+    /// Output power V_out·I_out in W.
+    pub fn p_out(&self) -> Result<f64> {
+        self.validate()?;
+        super::finite_power("push-pull p_out", self.v_out * self.i_out)
+    }
+
+    /// Output inductance in H that gives the ripple ΔI (> 0):
+    /// L = (V_in/n − V_out)·D/(ΔI·f_sw) (rising slope over the on-time D·T).
+    pub fn output_inductance(&self) -> Result<f64> {
+        self.validate()?;
+        if self.i_ripple <= 0.0 {
+            return Err(invalid(
+                "i_ripple must be > 0 A to size the output inductor".into(),
+            ));
+        }
+        Ok((self.v_in / self.n - self.v_out) * self.duty() / (self.i_ripple * self.f_sw))
+    }
+
+    /// Mode-1 losses at the junction temperatures `t_j` (°C: switch a, switch b, rectifier a,
+    /// rectifier b) with the two (equal or different) switches and rectifiers. Model in the
+    /// module docs.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::validate`], [`MosfetParams::validate`], [`DiodeParams::validate`] and
+    /// of the temperature models; [`Error::InvalidParameter`] for a non-finite result.
+    pub fn losses(
+        &self,
+        switches: [&MosfetParams; 2],
+        rectifiers: [&DiodeParams; 2],
+        t_j: [f64; 4],
+    ) -> Result<PushPullLosses> {
+        self.validate()?;
+        let d = self.duty();
+        let (i, di, n, f) = (self.i_out, self.i_ripple, self.n, self.f_sw);
+        let ms = i * i + di * di / 12.0;
+        let (i_v, i_p) = (i - 0.5 * di, i + 0.5 * di);
+        let v_sw = 2.0 * self.v_in;
+        let mut sw = [Losses::default(); 2];
+        for (k, m) in switches.iter().enumerate() {
+            m.validate()?;
+            let e = (m.e_on_ref * i_v / n + m.e_off_ref * i_p / n) / m.i_ref * (v_sw / m.v_ref);
+            sw[k] = Losses {
+                conduction: m.r_ds_on_checked(t_j[k])? * d * ms / (n * n),
+                switching: f * e,
+            };
+        }
+        let mut rect = [Losses::default(); 2];
+        let i_rms = (ms * (d + 0.5 * (0.5 - d))).sqrt();
+        for (k, r) in rectifiers.iter().enumerate() {
+            r.validate()?;
+            rect[k] = Losses {
+                conduction: r.conduction_loss(0.5 * i, i_rms, t_j[2 + k])?,
+                switching: r.recovery_loss(0.5 * i_v, v_sw / n, f, t_j[2 + k])?,
+            };
+        }
+        let l = PushPullLosses {
+            switches: sw,
+            rectifiers: rect,
+        };
+        let finite = l
+            .switches
+            .iter()
+            .chain(&l.rectifiers)
+            .all(|x| x.conduction.is_finite() && x.switching.is_finite());
+        if finite {
+            Ok(l)
+        } else {
+            Err(invalid(format!("losses are not finite (overflow): {l:?}")))
+        }
+    }
+}
+
+/// Mode-1 losses of the push-pull converter at `op` ([`PushPullOperatingPoint::losses`]).
 ///
 /// # Errors
 ///
-/// Always [`Error::Unsupported`] until V23-CORE-05 implements the model.
-pub fn push_pull_losses(_op: &PushPullOperatingPoint) -> Result<Vec<Losses>> {
-    Err(Error::Unsupported(
-        "mode-1 losses of the push-pull converter (V23-CORE-05)".into(),
-    ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn op() -> PushPullOperatingPoint {
-        PushPullOperatingPoint {
-            v_in: 1.0,
-            v_out: 2.0,
-            i_out: 3.0,
-            n: 4.0,
-            i_ripple: 5.0,
-            f_sw: 6.0,
-        }
-    }
-
-    #[test]
-    fn stub_is_unsupported() {
-        assert!(matches!(
-            push_pull_losses(&op()),
-            Err(Error::Unsupported(_))
-        ));
-        let t =
-            crate::circuit::templates::PushPullTemplate::from_operating_point(&op(), Vec::new());
-        assert!(matches!(t, Err(Error::Unsupported(_))));
-    }
+/// As [`PushPullOperatingPoint::losses`].
+pub fn push_pull_losses(
+    op: &PushPullOperatingPoint,
+    switches: [&MosfetParams; 2],
+    rectifiers: [&DiodeParams; 2],
+    t_j: [f64; 4],
+) -> Result<PushPullLosses> {
+    op.losses(switches, rectifiers, t_j)
 }

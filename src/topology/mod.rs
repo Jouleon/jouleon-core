@@ -5,8 +5,8 @@
 //! layout.
 //! New topologies are added as sibling files and re-exported the same way.
 //!
-//! The topologies of v2.3.0 ([`boost`], [`dab`], [`full_bridge`], [`flyback`], [`push_pull`],
-//! [`cllc`], [`bidirectional_cll`]) are stubs so far: their operating points are the project
+//! [`flyback`] and [`push_pull`] are implemented (V23-CORE-05). The other topologies of v2.3.0
+//! ([`boost`], [`dab`], [`full_bridge`], [`cllc`], [`bidirectional_cll`]) are stubs so far: their operating points are the project
 //! file contract (format v11) and their loss functions return [`Error::Unsupported`] until
 //! the topology tasks V23-CORE-02 … 06 implement them.
 //!
@@ -35,13 +35,15 @@ pub use buck::{
 pub use cllc::{cllc_losses, CllcOperatingPoint};
 pub use commutation::HardSwitchedCurrents;
 pub use dab::{dab_losses, DabOperatingPoint};
-pub use flyback::{flyback_losses, FlybackOperatingPoint};
+pub use flyback::{
+    flyback_losses, FlybackLosses, FlybackMode, FlybackOperatingPoint, FlybackWaveforms,
+};
 pub use full_bridge::{full_bridge_losses, FullBridgeOperatingPoint};
 pub use half_bridge::{
     HalfBridgeLosses, HalfBridgeOperatingPoint, HalfBridgeSharedHeatsinkResult, HalfBridgeSwitch,
     HalfBridgeThermalResult,
 };
-pub use push_pull::{push_pull_losses, PushPullOperatingPoint};
+pub use push_pull::{push_pull_losses, PushPullLosses, PushPullOperatingPoint};
 
 use crate::thermal::SharedHeatsink;
 use crate::{Error, Result};
