@@ -8,14 +8,16 @@
 //!   midpoint;
 //! - [`B6Template`]: three-phase B6 inverter with sine PWM and R-L load per phase.
 //! - [`BoostTemplate`]: (synchronous or asynchronous) boost, R or constant-current load;
+//! - [`DabTemplate`]: dual active bridge (two full bridges, transformer, single phase shift)
+//!   between two DC sources;
 //! - [`FullBridgeTemplate`]: isolated phase-shifted full bridge with diode (or ideal-diode
 //!   synchronous) rectifier, output LC and current-sink load;
 //! - [`FlybackTemplate`]: isolated flyback in CCM (DCM is [`Error::Unsupported`]);
 //! - [`PushPullTemplate`]: push-pull, not available in modes 2/3 yet
 //!   ([`Error::Unsupported`]; its mode-1 model exists, the circuit needs an engine extension,
 //!   see the module docs);
-//! - [`DabTemplate`], [`CllcTemplate`], [`BidirectionalCllTemplate`]: v2.3.0 topologies that
-//!   are still stubs ([`Error::Unsupported`]) until their tasks V23-CORE-03 and V23-CORE-06.
+//! - [`CllcTemplate`], [`BidirectionalCllTemplate`]: v2.3.0 topologies that are still stubs
+//!   ([`Error::Unsupported`]) until their task V23-CORE-06.
 //!
 //! Each has `from_operating_point` to build the mode-3 circuit for a mode-1 operating point
 //! ([`crate::topology`]) with the same devices and load, so the two modes can be compared.
@@ -44,7 +46,7 @@ pub use bidirectional_cll::BidirectionalCllTemplate;
 pub use boost::BoostTemplate;
 pub use buck::{BuckLoad, BuckTemplate};
 pub use cllc::CllcTemplate;
-pub use dab::DabTemplate;
+pub use dab::{DabTemplate, DAB_L_M_PER_L_S, DAB_SWITCH_NAMES};
 pub use flyback::{FlybackTemplate, FLYBACK_SECONDARY_LEAKAGE_SHARE};
 pub use full_bridge::{
     FullBridgeTemplate, FULL_BRIDGE_L_M_FACTOR, FULL_BRIDGE_SNUBBER_RING, FULL_BRIDGE_V_RIPPLE,
@@ -222,7 +224,7 @@ pub enum PeriodicTemplate {
     B6(B6Template),
     /// Boost converter (synchronous or diode rectifier), period 1/f_sw.
     Boost(BoostTemplate),
-    /// Dab template (stub, V23-CORE-03).
+    /// Dual active bridge, period 1/f_sw.
     Dab(DabTemplate),
     /// Phase-shifted full bridge, period 1/f_sw, eight devices.
     FullBridge(FullBridgeTemplate),
