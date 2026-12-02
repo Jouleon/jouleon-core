@@ -197,6 +197,12 @@ pub struct FullBridgeWaveforms {
     pub i_leading: f64,
     /// Primary current at the lagging-leg transitions, I_0/n, in A.
     pub i_lagging: f64,
+    /// Energy ½·L_lk·(I_0/n)² in J stored in the leakage inductance at the lagging-leg
+    /// transition, the energy available to swing the lagging leg (the rectifier shorts the
+    /// secondary, so only L_lk drives the transition; Sabate et al., APEC 1990, lagging-leg
+    /// ZVS condition ½·L_lk·I² ≥ C_oss·V_in²). [`Self::zvs_lagging`] compares it with
+    /// C_oss·V_in² (module docs).
+    pub e_zvs_lagging: f64,
     /// True if the leading leg turns on at zero voltage (½·(L_lk + n²·L_o)·(I_p/n)² ≥
     /// C_oss·V_in²).
     pub zvs_leading: bool,
@@ -446,6 +452,7 @@ impl FullBridgeOperatingPoint {
             i_rectifier_avg: avg_rect,
             i_leading,
             i_lagging,
+            e_zvs_lagging: 0.5 * self.l_lk * i_lagging * i_lagging,
             zvs_leading: v_res_lead == 0.0,
             zvs_lagging: v_res_lag == 0.0,
             v_residual_leading: v_res_lead,
@@ -464,6 +471,7 @@ impl FullBridgeOperatingPoint {
             w.i_rectifier_avg,
             w.v_residual_leading,
             w.v_residual_lagging,
+            w.e_zvs_lagging,
         ];
         if all.iter().all(|x| x.is_finite()) {
             Ok(w)
@@ -747,6 +755,9 @@ mod tests {
         assert_eq!((w.i_valley, w.i_peak), (18.0, 22.0));
         assert!(rel(w.i_leading, 5.5) < 1e-12);
         assert!(rel(w.i_lagging, 18.173_913 / 4.0) < 1e-7);
+        // Lagging-leg ZVS energy ½·L_lk·(I_0/n)² = ½·5e-6·4.543 478² = 51.607 µJ.
+        assert!(rel(w.e_zvs_lagging, 0.5 * 5e-6 * (18.173_913 / 4.0f64).powi(2)) < 1e-7);
+        assert!(rel(w.e_zvs_lagging, 51.608e-6) < 1e-4);
         // Rectifier mean: the two rectifiers of a bridge leg share i_L, so I_out/2.
         assert!(rel(w.i_rectifier_avg, 10.0) < 1e-12);
     }
@@ -868,6 +879,8 @@ mod tests {
         };
         let w = below.waveforms().unwrap();
         assert!(w.zvs_lagging && w.zvs_leading, "{w:?}");
+        // At the boundary the stored energy equals C_oss·V_in².
+        assert!(rel(w.e_zvs_lagging, c_crit * 400.0 * 400.0) < 1e-12);
         let c = 2.0 * c_crit;
         let above = FullBridgeOperatingPoint { c_oss: c, ..op() };
         let w = above.waveforms().unwrap();

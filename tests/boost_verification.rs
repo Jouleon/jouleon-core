@@ -310,3 +310,36 @@ fn diode_forward_voltage_adds_v_f0_times_the_load_current() {
     let p = r.losses.devices[0].losses.conduction;
     assert!((p - 2.5).abs() < 2.5 * REL_TOL, "{p}");
 }
+
+/// Ripple from the inductance (V23-AI-02): during the on-time D_c·T the inductor sees V_in,
+/// so ΔI = V_in·D_c/(L·f_sw) (Erickson & Maksimović, 3rd ed., ch. 2, boost inductor
+/// ripple). 12 V → 48 V at 200 kHz: D_c = 1 − 12/48 = 0.75; L = 11.25 µH gives
+/// ΔI = 12·0.75/(11.25e-6·2e5) = 4 A, and L = 22.5 µH half of it.
+#[test]
+fn ripple_from_inductance_closed_form() {
+    let di = BoostOperatingPoint::ripple_from_inductance(12.0, 48.0, 11.25e-6, 2e5).unwrap();
+    assert!((di - 4.0).abs() < 1e-12, "{di}");
+    let op = BoostOperatingPoint::from_inductance(12.0, 48.0, 5.0, 22.5e-6, 2e5).unwrap();
+    assert!((op.i_ripple - 2.0).abs() < 1e-12, "{op:?}");
+    // The inverse of `inductance`.
+    assert!((op.inductance().unwrap() - 22.5e-6).abs() < 1e-18);
+    let f = BoostOperatingPoint::from_ripple_or_inductance;
+    // Both given and consistent (within the relative 1e-3): the ripple is used.
+    let op = f(12.0, 48.0, 5.0, 2e5, Some(4.002), Some(11.25e-6)).unwrap();
+    assert_eq!(op.i_ripple, 4.002);
+    // Both given and inconsistent, neither given, bad inductance: errors.
+    for r in [
+        f(12.0, 48.0, 5.0, 2e5, Some(2.0), Some(11.25e-6)),
+        f(12.0, 48.0, 5.0, 2e5, None, None),
+        f(12.0, 48.0, 5.0, 2e5, None, Some(0.0)),
+        f(12.0, 48.0, 5.0, 2e5, None, Some(f64::NAN)),
+        f(48.0, 12.0, 5.0, 2e5, None, Some(1e-6)),
+    ] {
+        assert!(
+            matches!(r, Err(jouleon_core::Error::InvalidParameter(_))),
+            "{r:?}"
+        );
+    }
+    let e = f(12.0, 48.0, 5.0, 2e5, Some(2.0), Some(11.25e-6)).unwrap_err();
+    assert!(e.to_string().contains("disagree"), "{e}");
+}

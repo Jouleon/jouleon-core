@@ -55,7 +55,7 @@ pub use half_bridge::{
     HalfBridgeLosses, HalfBridgeOperatingPoint, HalfBridgeSharedHeatsinkResult, HalfBridgeSwitch,
     HalfBridgeThermalResult,
 };
-pub use push_pull::{push_pull_losses, PushPullLosses, PushPullOperatingPoint};
+pub use push_pull::{push_pull_losses, PushPullLosses, PushPullOperatingPoint, PushPullWaveforms};
 pub use resonant::{
     PowerDirection, ResonantFha, ResonantLosses, ResonantSharedHeatsinkResult, ResonantSwitch,
     ResonantThermalResult, RESONANT_SWITCHES,
