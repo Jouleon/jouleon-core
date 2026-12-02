@@ -43,7 +43,7 @@ mod resonant;
 
 pub use b6::B6Template;
 pub use bidirectional_cll::{BidirectionalCllTemplate, CLL_SECONDARY_LEAKAGE_REL};
-pub use boost::BoostTemplate;
+pub use boost::{BoostTemplate, BOOST_V_RIPPLE};
 pub use buck::{BuckLoad, BuckTemplate};
 pub use cllc::CllcTemplate;
 pub use dab::{DabTemplate, DAB_L_M_PER_L_S, DAB_SWITCH_NAMES};
@@ -259,6 +259,19 @@ pub struct TemplateCircuit {
     pub x0: Vec<f64>,
 }
 
+/// Values of one transformer winding of a template circuit, as the template builds it (for a
+/// drawing of the circuit that must give the same netlist; the nodes are the template's).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TemplateWinding {
+    /// Turns N_k of the winding (dimensionless, > 0); the template docs give the ratio.
+    pub turns: f64,
+    /// Leakage inductance L_σ,k of the winding in H (> 0), on the winding's own side.
+    pub l_leak: f64,
+    /// Winding current into the dotted terminal at t = 0 in A (the start state of the
+    /// template circuit).
+    pub i0: f64,
+}
+
 impl PeriodicTemplate {
     /// Checks the template parameters ([`Error::InvalidParameter`]).
     pub fn validate(&self) -> Result<()> {
@@ -329,6 +342,27 @@ impl PeriodicTemplate {
             },
             _ => o,
         }
+    }
+
+    /// Output power in W of a steady state `result` of this template, for the templates whose
+    /// transferred power is a result of the simulation rather than an input: the resonant
+    /// templates ([`PeriodicTemplate::Cllc`], [`PeriodicTemplate::BidirectionalCll`]) between
+    /// two stiff DC sources, where the load follows from the tank (the first-harmonic
+    /// approximation of mode 1 may be far off or have no operating point). It is the average
+    /// power absorbed by the receiving source: `V_2` in [`PowerDirection::Forward`], `V_1` in
+    /// [`PowerDirection::Reverse`] (≥ 0 for a converter that transfers power in its
+    /// direction). `None` for every other template (their output power is set by the
+    /// operating point) or if the source is missing from `result`.
+    ///
+    /// [`PowerDirection::Forward`]: crate::topology::PowerDirection::Forward
+    /// [`PowerDirection::Reverse`]: crate::topology::PowerDirection::Reverse
+    pub fn simulated_p_out(&self, result: &PeriodicResult) -> Option<f64> {
+        let direction = match self {
+            PeriodicTemplate::Cllc(t) => t.operating_point.direction,
+            PeriodicTemplate::BidirectionalCll(t) => t.operating_point.direction,
+            _ => return None,
+        };
+        result.power(resonant::receiving_source(direction))
     }
 
     /// The circuit with the device on-state parameters at junction temperatures `t_j` (°C,

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{check, prune_nodes, TemplateCircuit, TemplateDevice};
+use super::{check, prune_nodes, TemplateCircuit, TemplateDevice, TemplateWinding};
 use crate::circuit::{Circuit, NodeId, Pwm, TransformerWinding, Waveform};
 use crate::topology::PushPullOperatingPoint;
 use crate::{Error, Result};
@@ -269,6 +269,24 @@ impl PushPullTemplate {
         self.i_load - 0.5 * d_i
     }
 
+    /// The four windings `T`, `T.2`, `T.3`, `T.4` of the template circuit (type docs): the
+    /// primary halves with n turns and L_σ = l_lk/2, start current 0 A; the secondary halves
+    /// with 1 turn and L_σ = l_lk/(2·n²), start currents −I_v/2 (`T.3`, half b) and +I_v/2
+    /// (`T.4`, half a) into the dots, I_v = [`Self::i_valley`] (each half carries half the
+    /// output-inductor current while both rectifiers freewheel at t = 0).
+    pub fn windings(&self) -> [TemplateWinding; 4] {
+        let n = self.n;
+        let (l_p, l_s) = (0.5 * self.l_lk, 0.5 * self.l_lk / (n * n));
+        let i_v = self.i_valley();
+        let w = |turns, l_leak, i0| TemplateWinding { turns, l_leak, i0 };
+        [
+            w(n, l_p, 0.0),
+            w(n, l_p, 0.0),
+            w(1.0, l_s, -0.5 * i_v),
+            w(1.0, l_s, 0.5 * i_v),
+        ]
+    }
+
     /// The circuit at junction temperatures `t_j` (°C, one per device).
     pub(super) fn build(&self, t_j: &[f64]) -> Result<TemplateCircuit> {
         let mut c = Circuit::new();
@@ -291,20 +309,15 @@ impl PushPullTemplate {
         // current; output voltage 2·D·V_in/n.
         let i_v = self.i_valley();
         let v0 = 2.0 * self.duty * self.v_in / n;
-        let w = |a, b, turns, l_leak, i0| TransformerWinding {
-            i0,
-            ..TransformerWinding::new(a, b, turns, 0.0, l_leak)
+        let [t1, t2, t3, t4] = self.windings();
+        let w = |a, b, tw: TemplateWinding| TransformerWinding {
+            i0: tw.i0,
+            ..TransformerWinding::new(a, b, tw.turns, 0.0, tw.l_leak)
         };
-        let (l_p, l_s) = (0.5 * self.l_lk, 0.5 * self.l_lk / (n * n));
         c.transformer(
             "T",
             self.l_m,
-            &[
-                w(da, n_in, n, l_p, 0.0),
-                w(n_in, db, n, l_p, 0.0),
-                w(sb, m, 1.0, l_s, -0.5 * i_v),
-                w(m, sa, 1.0, l_s, 0.5 * i_v),
-            ],
+            &[w(da, n_in, t1), w(n_in, db, t2), w(sb, m, t3), w(m, sa, t4)],
             None,
         );
         let gates = self.gates();
@@ -338,7 +351,7 @@ impl PushPullTemplate {
             circuit: c,
             devices: specs,
             period: 1.0 / self.f_sw,
-            x0: vec![0.0, 0.0, -0.5 * i_v, 0.5 * i_v, 0.0, i_v, v0],
+            x0: vec![t1.i0, t2.i0, t3.i0, t4.i0, 0.0, i_v, v0],
         })
     }
 }

@@ -8,6 +8,10 @@ use crate::losses::MosfetParams;
 use crate::topology::{BoostOperatingPoint, BoostRectifier};
 use crate::{Error, Result};
 
+/// Relative peak-to-peak output-voltage ripple (dimensionless) that
+/// [`BoostTemplate::nominal_c_out`] sizes the output capacitor for.
+pub const BOOST_V_RIPPLE: f64 = 0.01;
+
 /// Boost converter: input source, inductor with series resistance, low-side switch Q to
 /// ground, high-side rectifier (diode: asynchronous boost, or MOSFET: synchronous boost) to
 /// the output, output capacitor with ESR, load.
@@ -104,6 +108,24 @@ impl BoostTemplate {
         };
         t.validate()?;
         Ok(t)
+    }
+
+    /// Output capacitance in F for a peak-to-peak output-voltage ripple of
+    /// [`BOOST_V_RIPPLE`]·V_out: `C = I_pk·D/(f_sw·ΔV)` with the duty D and the inductor peak
+    /// current I_pk of [`BoostOperatingPoint::waveform`] (`synchronous`: MOSFET rectifier,
+    /// else diode). While Q is on (D·T) the capacitor alone feeds the load, so ΔV =
+    /// I_out·D/(f_sw·C) (Erickson & Maksimović, *Fundamentals of Power Electronics*, 3rd ed.,
+    /// ch. 2, output voltage ripple of the boost); I_pk ≥ I_out makes the value an upper
+    /// bound.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point or a non-positive result.
+    pub fn nominal_c_out(op: &BoostOperatingPoint, synchronous: bool) -> Result<f64> {
+        let w = op.waveform(synchronous)?;
+        let c = w.i_peak * w.duty / (op.f_sw * BOOST_V_RIPPLE * op.v_out);
+        check("c_out", c, true, "F")?;
+        Ok(c)
     }
 
     /// Checks the ranges stated on the fields ([`Error::InvalidParameter`]).
@@ -256,6 +278,19 @@ mod tests {
             i_ripple: 4.0,
             f_sw: 200e3,
         }
+    }
+
+    /// C = I_pk·D/(f_sw·0.01·V_out) by hand: D = 0.75, I_L = 5·48/12 = 20 A, I_pk = 22 A,
+    /// C = 22·0.75/(200e3·0.48) = 171.875 µF (Erickson & Maksimović ch. 2 with I_pk ≥ I_out).
+    #[test]
+    fn nominal_c_out_by_hand() {
+        let c = BoostTemplate::nominal_c_out(&op(), true).unwrap();
+        assert!((c - 171.875e-6).abs() < 1e-18, "{c}");
+        let flat = BoostOperatingPoint {
+            v_out: 12.0,
+            ..op()
+        };
+        assert!(BoostTemplate::nominal_c_out(&flat, true).is_err());
     }
 
     #[test]

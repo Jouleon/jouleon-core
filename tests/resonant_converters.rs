@@ -447,11 +447,14 @@ fn cll_mode3_matches_the_fha_gain_near_resonance() {
     // Forward 33 V at k = 1.035 (M = 0.917).
     let o = cll(33.0, 145e3, PowerDirection::Forward);
     let t = BidirectionalCllTemplate::from_operating_point(&o, near_ideal(12.5)).unwrap();
-    let r = mode3(PeriodicTemplate::BidirectionalCll(t), o.f_sw, 100.0);
+    let pt = PeriodicTemplate::BidirectionalCll(t);
+    let r = mode3(pt.clone(), o.f_sw, 100.0);
     assert_energy_balance(&r, "CLL forward");
-    // Element power is absorbed power: V_2 absorbs the transferred power.
+    // Element power is absorbed power: V_2 absorbs the transferred power, the template's
+    // simulated output power.
     let p_2 = power(&r, "V_2");
     assert!(p_2 > 0.0);
+    assert_eq!(pt.simulated_p_out(&r), Some(p_2));
     let r_ac = 8.0 * 12.5 * 12.5 * (33.0 * 33.0 / p_2) / (PI * PI);
     let m = hillers_eq3(o.f_sw / o.f_r(), 1.0, z_0 / r_ac);
     assert!(
@@ -462,10 +465,12 @@ fn cll_mode3_matches_the_fha_gain_near_resonance() {
     // Reverse 40 V at k = 1.035 (M_rev = 0.9).
     let o = cll(40.0, 145e3, PowerDirection::Reverse);
     let t = BidirectionalCllTemplate::from_operating_point(&o, near_ideal(12.5)).unwrap();
-    let r = mode3(PeriodicTemplate::BidirectionalCll(t), o.f_sw, 100.0);
+    let pt = PeriodicTemplate::BidirectionalCll(t);
+    let r = mode3(pt.clone(), o.f_sw, 100.0);
     assert_energy_balance(&r, "CLL reverse");
     let p_1 = power(&r, "V_1");
     assert!(p_1 > 0.0);
+    assert_eq!(pt.simulated_p_out(&r), Some(p_1));
     let r_ac = 8.0 * (450.0 * 450.0 / p_1) / (PI * PI);
     let m = hillers_eq6(o.f_sw / o.f_r(), z_0 / r_ac);
     assert!(

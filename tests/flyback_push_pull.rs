@@ -77,6 +77,33 @@ fn flyback(i_out: f64, l_lk: f64) -> FlybackOperatingPoint {
     }
 }
 
+/// The windings the flyback template builds (and its schematic draws): the leakage split
+/// keeps the total L_lk referred to the primary, (1 − ε)·L_lk + n²·ε·L_lk/n² = L_lk, and the
+/// secondary starts with the magnetizing valley current referred to it, n·I_v (CCM: I_v =
+/// I_m − ΔI/2 with I_m = I_out/(n·(1 − D)), ΔI = V_in·D/(f_sw·L_m) for L_lk = 0, 0.7 A
+/// here; DCM: 0 A).
+#[test]
+fn flyback_template_windings() {
+    use jouleon_core::circuit::templates::{FlybackTemplate, FLYBACK_SECONDARY_LEAKAGE_SHARE};
+    let op = flyback(2.0, 2e-6);
+    let [w1, w2] = FlybackTemplate::windings(&op).unwrap();
+    assert_eq!((w1.turns, w2.turns), (2.0, 1.0));
+    assert_close(w1.l_leak + 4.0 * w2.l_leak, 2e-6, 1e-15, 0.0);
+    assert_close(
+        w2.l_leak,
+        FLYBACK_SECONDARY_LEAKAGE_SHARE * 2e-6 / 4.0,
+        1e-15,
+        0.0,
+    );
+    assert_eq!(w1.i0, 0.0);
+    let i_v = op.waveforms().unwrap().i_valley;
+    assert_close(w2.i0, 2.0 * i_v, 1e-15, 0.0);
+    let [_, w2] = FlybackTemplate::windings(&flyback(2.0, 0.0)).unwrap();
+    assert_close(w2.i0, 2.0 * 0.7, 1e-12, 0.0);
+    let gate = FlybackTemplate::gate(&op).unwrap();
+    assert_eq!(gate.duty, op.waveforms().unwrap().duty);
+}
+
 /// CCM without leakage: D = n·M/(1 + n·M) = 2·0.25/1.5 = 1/3 (E&M, M = D/((1 − D)·n));
 /// I_m = I_out/(n·(1 − D)) = 2/(2·2/3) = 1.5 A; ΔI = V_in·D·T/L_m = 48·(1/3)·1e-5/1e-4 =
 /// 1.6 A, so I_v = 0.7 A, I_pk = 2.3 A.
@@ -555,6 +582,20 @@ fn push_pull_template_checks_devices_and_clamp() {
     assert_close(ok.l_m, 100.0 * 2.25 * 7.5e-6, 1e-12, 0.0);
     assert_close(ok.v_clamp, 72.0, 1e-12, 0.0);
     assert_close(ok.duty, 0.375, 1e-12, 0.0);
+    // Windings (template docs): primary halves n turns, l_lk/2; secondary halves 1 turn,
+    // l_lk/(2·n²), carrying ∓I_v/2 at t = 0 with I_v = I_out − ΔI/2 (the ideal ripple of
+    // L_out is ΔI).
+    let w = ok.windings();
+    let i_v = op.i_out - 0.5 * op.i_ripple;
+    for k in 0..2 {
+        assert_close(w[k].turns, 1.5, 1e-15, 0.0);
+        assert_close(w[k].l_leak, 0.5 * ok.l_lk, 1e-15, 0.0);
+        assert_eq!(w[k].i0, 0.0);
+        assert_close(w[2 + k].turns, 1.0, 1e-15, 0.0);
+        assert_close(w[2 + k].l_leak, 0.5 * ok.l_lk / 2.25, 1e-15, 0.0);
+    }
+    assert_close(w[2].i0, -0.5 * i_v, 1e-12, 0.0);
+    assert_close(w[3].i0, 0.5 * i_v, 1e-12, 0.0);
     let bad = [
         // Three devices.
         PushPullTemplate {

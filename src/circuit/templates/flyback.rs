@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{check, TemplateCircuit, TemplateDevice};
+use super::{check, TemplateCircuit, TemplateDevice, TemplateWinding};
 use crate::circuit::{Circuit, NodeId, Pwm, TransformerWinding, Waveform};
 use crate::losses::{DiodeParams, MosfetParams};
 use crate::topology::FlybackOperatingPoint;
@@ -117,12 +117,49 @@ impl FlybackTemplate {
         self.devices.iter().try_for_each(TemplateDevice::validate)
     }
 
-    /// The circuit at junction temperatures `t_j` (°C, one per device).
-    pub(super) fn build(&self, t_j: &[f64]) -> Result<TemplateCircuit> {
-        let op = &self.operating_point;
+    /// The two windings `T` (primary) and `T.2` (secondary) of the template circuit of `op`:
+    /// N_1 = n, L_σ1 = (1 − ε)·L_lk; N_2 = 1, L_σ2 = ε·L_lk/n² (ε =
+    /// [`FLYBACK_SECONDARY_LEAKAGE_SHARE`], the total leakage referred to the primary stays
+    /// L_lk); start currents 0 A (primary, the leakage is reset) and n·I_v (secondary: the
+    /// rectifier carries the magnetizing valley current I_v of
+    /// [`FlybackOperatingPoint::waveforms`] referred to the secondary, 0 in DCM).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FlybackOperatingPoint::waveforms`].
+    pub fn windings(op: &FlybackOperatingPoint) -> Result<[TemplateWinding; 2]> {
         let w = op.waveforms()?;
         let n = op.n;
         let eps = FLYBACK_SECONDARY_LEAKAGE_SHARE;
+        Ok([
+            TemplateWinding {
+                turns: n,
+                l_leak: (1.0 - eps) * op.l_lk,
+                i0: 0.0,
+            },
+            TemplateWinding {
+                turns: 1.0,
+                l_leak: eps * op.l_lk / (n * n),
+                i0: n * w.i_valley,
+            },
+        ])
+    }
+
+    /// Gate signal of the primary switch `S` for `op`: on during [0, D·T) with the duty of
+    /// [`FlybackOperatingPoint::waveforms`] (including the leakage divider), T = 1/f_sw.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FlybackOperatingPoint::waveforms`].
+    pub fn gate(op: &FlybackOperatingPoint) -> Result<Pwm> {
+        Ok(Pwm::new(op.f_sw, op.waveforms()?.duty))
+    }
+
+    /// The circuit at junction temperatures `t_j` (°C, one per device).
+    pub(super) fn build(&self, t_j: &[f64]) -> Result<TemplateCircuit> {
+        let op = &self.operating_point;
+        let n = op.n;
+        let [tw1, tw2] = Self::windings(op)?;
         let mut c = Circuit::new();
         let g = NodeId::GROUND;
         let n_in = c.add_node("in");
@@ -131,13 +168,14 @@ impl FlybackTemplate {
         let s = c.add_node("s");
         let out = c.add_node("out");
         c.voltage_source("V_in", n_in, g, Waveform::Dc { value: op.v_in });
-        let mut w2 = TransformerWinding::new(g, s, 1.0, 0.0, eps * op.l_lk / (n * n));
         // At t = 0 the leakage is reset (primary current 0) and the rectifier carries the
-        // magnetizing valley current n·I_v (0 in DCM).
-        w2.i0 = n * w.i_valley;
-        let w1 = TransformerWinding::new(n_in, d, n, 0.0, (1.0 - eps) * op.l_lk);
+        // magnetizing valley current n·I_v (0 in DCM), see [`Self::windings`].
+        let mut w2 = TransformerWinding::new(g, s, tw2.turns, 0.0, tw2.l_leak);
+        w2.i0 = tw2.i0;
+        let mut w1 = TransformerWinding::new(n_in, d, tw1.turns, 0.0, tw1.l_leak);
+        w1.i0 = tw1.i0;
         c.transformer("T", op.l_m, &[w1, w2], None);
-        let gate = Pwm::new(op.f_sw, w.duty);
+        let gate = Self::gate(op)?;
         let sw = self.devices[0].add(&mut c, "S", (d, g), &gate, t_j[0], op.v_in + op.v_clamp)?;
         c.diode("D_cl", d, cl, 0.0, super::TEMPLATE_R_OFF, 0.0);
         c.voltage_source("V_cl", cl, n_in, Waveform::Dc { value: op.v_clamp });
@@ -149,7 +187,7 @@ impl FlybackTemplate {
             circuit: c,
             devices: vec![sw, rect],
             period: 1.0 / op.f_sw,
-            x0: vec![0.0, n * w.i_valley, op.v_out],
+            x0: vec![tw1.i0, tw2.i0, op.v_out],
         })
     }
 }
