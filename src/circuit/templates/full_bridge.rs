@@ -39,7 +39,7 @@ pub const FULL_BRIDGE_SNUBBER_RING: f64 = 300.0;
 /// leakage split equally between the windings, full-bridge rectifier, output inductor,
 /// output capacitor and a constant-current load.
 ///
-/// Netlist (nodes `in`, `a`, `b`, `s1`, `s2`, `p`, `m`, `out`, `x`; elements in this order):
+/// Netlist (nodes `in`, `a`, `b`, `s1`, `s2`, `p`, `m`, `x`, `out`; elements in this order):
 ///
 /// ```text
 /// V_in: in → 0 (v_in)
@@ -51,7 +51,7 @@ pub const FULL_BRIDGE_SNUBBER_RING: f64 = 300.0;
 /// ```
 ///
 /// The snubber R_sn–C_sn is explained at [`FULL_BRIDGE_SNUBBER_RING`]. The secondary (nodes
-/// `s1` … `out`, `x`) is galvanically isolated; the solver references it
+/// `s1` … `out`) is galvanically isolated; the solver references it
 /// (`crate::circuit::transformer`). Device elements as in [`TemplateDevice`] (a MOSFET body
 /// diode is `"{name}.body"`). Devices (order of the study's part roles): 0–3 = `Q_AU`, `Q_AL`,
 /// `Q_BU`, `Q_BL`, 4–7 = `D_AU`, `D_AL`, `D_BU`, `D_BL`. States: winding currents of `T` and
@@ -223,8 +223,10 @@ impl FullBridgeTemplate {
         let s2 = c.add_node("s2");
         let p = c.add_node("p");
         let m = c.add_node("m");
-        let out = c.add_node("out");
+        // `x` before `out`: the order in which the elements below first use them (the node
+        // numbering of the hand-placed schematic of jouleon-io).
         let x = c.add_node("x");
+        let out = c.add_node("out");
         c.voltage_source("V_in", n_in, g, Waveform::Dc { value: self.v_in });
         let gates = self.gates();
         let primary = [

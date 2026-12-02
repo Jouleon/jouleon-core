@@ -145,9 +145,15 @@ pub struct FullBridgeOperatingPoint {
     pub f_sw: f64,
     /// Energy-equivalent output capacitance C_o(er) of each primary switch plus any external
     /// capacitance across it, in F (finite, ≥ 0; default 0: lossless transitions). Sets the
-    /// ZVS condition and the capacitive turn-on loss (module documentation).
-    #[serde(default)]
+    /// ZVS condition and the capacitive turn-on loss (module documentation). Not serialised
+    /// when 0, so a project file without it stays as written.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub c_oss: f64,
+}
+
+/// Serde helper: `x == 0`.
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
 }
 
 /// Waveform quantities of the phase-shifted full bridge at an operating point (module
