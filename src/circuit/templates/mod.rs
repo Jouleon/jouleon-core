@@ -8,9 +8,14 @@
 //!   midpoint;
 //! - [`B6Template`]: three-phase B6 inverter with sine PWM and R-L load per phase.
 //! - [`BoostTemplate`]: (synchronous or asynchronous) boost, R or constant-current load;
-//! - [`DabTemplate`], [`FullBridgeTemplate`], [`FlybackTemplate`],
-//!   [`PushPullTemplate`], [`CllcTemplate`], [`BidirectionalCllTemplate`]: the v2.3.0
-//!   topologies, stubs so far ([`Error::Unsupported`]) until their tasks V23-CORE-02 … 06.
+//! - [`FullBridgeTemplate`]: isolated phase-shifted full bridge with diode (or ideal-diode
+//!   synchronous) rectifier, output LC and current-sink load;
+//! - [`FlybackTemplate`]: isolated flyback in CCM (DCM is [`Error::Unsupported`]);
+//! - [`PushPullTemplate`]: push-pull, not available in modes 2/3 yet
+//!   ([`Error::Unsupported`]; its mode-1 model exists, the circuit needs an engine extension,
+//!   see the module docs);
+//! - [`DabTemplate`], [`CllcTemplate`], [`BidirectionalCllTemplate`]: v2.3.0 topologies that
+//!   are still stubs ([`Error::Unsupported`]) until their tasks V23-CORE-03 and V23-CORE-06.
 //!
 //! Each has `from_operating_point` to build the mode-3 circuit for a mode-1 operating point
 //! ([`crate::topology`]) with the same devices and load, so the two modes can be compared.
@@ -41,7 +46,9 @@ pub use buck::{BuckLoad, BuckTemplate};
 pub use cllc::CllcTemplate;
 pub use dab::DabTemplate;
 pub use flyback::{FlybackTemplate, FLYBACK_SECONDARY_LEAKAGE_SHARE};
-pub use full_bridge::FullBridgeTemplate;
+pub use full_bridge::{
+    FullBridgeTemplate, FULL_BRIDGE_L_M_FACTOR, FULL_BRIDGE_SNUBBER_RING, FULL_BRIDGE_V_RIPPLE,
+};
 pub use half_bridge::HalfBridgeTemplate;
 pub use push_pull::PushPullTemplate;
 
@@ -217,7 +224,7 @@ pub enum PeriodicTemplate {
     Boost(BoostTemplate),
     /// Dab template (stub, V23-CORE-03).
     Dab(DabTemplate),
-    /// FullBridge template (stub, V23-CORE-04).
+    /// Phase-shifted full bridge, period 1/f_sw, eight devices.
     FullBridge(FullBridgeTemplate),
     /// Flyback converter in CCM (V23-CORE-05), period 1/f_sw.
     Flyback(FlybackTemplate),

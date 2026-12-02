@@ -5,11 +5,11 @@
 //! layout.
 //! New topologies are added as sibling files and re-exported the same way.
 //!
-//! The topologies of v2.3.0 are implemented step by step ([`boost`]: V23-CORE-02, [`flyback`] and
-//! [`push_pull`]: V23-CORE-05); the others ([`dab`], [`full_bridge`], [`cllc`], [`bidirectional_cll`])
-//! are stubs so far: their operating points are the project
-//! file contract (format v11) and their loss functions return [`Error::Unsupported`] until
-//! the topology tasks V23-CORE-02 … 06 implement them.
+//! The topologies of v2.3.0 are implemented step by step ([`boost`]: V23-CORE-02,
+//! [`full_bridge`]: V23-CORE-04, [`flyback`] and [`push_pull`]: V23-CORE-05); the others
+//! ([`dab`], [`cllc`], [`bidirectional_cll`]) are stubs so far: their operating points are the
+//! project file contract (format v11) and their loss functions return [`Error::Unsupported`]
+//! until the topology tasks V23-CORE-03 and V23-CORE-06 implement them.
 //!
 //! Every topology defines its output power `p_out()` in W; [`efficiency`] turns it and the
 //! semiconductor loss into an efficiency.
@@ -42,7 +42,11 @@ pub use dab::{dab_losses, DabOperatingPoint};
 pub use flyback::{
     flyback_losses, FlybackLosses, FlybackMode, FlybackOperatingPoint, FlybackWaveforms,
 };
-pub use full_bridge::{full_bridge_losses, FullBridgeOperatingPoint};
+pub use full_bridge::{
+    full_bridge_losses, synchronous_rectifier, FullBridgeLosses, FullBridgeOperatingPoint,
+    FullBridgeSharedHeatsinkResult, FullBridgeThermalResult, FullBridgeWaveforms,
+    FULL_BRIDGE_DEVICES, FULL_BRIDGE_POSITIONS,
+};
 pub use half_bridge::{
     HalfBridgeLosses, HalfBridgeOperatingPoint, HalfBridgeSharedHeatsinkResult, HalfBridgeSwitch,
     HalfBridgeThermalResult,
