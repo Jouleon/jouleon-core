@@ -24,6 +24,19 @@ use jouleon_core::circuit::templates::{
 use jouleon_core::circuit::{NodeId, PeriodicMode, PeriodicOptions};
 use jouleon_core::losses::{DiodeParams, EnergyScaling, MosfetParams};
 use jouleon_core::topology::{FlybackMode, FlybackOperatingPoint, PushPullOperatingPoint};
+
+/// Mean and mean square over one period (t in units of T) of `i(t)` by the midpoint rule with
+/// `steps` points: an integration of the piecewise-linear waveform drawn in each test,
+/// independent of the closed forms under test.
+fn mean_and_ms(steps: usize, i: impl Fn(f64) -> f64) -> (f64, f64) {
+    let (mut s1, mut s2) = (0.0, 0.0);
+    for k in 0..steps {
+        let x = i((k as f64 + 0.5) / steps as f64);
+        s1 += x;
+        s2 += x * x;
+    }
+    (s1 / steps as f64, s2 / steps as f64)
+}
 use jouleon_core::Error;
 
 /// Generic example MOSFET (not a real part).
@@ -372,10 +385,11 @@ fn flyback_dcm_mode3_conversion_ratio() {
 
 /// Mode 1 against mode 3 in DCM (I_out = 0.5 A, L_lk = 1 µH, T_j = 100 °C): the switch
 /// current is the triangle 0 → I_pk in both modes (same duty), the rectifier triangle
-/// n·I_pk → 0 lasts L_m·I_pk/(n·(V_out + V_F)) in mode 3, where the energy balance of the
-/// current-sink load sets V_out + V_F to the mode-1 V_out. Differences: the leakage reset
-/// t_r = L_lk·I_pk/(V_cl − n·V_out) = 1e-6·1.1/36 = 31 ns (0.3 % of T) and the on-state drops
-/// on the energy split. Tolerance 1 % on the device losses and the clamp power.
+/// 0 → n·i_m(t_r) → 0 (rise during the leakage reset t_r = L_lk·I_pk/(V_cl − n·V_out) =
+/// 1e-6·1.1/36 = 31 ns, both modes) lasts L_m·I_pk/(n·(V_out + V_F)) in mode 3, where the
+/// energy balance of the current-sink load sets V_out + V_F to the mode-1 V_out. Difference:
+/// the on-state drops on the energy split. Tolerance 1 % on the device losses and the clamp
+/// power.
 #[test]
 fn flyback_mode1_matches_mode3_in_dcm() {
     let op = flyback(0.5, 1e-6);
@@ -668,4 +682,173 @@ fn push_pull_mode1_matches_mode3() {
     // Symmetry of the two halves.
     let (a, b) = (r.losses.devices[0].losses, r.losses.devices[1].losses);
     assert_close(a.total(), b.total(), 1e-4, 0.0);
+}
+
+/// Flyback transition currents (V23-AI-02): the hard/soft rule of the module docs, written
+/// out for the three cases.
+///
+/// - CCM without leakage (`flyback-ccm` reference case, hand numbers of
+///   `flyback_ccm_conversion_ratio_and_currents`): hard turn-on at I_v = 0.7 A, turn-off at
+///   I_pk = 2.3 A, the rectifier takes n·I_pk = 4.6 A and recovers at n·I_v = 1.4 A; mean
+///   on-time magnetizing current (I_v + I_pk)/2 = I_out/(n·(1 − D)) = 1.5 A.
+/// - CCM with leakage: the leakage limits di/dt, the switch turns on at zero current and the
+///   rectifier current falls to zero through the leakage (no recovery) and rises from zero
+///   during the clamp reset.
+/// - DCM without leakage (`flyback-dcm`): turn-on at zero current, the rectifier takes
+///   n·I_pk at once and stops at zero current.
+#[test]
+fn flyback_transition_currents() {
+    let w = flyback(2.0, 0.0).waveforms().unwrap();
+    assert!(!w.zero_current_turn_on);
+    assert_close(w.i_m_on_avg, 1.5, 1e-12, 0.0);
+    assert_close(w.i_switch_on, 0.7, 1e-12, 0.0);
+    assert_close(w.i_switch_off, 2.3, 1e-12, 0.0);
+    assert_close(w.i_rectifier_on, 4.6, 1e-12, 0.0);
+    assert_close(w.i_rectifier_off, 1.4, 1e-12, 0.0);
+    assert_eq!(w.t_reset, 0.0);
+
+    let w = flyback(2.0, 1e-6).waveforms().unwrap();
+    assert!(w.zero_current_turn_on);
+    assert_eq!(
+        (w.i_switch_on, w.i_rectifier_on, w.i_rectifier_off),
+        (0.0, 0.0, 0.0)
+    );
+    // I_pk of `flyback_clamp_loss_closed_form`; t_r = L_lk·I_pk/(V_cl − n·V_out).
+    let k = 100.0 / 101.0;
+    let d = 24.0 / (k * 48.0 + 24.0);
+    let i_pk = 2.0 / (2.0 * (1.0 - d)) + 0.5 * 48.0 * d * 1e-5 / 101e-6;
+    assert_close(w.i_switch_off, i_pk, 1e-12, 0.0);
+    assert_close(w.t_reset, 1e-6 * i_pk / 36.0, 1e-12, 0.0);
+
+    let w = flyback(0.5, 0.0).waveforms().unwrap();
+    assert!(w.zero_current_turn_on);
+    let i_pk = 48.0 * 0.25 * (2.0f64 * 100e-6 * 100e3 / 24.0).sqrt() * 1e-5 / 100e-6;
+    assert_close(w.i_m_on_avg, 0.5 * i_pk, 1e-12, 0.0);
+    assert_eq!(w.i_switch_on, 0.0);
+    assert_close(w.i_rectifier_on, 2.0 * i_pk, 1e-12, 0.0);
+    assert_close(w.i_rectifier_peak, 2.0 * i_pk, 1e-12, 0.0);
+    assert_eq!(w.i_rectifier_off, 0.0);
+}
+
+/// Flyback in DCM with leakage and RCD clamp against the exact solution of the ideal circuit
+/// (reference case `tests/reference/topology/flyback-dcm-rcd-clamp`, V23-VER-02: closed form
+/// from the energy balance (Erickson & Maksimović, 3rd ed., ch. 5/6; RCD-clamp energy as in
+/// Basso, *Switch-Mode Power Supplies*), cross-checked by the simulating oracle
+/// `tests/oracle/v23_flyback.py`). Hand numbers of the case README:
+/// κ = L_m − L_lk·n·V_out/(V_cl − n·V_out) = 99.3333 µH, I_pk = √(2·P_out·T/κ) = 1.099115 A,
+/// D = (L_m + L_lk)·I_pk/(V_in·T) = 0.231272, t_r = L_lk·I_pk/36 V = 30.53 ns,
+/// i_m(t_r) = I_pk − 24·t_r/L_m = 1.091788 A, secondary peak 2.183576 A, rectifier I_rms =
+/// 0.853146 A, I_avg = 0.5 A, clamp 0.100671 W.
+///
+/// The rectifier current is also integrated here over the period from the piecewise-linear
+/// circuit waveform (rise 0 → n·i_m(t_r) during t_r, linear fall at n²·V_out/L_m to zero):
+/// its mean must be I_out (charge balance of the output) and its RMS the case value.
+#[test]
+fn flyback_dcm_with_clamp_matches_the_exact_circuit() {
+    let op = flyback(0.5, 1e-6);
+    let w = op.waveforms().unwrap();
+    assert_eq!(w.mode, FlybackMode::Discontinuous);
+    assert_close(w.duty, 0.231_272_105_781_807_76, 1e-9, 0.0);
+    assert_close(w.i_peak, 1.099_114_958_170_967_6, 1e-9, 0.0);
+    assert_close(w.p_clamp, 0.100_671_140_939_597_31, 1e-9, 0.0);
+    assert_close(w.i_switch_avg, 0.127_097_315_436_241_61, 1e-9, 0.0);
+    assert_close(w.i_switch_rms, 0.305_171_602_588_168_94, 1e-9, 0.0);
+    assert_close(w.i_rectifier_rms, 0.853_146_148_135_044_3, 1e-9, 0.0);
+    assert_close(w.i_rectifier_avg, 0.5, 1e-12, 0.0);
+    assert_close(w.t_reset, 30.53e-9, 1e-3, 0.0);
+    assert_close(w.i_rectifier_peak, 2.183_576, 1e-6, 0.0);
+    assert_eq!((w.i_rectifier_on, w.i_rectifier_off), (0.0, 0.0));
+
+    // Independent integration of the circuit waveform (time in units of T = 10 µs).
+    let i_pk = 1.099_114_958_170_967_6;
+    let d = 0.231_272_105_781_807_76;
+    let t_r = 1e-6 * i_pk / 36.0 / 1e-5;
+    let i_m1 = i_pk - 24.0 * t_r * 1e-5 / 100e-6;
+    let t_f = 100e-6 * i_m1 / 24.0 / 1e-5;
+    let (avg, ms) = mean_and_ms(2_000_000, |t| {
+        let x = t - d;
+        if x < 0.0 {
+            0.0
+        } else if x < t_r {
+            2.0 * i_m1 * x / t_r
+        } else if x < t_r + t_f {
+            2.0 * i_m1 * (1.0 - (x - t_r) / t_f)
+        } else {
+            0.0
+        }
+    });
+    assert_close(avg, 0.5, 1e-5, 0.0);
+    assert_close(ms.sqrt(), w.i_rectifier_rms, 1e-5, 0.0);
+}
+
+/// Push-pull waveform quantities (V23-AI-02) at the hand-number point of
+/// `push_pull_losses_closed_form` (D = 0.375, I_v = 9 A, I_p = 11 A, n = 1.5): the switch
+/// and rectifier currents are integrated over one period from the piecewise-linear waveforms
+/// of the push-pull isolated buck (Erickson & Maksimović, 3rd ed., ch. 6): switch a carries
+/// i_L/n during [0, D·T); rectifier a carries i_L then, i_L/2 while freewheeling and 0 while
+/// switch b conducts. Transition currents: switch on I_v/n = 6 A, off I_p/n = 7.3333 A;
+/// rectifier on I_p/2 = 5.5 A (switch b turns off and the freewheeling share starts), off
+/// I_v/2 = 4.5 A (switch a turns on); blocking 2·V_in = 48 V and 2·V_in/n = 32 V; input
+/// current from the power balance V_out·I_out/V_in = 120/24 = 5 A.
+#[test]
+fn push_pull_waveforms_closed_form() {
+    let w = push_pull().waveforms().unwrap();
+    let d = 0.375;
+    let i_l = |x: f64, rising: bool, len: f64| {
+        if rising {
+            9.0 + 2.0 * x / len
+        } else {
+            11.0 - 2.0 * x / len
+        }
+    };
+    let (sw_avg, sw_ms) = mean_and_ms(400_000, |t| if t < d { i_l(t, true, d) / 1.5 } else { 0.0 });
+    let (re_avg, re_ms) = mean_and_ms(400_000, |t| {
+        if t < d {
+            i_l(t, true, d)
+        } else if t < 0.5 {
+            0.5 * i_l(t - d, false, 0.5 - d)
+        } else if t < 0.5 + d {
+            0.0
+        } else {
+            0.5 * i_l(t - 0.5 - d, false, 0.5 - d)
+        }
+    });
+    assert_close(w.duty, d, 1e-12, 0.0);
+    assert_close(w.i_valley, 9.0, 1e-12, 0.0);
+    assert_close(w.i_peak, 11.0, 1e-12, 0.0);
+    assert_close(w.i_switch_avg, 2.5, 1e-12, 0.0);
+    assert_close(w.i_switch_avg, sw_avg, 1e-9, 0.0);
+    assert_close(w.i_switch_rms, sw_ms.sqrt(), 1e-9, 0.0);
+    assert_close(w.i_switch_on, 6.0, 1e-12, 0.0);
+    assert_close(w.i_switch_off, 11.0 / 1.5, 1e-12, 0.0);
+    assert_close(w.v_switch_off, 48.0, 1e-12, 0.0);
+    assert_close(w.i_rectifier_avg, 5.0, 1e-12, 0.0);
+    assert_close(w.i_rectifier_avg, re_avg, 1e-9, 0.0);
+    assert_close(w.i_rectifier_rms, re_ms.sqrt(), 1e-9, 0.0);
+    assert_close(w.i_rectifier_on, 5.5, 1e-12, 0.0);
+    assert_close(w.i_rectifier_off, 4.5, 1e-12, 0.0);
+    assert_close(w.v_rectifier_off, 32.0, 1e-12, 0.0);
+    assert_close(w.i_in_avg, 5.0, 1e-12, 0.0);
+    // The input current is the two switch currents (lossless converter).
+    assert_close(w.i_in_avg, 2.0 * sw_avg, 1e-9, 0.0);
+}
+
+/// The push-pull template's recommended steady-state tolerances (V23-AI-02): ss_tol 1e-7
+/// for the rectifier noise and loss_tol 1e-4 for the snubber ring (`PushPullTemplate` docs);
+/// the example devices converge with them at h_max = T/100.
+#[test]
+fn push_pull_recommended_options_converge() {
+    let op = push_pull();
+    let t = PeriodicTemplate::PushPull(
+        PushPullTemplate::from_operating_point(
+            &op,
+            PushPullTemplate::nominal_c_out(&op).unwrap(),
+            push_pull_devices(fet_device(), TemplateDevice::Diode(diode())),
+        )
+        .unwrap(),
+    );
+    let o = t.recommended_options(PeriodicMode::Shooting, 1.0 / (100.0 * op.f_sw));
+    assert_eq!((o.ss_tol, o.loss_tol), (1e-7, 1e-4));
+    assert_eq!(o.h_max, 1e-7);
+    assert!(simulate_periodic(&t, &JunctionTemperature::Fixed(25.0), &o).is_ok());
 }

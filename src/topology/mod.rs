@@ -54,7 +54,7 @@ pub use half_bridge::{
     HalfBridgeLosses, HalfBridgeOperatingPoint, HalfBridgeSharedHeatsinkResult, HalfBridgeSwitch,
     HalfBridgeThermalResult,
 };
-pub use push_pull::{push_pull_losses, PushPullLosses, PushPullOperatingPoint};
+pub use push_pull::{push_pull_losses, PushPullLosses, PushPullOperatingPoint, PushPullWaveforms};
 
 use crate::thermal::SharedHeatsink;
 use crate::{Error, Result};

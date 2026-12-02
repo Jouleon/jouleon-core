@@ -53,6 +53,46 @@ pub struct PushPullOperatingPoint {
     pub f_sw: f64,
 }
 
+/// Ideal current and voltage waveform quantities of the push-pull converter at an operating
+/// point ([`PushPullOperatingPoint::waveforms`], closed forms in the module docs). Both switches
+/// (and both rectifiers) carry the same quantities, shifted by half a period. Currents are
+/// unsigned magnitudes in the device's conducting direction (switch: drain → source,
+/// rectifier: forward).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PushPullWaveforms {
+    /// Duty cycle D = n·V_out/(2·V_in) of each switch (dimensionless, 0 < D < ½).
+    pub duty: f64,
+    /// Output inductor valley current I_v = I_out − ΔI/2 in A (≥ 0).
+    pub i_valley: f64,
+    /// Output inductor peak current I_p = I_out + ΔI/2 in A.
+    pub i_peak: f64,
+    /// Average input current V_out·I_out/V_in = 2·D·I_out/n in A (lossless converter; the two
+    /// switches together).
+    pub i_in_avg: f64,
+    /// Average current of each switch D·I_out/n in A.
+    pub i_switch_avg: f64,
+    /// RMS current of each switch √(D·(I_out² + ΔI²/12))/n in A.
+    pub i_switch_rms: f64,
+    /// Switch current at its (hard) turn-on, I_v/n, in A.
+    pub i_switch_on: f64,
+    /// Switch current at its (hard) turn-off, I_p/n, in A.
+    pub i_switch_off: f64,
+    /// Blocking voltage of an off switch, 2·V_in, in V.
+    pub v_switch_off: f64,
+    /// Average forward current of each rectifier I_out/2 in A.
+    pub i_rectifier_avg: f64,
+    /// RMS forward current of each rectifier √((I_out² + ΔI²/12)·(D + (½ − D)/2)) in A.
+    pub i_rectifier_rms: f64,
+    /// Rectifier current at its turn-on (the other switch turns off and the freewheeling
+    /// interval starts with both rectifiers sharing I_p), I_p/2, in A.
+    pub i_rectifier_on: f64,
+    /// Rectifier current at its turn-off (the other switch turns on and commutates the
+    /// freewheeling share I_v/2 to the other rectifier), I_v/2, in A.
+    pub i_rectifier_off: f64,
+    /// Reverse voltage of an off rectifier, 2·V_in/n, in V.
+    pub v_rectifier_off: f64,
+}
+
 /// Mode-1 losses of the push-pull converter, in W, per position (a, b).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PushPullLosses {
@@ -145,6 +185,54 @@ impl PushPullOperatingPoint {
         Ok((self.v_in / self.n - self.v_out) * self.duty() / (self.i_ripple * self.f_sw))
     }
 
+    /// Ideal waveform quantities (closed forms of the module docs, Erickson & Maksimović,
+    /// 3rd ed., ch. 6, push-pull isolated buck): output inductor trapezoid I_v … I_p, switch
+    /// currents i_L/n during D·T, rectifier currents i_L during the own on-time and i_L/2 in
+    /// both freewheeling intervals.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::validate`]; [`Error::InvalidParameter`] for a non-finite result.
+    pub fn waveforms(&self) -> Result<PushPullWaveforms> {
+        self.validate()?;
+        let d = self.duty();
+        let (i, di, n) = (self.i_out, self.i_ripple, self.n);
+        // Mean square of the output inductor current (trapezoid I_v → I_p, mean I_out).
+        let ms = i * i + di * di / 12.0;
+        let (i_v, i_p) = (i - 0.5 * di, i + 0.5 * di);
+        let w = PushPullWaveforms {
+            duty: d,
+            i_valley: i_v,
+            i_peak: i_p,
+            i_in_avg: 2.0 * d * i / n,
+            i_switch_avg: d * i / n,
+            i_switch_rms: (d * ms).sqrt() / n,
+            i_switch_on: i_v / n,
+            i_switch_off: i_p / n,
+            v_switch_off: 2.0 * self.v_in,
+            i_rectifier_avg: 0.5 * i,
+            i_rectifier_rms: (ms * (d + 0.5 * (0.5 - d))).sqrt(),
+            i_rectifier_on: 0.5 * i_p,
+            i_rectifier_off: 0.5 * i_v,
+            v_rectifier_off: 2.0 * self.v_in / n,
+        };
+        let all = [
+            w.i_in_avg,
+            w.i_switch_rms,
+            w.i_switch_off,
+            w.i_rectifier_rms,
+            w.v_switch_off,
+            w.v_rectifier_off,
+        ];
+        if all.iter().all(|x| x.is_finite()) {
+            Ok(w)
+        } else {
+            Err(invalid(format!(
+                "waveforms are not finite (overflow): {w:?}"
+            )))
+        }
+    }
+
     /// Mode-1 losses at the junction temperatures `t_j` (°C: switch a, switch b, rectifier a,
     /// rectifier b) with the two (equal or different) switches and rectifiers. Model in the
     /// module docs.
@@ -159,28 +247,24 @@ impl PushPullOperatingPoint {
         rectifiers: [&DiodeParams; 2],
         t_j: [f64; 4],
     ) -> Result<PushPullLosses> {
-        self.validate()?;
-        let d = self.duty();
-        let (i, di, n, f) = (self.i_out, self.i_ripple, self.n, self.f_sw);
-        let ms = i * i + di * di / 12.0;
-        let (i_v, i_p) = (i - 0.5 * di, i + 0.5 * di);
-        let v_sw = 2.0 * self.v_in;
+        let w = self.waveforms()?;
+        let f = self.f_sw;
         let mut sw = [Losses::default(); 2];
         for (k, m) in switches.iter().enumerate() {
             m.validate()?;
-            let e = (m.e_on_ref * i_v / n + m.e_off_ref * i_p / n) / m.i_ref * (v_sw / m.v_ref);
+            let e = (m.e_on_ref * w.i_switch_on + m.e_off_ref * w.i_switch_off) / m.i_ref
+                * (w.v_switch_off / m.v_ref);
             sw[k] = Losses {
-                conduction: m.r_ds_on_checked(t_j[k])? * d * ms / (n * n),
+                conduction: m.r_ds_on_checked(t_j[k])? * w.i_switch_rms * w.i_switch_rms,
                 switching: f * e,
             };
         }
         let mut rect = [Losses::default(); 2];
-        let i_rms = (ms * (d + 0.5 * (0.5 - d))).sqrt();
         for (k, r) in rectifiers.iter().enumerate() {
             r.validate()?;
             rect[k] = Losses {
-                conduction: r.conduction_loss(0.5 * i, i_rms, t_j[2 + k])?,
-                switching: r.recovery_loss(0.5 * i_v, v_sw / n, f, t_j[2 + k])?,
+                conduction: r.conduction_loss(w.i_rectifier_avg, w.i_rectifier_rms, t_j[2 + k])?,
+                switching: r.recovery_loss(w.i_rectifier_off, w.v_rectifier_off, f, t_j[2 + k])?,
             };
         }
         let l = PushPullLosses {
