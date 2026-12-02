@@ -126,6 +126,21 @@ impl MnaSystem {
         self.add_a(row(b), k, -1.0);
     }
 
+    /// Branch `br` (current a → b) with the row v_a − v_b − r·i = 0 (r in Ω, ≥ 0).
+    pub(crate) fn resistive_branch(&mut self, br: usize, a: NodeId, b: NodeId, r: f64) {
+        self.branch(br, a, b);
+        let k = self.n_nodes + br;
+        self.a[k * self.dim + k] -= r;
+    }
+
+    /// Branch `br` (current a → b) fixed to i = `i` (A): a current source with a branch row.
+    pub(crate) fn fixed_current(&mut self, br: usize, a: NodeId, b: NodeId, i: f64) {
+        let k = self.n_nodes + br;
+        self.branch_kcl(br, a, b);
+        self.a[k * self.dim + k] = 1.0;
+        self.b[k] = i;
+    }
+
     /// Adds v to the right-hand side of branch row `br` (V or A).
     fn branch_rhs(&mut self, br: usize, v: f64) {
         let k = self.n_nodes + br;
@@ -172,6 +187,14 @@ impl Element {
                 sys.branch_rhs(br, w.value(t));
             }
             (ElementKind::CurrentSource(w), _) => sys.current(a, b, w.value(t)),
+            (ElementKind::Transformer { .. } | ElementKind::Winding { .. }, Some(br)) => {
+                let (r, i0) = self.winding_r_i0().unwrap_or_default();
+                if mode == DcMode::InitialCondition {
+                    sys.fixed_current(br, a, b, i0);
+                } else {
+                    sys.resistive_branch(br, a, b, r); // DC: v_a − v_b = R·i
+                }
+            }
             _ => {} // no branch where the layout gives one: cannot happen
         }
     }
@@ -196,6 +219,12 @@ impl Element {
                 sys.a[k * sys.dim + k] -= alpha(method, *l, h);
             }
             (ElementKind::VoltageSource(_), Some(br)) => sys.branch(br, a, b),
+            // v_a − v_b − R·i − Σ_j α(L_kj)·i_j = −β: the inductance terms are stamped per
+            // transformer by `Magnetics::stamp_matrix`.
+            (ElementKind::Transformer { .. } | ElementKind::Winding { .. }, Some(br)) => {
+                let (r, _) = self.winding_r_i0().unwrap_or_default();
+                sys.resistive_branch(br, a, b, r);
+            }
             _ => {}
         }
     }
@@ -273,12 +302,12 @@ impl Element {
                 sys.branch(br, a, b);
                 sys.branch_rhs(br, state);
             }
-            (ElementKind::Inductor { .. }, Some(br)) => {
-                let k = sys.branch_row(br);
-                sys.branch_kcl(br, a, b);
-                sys.a[k * sys.dim + k] = 1.0;
-                sys.b[k] = state;
-            }
+            (
+                ElementKind::Inductor { .. }
+                | ElementKind::Transformer { .. }
+                | ElementKind::Winding { .. },
+                Some(br),
+            ) => sys.fixed_current(br, a, b, state),
             (
                 ElementKind::Switch { .. } | ElementKind::Diode { .. } | ElementKind::Igbt { .. },
                 Some(br),
@@ -307,6 +336,10 @@ impl Element {
                 sys.a[k * sys.dim + k] = 1.0;
             }
             (ElementKind::Inductor { .. }, Some(br)) => sys.branch(br, a, b),
+            (ElementKind::Transformer { .. } | ElementKind::Winding { .. }, Some(br)) => {
+                let (r, _) = self.winding_r_i0().unwrap_or_default();
+                sys.resistive_branch(br, a, b, r);
+            }
             (
                 ElementKind::Switch { .. } | ElementKind::Diode { .. } | ElementKind::Igbt { .. },
                 Some(br),

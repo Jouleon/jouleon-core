@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use super::analysis::{branch_names, layout};
 use super::lu::Lu;
 use super::stamp::{alpha, beta, DcMode, History, MnaSystem, StepMethod};
+use super::transformer::Magnetics;
 use super::{
     Circuit, Control, ElementKind, InitialCondition, IntegrationMethod, NodeId, Progress,
     TransientOptions, TransientResult,
@@ -257,6 +258,13 @@ impl Circuit {
         for (e, br) in self.elements.iter().zip(&map0) {
             e.stamp_dc(&mut sys0, *br, 0.0, mode);
         }
+        // Device ports count as galvanic connections for the isolated-winding references.
+        let port_edges: Vec<(NodeId, NodeId)> = devices
+            .iter()
+            .flat_map(|d| d.ports.iter().copied())
+            .collect();
+        let mag = Magnetics::new(self, &port_edges);
+        mag.stamp_refs(&mut sys0);
         for (d, off) in devices.iter().zip(&port_offset) {
             for (p, &(a, b)) in d.ports.iter().enumerate() {
                 let k = sys0.branch_row(nb0 + off + p);
@@ -272,7 +280,7 @@ impl Circuit {
             .map(|(e, br)| {
                 let x = match (&e.kind, br) {
                     (ElementKind::Capacitor { .. }, _) => sys0.voltage(&x0, e.a, e.b),
-                    (ElementKind::Inductor { .. }, Some(br)) => x0[sys0.branch_row(*br)],
+                    (_, Some(br)) if e.is_state() => x0[sys0.branch_row(*br)],
                     _ => 0.0,
                 };
                 History {
@@ -338,6 +346,7 @@ impl Circuit {
             for (e, br) in self.elements.iter().zip(&map) {
                 e.stamp_transient(sys, *br, opts.h, method);
             }
+            mag.stamp_matrix(sys, &map, opts.h, method);
             for ((d, off), r) in ports.iter().zip(&port_offset).zip(r_eq) {
                 let n = d.len();
                 for (p, &(a, b)) in d.iter().enumerate() {
@@ -365,6 +374,7 @@ impl Circuit {
             for ((e, br), s) in self.elements.iter().zip(&map).zip(&hist) {
                 e.stamp_rhs(&mut sys, *br, t, opts.h, method, s);
             }
+            mag.stamp_rhs(&mut sys, &map, opts.h, method, |j| &hist[j]);
             let b_circuit = sys.b.clone();
             let x = if !nonlinear {
                 if lu.as_ref().map(|(m, _)| *m) != Some(method) {
@@ -442,12 +452,27 @@ impl Circuit {
                 }
             };
             for ((e, br), s) in self.elements.iter().zip(&map).zip(hist.iter_mut()) {
-                let (x_new, k_el) = match (&e.kind, br) {
-                    (ElementKind::Capacitor { c, .. }, _) => (sys.voltage(&x, e.a, e.b), *c),
-                    (ElementKind::Inductor { l, .. }, Some(br)) => (x[sys.branch_row(*br)], *l),
+                let (x_new, y_new) = match (&e.kind, br) {
+                    (ElementKind::Capacitor { c, .. }, _) => {
+                        let v = sys.voltage(&x, e.a, e.b);
+                        let y = alpha(method, *c, opts.h) * v - beta(method, *c, opts.h, s);
+                        (v, y)
+                    }
+                    (ElementKind::Inductor { l, .. }, Some(br)) => {
+                        let i = x[sys.branch_row(*br)];
+                        (
+                            i,
+                            alpha(method, *l, opts.h) * i - beta(method, *l, opts.h, s),
+                        )
+                    }
+                    // Winding: y = v − R·i (inductive voltage).
+                    (_, Some(br)) if e.is_winding() => {
+                        let i = x[sys.branch_row(*br)];
+                        let (r, _) = e.winding_r_i0().unwrap_or_default();
+                        (i, sys.voltage(&x, e.a, e.b) - r * i)
+                    }
                     _ => continue,
                 };
-                let y_new = alpha(method, k_el, opts.h) * x_new - beta(method, k_el, opts.h, s);
                 *s = History {
                     x: x_new,
                     x_prev: s.x,

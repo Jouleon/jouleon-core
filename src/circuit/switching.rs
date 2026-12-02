@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 
 use super::lu::Lu;
 use super::stamp::{alpha, beta, History, MnaSystem, StepMethod};
+use super::transformer::Magnetics;
 use super::{Circuit, ElementKind, NodeId};
 use crate::{Error, Result};
 
@@ -343,9 +344,11 @@ pub struct SwitchingResult {
     pub on_states: Vec<Vec<bool>>,
     /// State changes in time order.
     pub events: Vec<SwitchingEvent>,
-    /// Element indices of the state variables: capacitors and inductors in element order.
+    /// Element indices of the state variables: capacitors, inductors and transformer windings
+    /// in element order.
     pub state_elements: Vec<usize>,
-    /// State at `t_stop`: capacitor voltage (V) or inductor current (A) per `state_elements`.
+    /// State at `t_stop`: capacitor voltage (V) or inductor or winding current (A) per
+    /// `state_elements`.
     /// Pass it as `x0` to continue from `t_stop` (e.g. one period of a shooting method).
     pub final_state: Vec<f64>,
     /// Number of accepted steps.
@@ -463,6 +466,8 @@ struct Engine<'c> {
     /// `consistent` solves the DC operating point (capacitors open, inductors short)
     /// instead of holding the states.
     dc: bool,
+    /// Transformers and isolated-winding references.
+    mag: Magnetics,
 }
 
 fn layout(c: &Circuit, with_caps: bool) -> (Vec<Option<usize>>, usize) {
@@ -496,11 +501,7 @@ impl<'c> Engine<'c> {
             .iter()
             .enumerate()
             .map(|(j, e)| {
-                matches!(
-                    e.kind,
-                    ElementKind::Capacitor { .. } | ElementKind::Inductor { .. }
-                )
-                .then(|| {
+                e.is_state().then(|| {
                     state_elements.push(j);
                     state_elements.len() - 1
                 })
@@ -516,6 +517,7 @@ impl<'c> Engine<'c> {
             state_of,
             abs_tol,
             dc,
+            mag: Magnetics::new(c, &[]),
         };
         (eng, state_elements)
     }
@@ -538,6 +540,7 @@ impl Engine<'_> {
                 e.stamp_consistent(&mut sys, self.map_c[j], t, s, on[j]);
             }
         }
+        self.mag.stamp_refs(&mut sys);
         let x_sol = Lu::factor(sys.a.clone(), sys.dim)?.solve(&sys.b)?;
         let v = x_sol[..self.n_nodes].to_vec();
         let mut sol = Sol {
@@ -663,20 +666,26 @@ impl Engine<'_> {
             .fold(f64::INFINITY, f64::min)
     }
 
-    fn reactive_k(&self, j: usize) -> f64 {
+    /// dx/dt of state element `j` from a consistent solution: i/C of a capacitor, v/L of
+    /// an inductor, L⁻¹·y of a transformer winding (y = v − R·i of all its windings).
+    fn derivative(&self, sol: &Sol, j: usize) -> f64 {
         match self.c.elements[j].kind {
-            ElementKind::Capacitor { c, .. } => c,
-            ElementKind::Inductor { l, .. } => l,
-            _ => 1.0,
+            ElementKind::Capacitor { c, .. } => sol.i[j] / c,
+            ElementKind::Inductor { l, .. } => self.ev(sol, j) / l,
+            _ => self.mag.didt(j, |e| self.y_of(sol, e)).unwrap_or(0.0),
         }
     }
 
-    /// y = k·dx/dt of a reactive element from a solution: capacitor current or inductor
-    /// voltage.
+    /// y = k·dx/dt of a reactive element from a solution: capacitor current, inductor
+    /// voltage, inductive voltage v − R·i of a transformer winding.
     fn y_of(&self, sol: &Sol, j: usize) -> f64 {
-        match self.c.elements[j].kind {
+        let e = &self.c.elements[j];
+        match e.kind {
             ElementKind::Inductor { .. } => self.ev(sol, j),
-            _ => sol.i[j],
+            _ => match e.winding_r_i0() {
+                Some((r, _)) => self.ev(sol, j) - r * sol.i[j],
+                None => sol.i[j],
+            },
         }
     }
 }
@@ -722,7 +731,8 @@ impl Circuit {
     /// control.
     ///
     /// `x0` is the initial state per [`SwitchingResult::state_elements`] (capacitor voltages in
-    /// V, inductor currents in A); `None` takes `v0`/`i0` of the elements. Diode states at the
+    /// V, inductor and transformer winding currents in A); `None` takes `v0`/`i0` of the
+    /// elements. Diode states at the
     /// start are settled from all-off; no event is reported at `t_start`.
     ///
     /// Errors: [`Error::InvalidParameter`] for invalid circuit, options or `x0` length, or more
@@ -803,11 +813,7 @@ impl Circuit {
             }
             None => state_elements
                 .iter()
-                .map(|&j| match self.elements[j].kind {
-                    ElementKind::Capacitor { v0, .. } => v0,
-                    ElementKind::Inductor { i0, .. } => i0,
-                    _ => 0.0,
-                })
+                .map(|&j| self.elements[j].initial_state().unwrap_or(0.0))
                 .collect(),
         };
 
@@ -867,7 +873,7 @@ impl Circuit {
             *seg = x.iter().map(|&v| vec![(t, v)]).collect();
             *d0 = state_elements
                 .iter()
-                .map(|&j| eng.y_of(sol, j) / eng.reactive_k(j))
+                .map(|&j| eng.derivative(sol, j))
                 .collect();
         };
         restart(&sol, &x, t, &mut hist, &mut seg, &mut d0);
@@ -1077,6 +1083,7 @@ impl Engine<'_> {
                     e.stamp_switched(sys, br, on[j]);
                 }
             }
+            self.mag.stamp_matrix(sys, &self.map, ht, method);
             *lu_cache = Some((key, Lu::factor(sys.a.clone(), sys.dim)?));
         }
         sys.b.iter_mut().for_each(|v| *v = 0.0);
@@ -1093,6 +1100,11 @@ impl Engine<'_> {
                 }
             }
         }
+        self.mag
+            .stamp_rhs(sys, &self.map, ht, method, |j| match self.state_of[j] {
+                Some(k) => &hist[k],
+                None => &none,
+            });
         let xs = lu_cache
             .as_ref()
             .map(|(_, f)| f.solve(&sys.b))
@@ -1118,6 +1130,12 @@ impl Engine<'_> {
                     let k = self.state_of[j].expect("state");
                     x1[k] = xs[sys.branch_row(br)];
                     y1[k] = v;
+                    x1[k]
+                }
+                (ElementKind::Transformer { r, .. } | ElementKind::Winding { r, .. }, Some(br)) => {
+                    let k = self.state_of[j].expect("state");
+                    x1[k] = xs[sys.branch_row(br)];
+                    y1[k] = v - r * x1[k];
                     x1[k]
                 }
                 (_, Some(br)) => xs[sys.branch_row(br)],
