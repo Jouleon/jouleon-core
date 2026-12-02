@@ -7,11 +7,19 @@
 //! its gate is high; a falling gate edge turns it off. A sign change inside a step is located by linear interpolation of the indicator
 //! (current or v_ak − V_F0) and the step is retaken to that instant (up to
 //! [`MAX_EVENT_REFINEMENTS`] times). Only an indicator that is already violated at the step
-//! start is flipped there; a crossing within `max(1e-9·h, h_min)` (or the time resolution)
-//! from its start while the indicator is still positive (a diode current of a few `abs_tol`
-//! that reverses steeply) is taken as one step of that minimum length with the state change
-//! at its end, so no step is shorter than h_min (except one that ends on a breakpoint). Flipped at the start, such a diode would carry its small forward
-//! current through r_off, and settling would turn it on again.
+//! start is flipped there; a crossing within `max(1e-9·h, h_min, δ_res)` (or the time
+//! resolution) from its start while the indicator is still positive (a diode current of a few
+//! `abs_tol` that reverses steeply) is taken as one step of that minimum length with the state
+//! change at its end (at the end of the current step if the error control already cut it that
+//! short), so no step is shorter than h_min (except one that ends on a breakpoint). Flipped at
+//! the start, such a diode would carry its small forward current through r_off, and settling
+//! would turn it on again. δ_res = √(ε·K/|ġ|) is the round-off limit of a current sign change:
+//! every current of a step of length h carries about ε·K/h of round-off from the capacitor
+//! companions, K = Σ 4·C·|v| (Vlach & Singhal ch. 13), while the indicator only moves by
+//! |ġ|·h. Below δ_res the location sees round-off, not the crossing: it retook ever shorter
+//! steps (down to h_min) that each added that round-off to the trapezoidal history, and the
+//! period map of a resonant converter jumped by ~3e-7 relative between neighbouring start
+//! states (`tests/circuit_event_resolution.rs`).
 //!
 //! **Events.** At an event instant t_e the left-limit solution is stored, the switch states are
 //! updated and a consistent right-limit solution is solved with the capacitor voltages and
@@ -659,6 +667,57 @@ impl Engine<'_> {
         best
     }
 
+    /// Shortest distance (s) from the step start (`s0` at `t`, s) at which a step can resolve
+    /// the sign change of the on-state current of diode/IGBT `j` in a step of length `ht` (s)
+    /// to `s1`; 0 when `j` is off (a voltage indicator has no such limit).
+    ///
+    /// The trapezoidal companion of a capacitor injects the current (2C/h)·v into its nodes;
+    /// KCL cancels these large terms, so every current of a step of length h carries a
+    /// round-off error of about ε·Σ 4·C·|v|/h (the companion current and its history term,
+    /// each rounded to ε relative; Vlach & Singhal, ch. 13, companion models), summed over
+    /// the capacitors with |v| the larger terminal potential. A step of length δ to a
+    /// crossing changes the current indicator by |ġ|·δ (ġ its slope over this step), so the
+    /// sign change is resolved only for |ġ|·δ ≥ ε·K/δ, i.e. δ ≥ √(ε·K/|ġ|). Shorter steps
+    /// only see round-off: their indicator does not cross, and the location would retake
+    /// ever shorter steps that each add that round-off to the trapezoidal history (which the
+    /// rule carries on undamped) and leave a period map with jumps of that size.
+    fn current_resolution(
+        &self,
+        t: f64,
+        s0: &Sol,
+        s1: &Sol,
+        ht: f64,
+        on: &[bool],
+        j: usize,
+    ) -> f64 {
+        if !on[j] {
+            return 0.0;
+        }
+        let (Some(g0), Some(g1)) = (
+            self.indicator(t, s0, j, true),
+            self.indicator(t, s1, j, true),
+        ) else {
+            return 0.0;
+        };
+        let slope = (g1 - g0).abs() / ht;
+        let k: f64 = self
+            .c
+            .elements
+            .iter()
+            .map(|e| match e.kind {
+                ElementKind::Capacitor { c, .. } => {
+                    4.0 * c * s0.volt(e.a).abs().max(s0.volt(e.b).abs())
+                }
+                _ => 0.0,
+            })
+            .sum();
+        if slope > 0.0 && slope.is_finite() {
+            (f64::EPSILON * k / slope).sqrt()
+        } else {
+            0.0
+        }
+    }
+
     /// Diodes/IGBTs not in `flips` that are as close to a state change in `sol` (on the step
     /// starting at `t`, s) as the elements in `flips` in the same state: sign-change indicator
     /// ([`Self::indicator`]) below the largest indicator of those (or 0) plus abs_tol/2.
@@ -1006,13 +1065,23 @@ impl Circuit {
             let at_pending = pending.is_some_and(|(te, _)| te == t1);
             let at_min_step = min_step_event && at_pending;
             let mut flips: Vec<usize> = Vec::new();
+            // A crossing within the resolution of the step start, changed at the end of this
+            // step (not a late event).
+            let mut resolved_in_step = false;
             if let Some((frac, j)) = eng.crossing(t, &sol, &new, &on) {
                 // A crossing closer to the step start than 1e-9 of the step or than h_min (or
                 // than the resolution of t: t + frac·h rounds to t) is at the step start; a
                 // step to it would be shorter than h_min (refinement steps shrink, so a
                 // bound relative to the step alone admits steps of a few ulp of t, whose
                 // companion conductances 2C/h and resistances 2L/h make the system singular).
-                let at_start = frac * ht <= (1e-9 * ht).max(opts.h_min) || t + frac * ht <= t;
+                // Nor can a step resolve a current sign change closer than the round-off
+                // limit of the current (`Engine::current_resolution`).
+                let h_res = (1e-9 * ht)
+                    .max(opts.h_min)
+                    .max(eng.current_resolution(t, &sol, &new, ht, &on, j));
+                let at_start = frac * ht <= h_res || t + frac * ht <= t;
+                // Length of the step that takes such a crossing (at least the resolution of t).
+                let dt_min = h_res.max(4.0 * f64::EPSILON * t.abs());
                 // Shortest retake after a state change at the step start that did not hold:
                 // short enough for the event to be at most that late, long enough for a
                 // well-conditioned step.
@@ -1061,7 +1130,7 @@ impl Circuit {
                     sol = before;
                     pending = Some((t + h_retry, MAX_EVENT_REFINEMENTS));
                     continue;
-                } else if at_start && !at_min_step {
+                } else if at_start && !at_min_step && ht > dt_min {
                     // Crossing at the step start with the indicator still positive there (a
                     // diode current of a few abs_tol that reverses steeply). Flipped at the
                     // start, the current would be forced through r_off and settle would turn
@@ -1069,12 +1138,14 @@ impl Circuit {
                     // than the solver resolves. Take one step of the minimum length and
                     // change the state at its end.
                     res.steps_rejected += 1;
-                    let dt = (1e-9 * ht)
-                        .max(opts.h_min)
-                        .max(4.0 * f64::EPSILON * t.abs());
-                    pending = Some((t + dt, MAX_EVENT_REFINEMENTS));
+                    pending = Some((t + dt_min, MAX_EVENT_REFINEMENTS));
                     min_step_event = true;
                     continue;
+                } else if at_start && !at_min_step {
+                    // The same with a step (cut by the error control) no longer than that
+                    // minimum length: change the state at the end of this step.
+                    flips.push(j);
+                    resolved_in_step = true;
                 } else if refinements < MAX_EVENT_REFINEMENTS && !(at_pending && frac > 1.0 - 1e-9)
                 {
                     res.steps_rejected += 1;
@@ -1089,7 +1160,11 @@ impl Circuit {
                 let d = eng.diode_nearest_zero(t, &new, &on);
                 flips.extend(d);
             }
-            if !flips.is_empty() && refinements >= MAX_EVENT_REFINEMENTS && !at_min_step {
+            if !flips.is_empty()
+                && refinements >= MAX_EVENT_REFINEMENTS
+                && !at_min_step
+                && !resolved_in_step
+            {
                 res.late_events += 1;
             }
             if !flips.is_empty() {
