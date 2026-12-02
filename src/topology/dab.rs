@@ -272,6 +272,27 @@ impl DabOperatingPoint {
         )
     }
 
+    /// Average current in A drawn from the primary DC port V_1, `P/V_1` with the signed
+    /// power of [`Self::p_out`] (power balance of the lossless mode-1 converter; negative
+    /// when power flows back, φ < 0).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::p_out`].
+    pub fn i_in_avg(&self) -> Result<f64> {
+        Ok(self.p_out()? / self.v_in)
+    }
+
+    /// Average current in A delivered into the secondary DC port V_2, `P/V_2` with the signed
+    /// power of [`Self::p_out`] (power balance of the lossless mode-1 converter).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::p_out`].
+    pub fn i_out_avg(&self) -> Result<f64> {
+        Ok(self.p_out()? / self.v_out)
+    }
+
     /// Inductor and winding currents (module docs).
     ///
     /// # Errors

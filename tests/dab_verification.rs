@@ -146,6 +146,9 @@ fn power_and_switching_currents_by_hand() {
     // φ = π/6. Kheraluwala: P = 2·800·400·(π/6)(5π/6)/(2π²·1e5·60e-6) = 200000/27 W.
     let o = op(400.0, FRAC_PI_6);
     close(o.p_out().unwrap(), 7407.407407407408, 1e-14, "P");
+    // Lossless power balance: DC port currents P/V_1 = 250/27 A and P/V_2 = 500/27 A.
+    close(o.i_in_avg().unwrap(), 250.0 / 27.0, 1e-14, "I_1");
+    close(o.i_out_avg().unwrap(), 500.0 / 27.0, 1e-14, "I_2");
     // Krismer: i(0) = (800·(2/3) − 800)/24 = −100/9 A, i(φ) = (800·(−2/3) + 800)/24 = 100/9 A.
     let c = o.currents().unwrap();
     close(c.i_0, -100.0 / 9.0, 1e-14, "i(0)");
