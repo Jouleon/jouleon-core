@@ -103,9 +103,10 @@ pub struct FullBridgeTemplate {
 }
 
 impl FullBridgeTemplate {
-    /// Mode-3 circuit of the mode-1 operating point `op`: duty D = D_eff + ΔD and
-    /// L_out = V_out·(1 − D_eff)·T_h/ΔI of [`FullBridgeOperatingPoint::waveforms`] (so the
-    /// ideal ripple is ΔI), leakage l_lk, L_m = [`FULL_BRIDGE_L_M_FACTOR`]·l_lk, the rectifier
+    /// Mode-3 circuit of the mode-1 operating point `op`: duty D = D_eff + ΔD and output
+    /// inductance L_out of the exact interval solution of
+    /// [`FullBridgeOperatingPoint::waveforms`] (so the ideal circuit has the ripple ΔI and the
+    /// output voltage V_out, the secondary leakage in series with L_out included), leakage l_lk, L_m = [`FULL_BRIDGE_L_M_FACTOR`]·l_lk, the rectifier
     /// snubber of [`FULL_BRIDGE_SNUBBER_RING`], output
     /// capacitor `c_out` (F, finite, > 0) and a current sink I_out (so the inductor average is
     /// I_out whatever the device drops), with `devices` (see the field). The primary output

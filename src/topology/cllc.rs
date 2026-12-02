@@ -1,43 +1,38 @@
-//! Symmetric bidirectional CLLC resonant converter, simulation mode 1.
+//! Symmetric bidirectional CLLC resonant converter, simulation mode 1 (first-harmonic
+//! approximation, an approximation: model, assumptions and limits in [`super::resonant`]).
 //!
-//! **Stub** (V23-INT-01): the operating point below is the project-file contract (format
-//! v11, `jouleon_io::Study`); the loss model follows in V23-CORE-06 (#238), which may
-//! refine the fields.
+//! Circuit: primary full bridge on V_1, C_r1–L_r1, transformer (turns ratio n = N_p/N_s,
+//! magnetizing inductance L_m referred to the primary), L_r2–C_r2 on the secondary side,
+//! secondary full bridge on V_2. Both DC voltages are fixed; the switching frequency sets the
+//! transferred power (frequency control). In [`PowerDirection::Forward`] the primary bridge
+//! drives and the secondary bridge rectifies synchronously, in [`PowerDirection::Reverse`] the
+//! other way round.
 //!
-//! Circuit: primary full bridge, C_r1–L_r1, transformer with L_m, L_r2–C_r2, secondary full
-//! bridge.
+//! Referred to the primary the tank is the T network C_r1–L_r1, L_m, n²·L_r2–C_r2/n²; the
+//! series resonances are f_r1 = 1/(2π·√(L_r1·C_r1)) and f_r2 = 1/(2π·√(L_r2·C_r2)) (equal for a
+//! symmetric tank, n²·L_r2 = L_r1 and C_r2/n² = C_r1).
+//!
+//! **Switch positions** ([`RESONANT_SWITCHES`](super::RESONANT_SWITCHES), the order of the study's part roles): 0…3 the
+//! primary bridge (leg a upper, a lower, b upper, b lower), 4…7 the secondary bridge (leg c
+//! upper, c lower, d upper, d lower).
 
 use serde::{Deserialize, Serialize};
 
-use crate::losses::Losses;
-use crate::{Error, Result};
+use super::resonant::{
+    check_positive, resonant_frequency, PowerDirection, ResonantFha, ResonantLosses,
+    ResonantSharedHeatsinkResult, ResonantThermalResult, Tank,
+};
+use crate::coupling::FixedPointOptions;
+use crate::losses::MosfetParams;
+use crate::thermal::SharedHeatsink;
+use crate::Result;
 
-/// Power flow direction of a bidirectional resonant converter. Stub of the type that
-/// V23-CORE-06 defines in `topology::resonant` (the file format is the same: `"forward"` is
-/// the default and omitted, `"reverse"` is written).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PowerDirection {
-    /// From V_1 (`v_in`) to V_2 (`v_out`).
-    #[default]
-    Forward,
-    /// From V_2 to V_1.
-    Reverse,
-}
-
-impl PowerDirection {
-    /// `true` for [`PowerDirection::Forward`] (serde: the field is omitted then).
-    pub fn is_forward(&self) -> bool {
-        *self == PowerDirection::Forward
-    }
-}
-
-/// Operating point of the CLLC resonant converter (SI units, angles in rad).
+/// Operating point of the CLLC resonant converter (SI units).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CllcOperatingPoint {
-    /// Input DC voltage in V (finite, > 0).
+    /// Primary DC voltage V_1 in V (finite, > 0).
     pub v_in: f64,
-    /// Secondary DC voltage in V (finite, > 0).
+    /// Secondary DC voltage V_2 in V (finite, > 0).
     pub v_out: f64,
     /// Transformer turns ratio N_p/N_s, primary over secondary turns (dimensionless,
     /// finite, > 0).
@@ -62,42 +57,171 @@ pub struct CllcOperatingPoint {
     pub direction: PowerDirection,
 }
 
-/// Mode-1 semiconductor losses of the CLLC resonant converter at `op`: one [`Losses`] (W)
-/// per switch position, in the order of the study's part roles (`jouleon_io` template
-/// registry).
-///
-/// # Errors
-///
-/// Always [`Error::Unsupported`] until V23-CORE-06 implements the model.
-pub fn cllc_losses(_op: &CllcOperatingPoint) -> Result<Vec<Losses>> {
-    Err(Error::Unsupported(
-        "mode-1 losses of the CLLC resonant converter (V23-CORE-06)".into(),
-    ))
+impl CllcOperatingPoint {
+    /// Checks that every field is finite and > 0 ([`crate::Error::InvalidParameter`]).
+    pub fn validate(&self) -> Result<()> {
+        for (name, x, unit) in [
+            ("v_in", self.v_in, "V"),
+            ("v_out", self.v_out, "V"),
+            ("n", self.n, ""),
+            ("l_r1", self.l_r1, "H"),
+            ("c_r1", self.c_r1, "F"),
+            ("l_r2", self.l_r2, "H"),
+            ("c_r2", self.c_r2, "F"),
+            ("l_m", self.l_m, "H"),
+            ("f_sw", self.f_sw, "Hz"),
+        ] {
+            check_positive("CLLC", name, x, unit)?;
+        }
+        Ok(())
+    }
+
+    /// Primary series resonant frequency f_r1 = 1/(2π·√(L_r1·C_r1)) in Hz.
+    pub fn f_r1(&self) -> f64 {
+        resonant_frequency(self.l_r1, self.c_r1)
+    }
+
+    /// Secondary series resonant frequency f_r2 = 1/(2π·√(L_r2·C_r2)) in Hz.
+    pub fn f_r2(&self) -> f64 {
+        resonant_frequency(self.l_r2, self.c_r2)
+    }
+
+    /// The FHA model of this operating point.
+    pub(crate) fn tank(&self) -> Result<Tank> {
+        self.validate()?;
+        Ok(Tank {
+            name: "CLLC",
+            v_1: self.v_in,
+            v_2: self.v_out,
+            n: self.n,
+            l_1: self.l_r1,
+            c_1: self.c_r1,
+            tank_2: Some((self.l_r2, self.c_r2)),
+            l_m: self.l_m,
+            f_sw: self.f_sw,
+            direction: self.direction,
+        })
+    }
+
+    /// First-harmonic operating point ([`super::resonant`] module docs).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::InvalidParameter`] for an invalid operating point or when the FHA has
+    /// no operating point (the voltage gain is not reachable at f_sw).
+    pub fn fha(&self) -> Result<ResonantFha> {
+        self.tank()?.fha()
+    }
+
+    /// Transferred power in W at port 2 (FHA), signed: > 0 forward, < 0 reverse.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::fha`].
+    pub fn p_out(&self) -> Result<f64> {
+        Ok(self.fha()?.p_out)
+    }
+
+    /// Mode-1 losses of the [`RESONANT_SWITCHES`](super::RESONANT_SWITCHES) switches (`switches` in position order) at
+    /// junction temperatures `t_j` (°C, one per switch): conduction I_rms²·R_DS(on)(T_j),
+    /// switching of the driving bridge at the FHA tank current of the switching instants
+    /// (module docs of [`super::resonant`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::fha`]; [`crate::Error::InvalidParameter`] for a slice length other
+    /// than [`RESONANT_SWITCHES`](super::RESONANT_SWITCHES), invalid MOSFET parameters, a junction temperature that is
+    /// not finite or not above −273.15 °C or a negative R_DS(on) there.
+    pub fn losses(&self, switches: &[MosfetParams], t_j: &[f64]) -> Result<ResonantLosses> {
+        self.tank()?.losses(switches, t_j)
+    }
+
+    /// Losses and junction temperatures with each switch on its own thermal path `r_th_ja`
+    /// (K/W, finite and > 0, one per switch) to ambient `t_ambient` (°C), solved by
+    /// [`crate::coupling::solve_network_coupled`] with `options`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::losses`] and of the fixed point ([`crate::Error::ThermalRunaway`],
+    /// [`crate::Error::NoConvergence`]).
+    pub fn losses_coupled(
+        &self,
+        switches: &[MosfetParams],
+        r_th_ja: &[f64],
+        t_ambient: f64,
+        options: &FixedPointOptions,
+    ) -> Result<ResonantThermalResult> {
+        self.tank()?
+            .losses_coupled(switches, r_th_ja, t_ambient, options)
+    }
+
+    /// Losses and temperatures with all switches on one shared heat sink of
+    /// [`RESONANT_SWITCHES`](super::RESONANT_SWITCHES) devices (device k = switch position k), from ambient `t_ambient`
+    /// (°C) with `options`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::losses_coupled`], and a heat sink with another device count.
+    pub fn losses_coupled_shared_heatsink(
+        &self,
+        switches: &[MosfetParams],
+        heatsink: &SharedHeatsink,
+        t_ambient: f64,
+        options: &FixedPointOptions,
+    ) -> Result<ResonantSharedHeatsinkResult> {
+        self.tank()?
+            .losses_coupled_shared_heatsink(switches, heatsink, t_ambient, options)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
 
     fn op() -> CllcOperatingPoint {
         CllcOperatingPoint {
-            v_in: 1.0,
-            v_out: 2.0,
-            n: 3.0,
-            l_r1: 4.0,
-            c_r1: 5.0,
-            l_r2: 6.0,
-            c_r2: 7.0,
-            l_m: 8.0,
-            f_sw: 9.0,
+            v_in: 400.0,
+            v_out: 380.0,
+            n: 1.0,
+            l_r1: 30e-6,
+            c_r1: 37.5e-9,
+            l_r2: 30e-6,
+            c_r2: 37.5e-9,
+            l_m: 150e-6,
+            f_sw: 162e3,
             direction: PowerDirection::Forward,
         }
     }
 
     #[test]
-    fn stub_is_unsupported() {
-        assert!(matches!(cllc_losses(&op()), Err(Error::Unsupported(_))));
-        let t = crate::circuit::templates::CllcTemplate::from_operating_point(&op(), Vec::new());
-        assert!(matches!(t, Err(Error::Unsupported(_))));
+    fn invalid_fields_are_errors() {
+        for k in 0..9 {
+            let mut o = op();
+            let f = [
+                &mut o.v_in,
+                &mut o.v_out,
+                &mut o.n,
+                &mut o.l_r1,
+                &mut o.c_r1,
+                &mut o.l_r2,
+                &mut o.c_r2,
+                &mut o.l_m,
+                &mut o.f_sw,
+            ];
+            *f[k] = 0.0;
+            assert!(matches!(o.fha(), Err(Error::InvalidParameter(_))), "{k}");
+        }
+    }
+
+    #[test]
+    fn gain_above_the_no_load_gain_has_no_fha_point() {
+        // Far above resonance the no-load gain |Z_m/(Z_1 + Z_m)| is below 1.
+        let o = CllcOperatingPoint {
+            v_out: 400.0,
+            f_sw: 400e3,
+            ..op()
+        };
+        assert!(matches!(o.fha(), Err(Error::InvalidParameter(_))));
     }
 }

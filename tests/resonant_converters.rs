@@ -381,9 +381,12 @@ fn cllc_fha_satisfies_the_t_network() {
 
 /// Mode-1 losses of the CLL at the nominal point (36 V, 102 kHz, ≈ 1.65 kW) with the example
 /// parts, by hand: switch RMS = winding RMS/√2 (half-wave of a sinusoid: Î/2), conduction
-/// I_rms²·R_25·(1 + TC·(T_j − 25 °C)), turn-off of the driving bridge at the magnetizing
-/// peak n·V_2/(4·f_sw·L_p), energy scaled linearly from the datasheet point, no turn-on loss
-/// (ZVS) and no switching loss of the synchronous rectifier.
+/// I_rms²·R_25·(1 + TC·(T_j − 25 °C)); the driving current Î_d·sin(θ − φ) of the ladder
+/// network (by hand, R_ac from eq. (2)) at the switching instants: i_on = −Î_d·sin φ,
+/// i_off = +Î_d·sin φ. This point lies below resonance in the capacitive region (φ < 0, as
+/// in the exact circuit, see `cll_switched_current_against_the_exact_circuit`): no turn-off
+/// loss, a hard turn-on with E_on scaled linearly from the datasheet point, and no
+/// switching loss of the synchronous rectifier.
 #[test]
 fn cll_mode1_losses_follow_the_hand_formulas() {
     let o = cll(36.0, 102e3, PowerDirection::Forward);
@@ -392,8 +395,17 @@ fn cll_mode1_losses_follow_the_hand_formulas() {
     let l = o.losses(&sw, &t_j).unwrap();
     let fha = l.fha;
     assert!(fha.p_out > 1.5e3 && fha.p_out < 1.8e3, "{}", fha.p_out);
-    let i_off = 12.5 * 36.0 / (4.0 * 102e3 * 172e-6);
-    assert!(rel(fha.i_turn_off, i_off) < 1e-12);
+    // Ladder by hand at the FHA load.
+    let w = 2.0 * PI * 102e3;
+    let r_ac = 8.0 * 12.5 * 12.5 * (36.0 * 36.0 / fha.p_out) / (PI * PI);
+    let z_1 = Cx::im(w * 172e-6 - 1.0 / (w * 7.5e-9));
+    let (i_d, _, _) = ladder(z_1, Cx::im(w * 172e-6), Cx::re(0.0), r_ac);
+    let v_s = 4.0 / PI * 450.0;
+    let phi = Cx::re(1.0).div(i_d).arg();
+    assert!(phi < 0.0 && !fha.zvs, "capacitive: φ = {phi}");
+    let i_off = v_s * i_d.abs() * phi.sin();
+    assert!(rel(fha.i_turn_off, i_off) < 1e-9);
+    assert!(rel(fha.i_switched, -i_off) < 1e-9);
     assert_eq!(l.switches.len(), RESONANT_SWITCHES);
     for (k, (s, &t)) in l.switches.iter().zip(&t_j).enumerate() {
         let (p, i_rms) = if k < 4 {
@@ -404,16 +416,76 @@ fn cll_mode1_losses_follow_the_hand_formulas() {
         assert!(rel(s.i_rms, i_rms) < 1e-12, "{k}");
         let r = p.r_ds_on_25 * (1.0 + p.r_ds_on_tc * (t - 25.0));
         assert!(rel(s.losses.conduction, i_rms * i_rms * r) < 1e-12, "{k}");
-        // Switching: turn-off only (ZVS turn-on), driving bridge only.
+        // Switching: hard turn-on at −i_off > 0 (capacitive), driving bridge only.
         if k < 4 {
-            let e = 102e3 * 5e-6 * (i_off / 15.0) * (450.0 / 400.0);
-            assert!(rel(s.losses.switching, e) < 1e-12, "{k}");
+            assert!(rel(s.i_turn_off, i_off) < 1e-9 && rel(s.i_turn_on, -i_off) < 1e-9);
+            let e = 102e3 * gan().e_on_ref * (-i_off / 15.0) * (450.0 / 400.0);
+            assert!(rel(s.losses.switching, e) < 1e-9, "{k}");
         } else {
             assert_eq!(s.losses.switching, 0.0);
         }
     }
     let sum: f64 = l.switch_totals().iter().sum();
     assert!(rel(l.total(), sum) < 1e-12);
+}
+
+/// Inductive operation above resonance: the CLL of the reference case
+/// `topology/bidirectional-cll-fha` (450 V → 30 V, 150 kHz, R_DS(on) 50 mΩ / 4 mΩ, no
+/// switching energies there): the README's hand value of the FHA switched current,
+/// i_on = −6.029615 A (tank current lagging the bridge fundamental by 37.24°), and by
+/// half-wave symmetry i_off = +6.029615 A; ZVS turn-on (no turn-on loss), turn-off loss
+/// f·E_off·(i_off/I_ref)·(V/V_ref) with the example GaN part.
+///
+/// Against the exact ideal circuit at the same voltages and frequency (case
+/// `topology/bidirectional-cll-time-domain`, oracle `tests/oracle/v23_resonant.py`:
+/// i_on = −5.723538 A) the FHA value is 5.4 % high; the earlier magnetizing-peak model gave
+/// n·V_2/(4·f_sw·L_p) = 3.634 A (36.5 % low). The CLLC template tank at 162 kHz (case
+/// `cllc-fha` −5.803667 A against `cllc-time-domain` −6.022234 A) is 3.6 % low.
+#[test]
+fn cll_switched_current_against_the_exact_circuit() {
+    let o = cll(30.0, 150e3, PowerDirection::Forward);
+    let l = o.losses(&switches(&gan(), &si()), &[25.0; 8]).unwrap();
+    let fha = l.fha;
+    assert!(fha.zvs);
+    assert!(rel(fha.i_switched, -6.029_615) < 1e-6, "{}", fha.i_switched);
+    assert!(rel(fha.i_turn_off, 6.029_615) < 1e-6);
+    let exact = 5.723_537_818_894_099;
+    assert!(rel(fha.i_turn_off, exact) < 0.06);
+    let s = &l.switches[0];
+    assert_eq!(s.i_turn_on, fha.i_switched);
+    let e = 150e3 * gan().e_off_ref * (fha.i_turn_off / 15.0) * (450.0 / 400.0);
+    assert!(rel(s.losses.switching, e) < 1e-12);
+    // CLLC template tank, 400 V → 380 V, 162 kHz.
+    let c = cllc(380.0, 162e3, PowerDirection::Forward).fha().unwrap();
+    assert!(rel(c.i_switched, -5.803_666_912_720_917) < 1e-6);
+    assert!(rel(c.i_turn_off, 6.022_234_416_058_518) < 0.04);
+}
+
+/// Gains outside the FHA range give an error that names the remedy of the topology: in
+/// reverse the CLL is a series-resonant tank behind L_p (Hillers et al. 2012, eq. (6):
+/// M_rev = 1/√((Q·(k − 1/k))² + 1) ≤ 1), so V_1/(n·V_2) = 450/(12.5·30) = 1.2 has no solution
+/// at any frequency; the CLLC exceeds a gain of 1 only below its series resonance
+/// (f_r = 150.05 kHz), so 420 V/400 V at 162 kHz needs a lower f_sw.
+#[test]
+fn unreachable_gains_name_the_topology_remedy() {
+    let msg = |e: jouleon_core::Error| e.to_string();
+    for f in [100e3, 150e3, 200e3] {
+        let e = msg(cll(30.0, f, PowerDirection::Reverse).fha().unwrap_err());
+        assert!(
+            e.contains("cannot step up") && e.contains("V_1/n = 36 V"),
+            "{e}"
+        );
+        assert!(!e.contains("mode 3"), "{e}");
+    }
+    let e = msg(cllc(420.0, 162e3, PowerDirection::Forward)
+        .fha()
+        .unwrap_err());
+    assert!(e.contains("below the series resonance"), "{e}");
+    // Reverse, V_1/(n·V_2) = 400/380 > 1: the same remedy on the driving (secondary) side.
+    let e = msg(cllc(380.0, 162e3, PowerDirection::Reverse)
+        .fha()
+        .unwrap_err());
+    assert!(e.contains("below the series resonance"), "{e}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -447,11 +519,14 @@ fn cll_mode3_matches_the_fha_gain_near_resonance() {
     // Forward 33 V at k = 1.035 (M = 0.917).
     let o = cll(33.0, 145e3, PowerDirection::Forward);
     let t = BidirectionalCllTemplate::from_operating_point(&o, near_ideal(12.5)).unwrap();
-    let r = mode3(PeriodicTemplate::BidirectionalCll(t), o.f_sw, 100.0);
+    let pt = PeriodicTemplate::BidirectionalCll(t);
+    let r = mode3(pt.clone(), o.f_sw, 100.0);
     assert_energy_balance(&r, "CLL forward");
-    // Element power is absorbed power: V_2 absorbs the transferred power.
+    // Element power is absorbed power: V_2 absorbs the transferred power, the template's
+    // simulated output power.
     let p_2 = power(&r, "V_2");
     assert!(p_2 > 0.0);
+    assert_eq!(pt.simulated_p_out(&r), Some(p_2));
     let r_ac = 8.0 * 12.5 * 12.5 * (33.0 * 33.0 / p_2) / (PI * PI);
     let m = hillers_eq3(o.f_sw / o.f_r(), 1.0, z_0 / r_ac);
     assert!(
@@ -462,10 +537,12 @@ fn cll_mode3_matches_the_fha_gain_near_resonance() {
     // Reverse 40 V at k = 1.035 (M_rev = 0.9).
     let o = cll(40.0, 145e3, PowerDirection::Reverse);
     let t = BidirectionalCllTemplate::from_operating_point(&o, near_ideal(12.5)).unwrap();
-    let r = mode3(PeriodicTemplate::BidirectionalCll(t), o.f_sw, 100.0);
+    let pt = PeriodicTemplate::BidirectionalCll(t);
+    let r = mode3(pt.clone(), o.f_sw, 100.0);
     assert_energy_balance(&r, "CLL reverse");
     let p_1 = power(&r, "V_1");
     assert!(p_1 > 0.0);
+    assert_eq!(pt.simulated_p_out(&r), Some(p_1));
     let r_ac = 8.0 * (450.0 * 450.0 / p_1) / (PI * PI);
     let m = hillers_eq6(o.f_sw / o.f_r(), z_0 / r_ac);
     assert!(

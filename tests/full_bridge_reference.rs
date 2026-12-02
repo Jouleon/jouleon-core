@@ -6,21 +6,21 @@
 //! Closed forms (Sabate et al., "Design considerations for high-voltage high-power
 //! full-bridge zero-voltage-switched PWM converter", APEC 1990; Mohan, Undeland & Robbins,
 //! *Power Electronics*, 3rd ed., ch. 10; Erickson & Maksimović, *Fundamentals of Power
-//! Electronics*, 3rd ed., ch. 3 and 6):
-//! - duty-cycle loss: the commutation of the secondary current through the leakage lasts
-//!   t_c = 2·L_lk·I_v/(n·V_in − L_lk·m_f) with the falling slope m_f = ΔI/((1 − D_eff)·T_h)
-//!   (the textbook ΔD = 4·L_lk·f_sw·I_out/(n·V_in) for ΔI → 0);
-//! - output voltage V_o = D_eff·V_in/n (volt-second balance of L_out), less the averaged
-//!   on-state drops of the conducting devices (Erickson & Maksimović ch. 3):
-//!   2·R_SR·I_out on the secondary all period, 2·R_DS(on)·I_out/n on the primary during D_eff,
-//!   referred to the secondary by 1/n;
-//! - output inductor ripple: mode 1 takes the falling slope V_o/L_o over (1 − D_eff)·T_h. In
-//!   the circuit the secondary leakage L_lk/n² is in series with L_o whenever only one diode
-//!   pair conducts (power transfer and freewheeling: the primary is driven or shorted, so the
-//!   winding current is the inductor current); only during the commutation (all four diodes
-//!   on) does L_o alone see the rectifier voltage of 0. So
-//!   ΔI = V_fw·(t_f/(L_o + L_lk/n²) + t_c/L_o) with t_f = (1 − D)·T_h and V_fw = V_o plus the
-//!   rectifier drop 2·R_SR·I_out.
+//! Electronics*, 3rd ed., ch. 3 and 6), solved here by an own Newton iteration
+//! ([`exact_intervals`], the route of `tests/oracle/v23_full_bridge.py`, independent of the
+//! code under test):
+//! - commutation (duty-cycle loss): all four rectifiers conduct, the primary current rises
+//!   at V_in/L_lk from −I_0/n to I_v/n while L_o alone sees 0 V:
+//!   (I_0 + I_v)/n = V_in·t_c/L_lk and I_0 − I_v = (V_o/L_o)·t_c;
+//! - power transfer and freewheeling: one diode pair conducts and the secondary leakage
+//!   L_lk/n² is in series with L_o (L′ = L_o + L_lk/n²): t_p = ΔI·L′/(V_in/n − V_o),
+//!   t_f = (I_v + ΔI − I_0)·L′/V_o, t_c + t_p + t_f = T_h, mean of i_L = I_out;
+//! - output voltage V_o = V_out (the template's duty and L_o are the exact mode-1 values),
+//!   less the averaged on-state drops of the conducting devices (Erickson & Maksimović
+//!   ch. 3): 2·R_SR·I_out on the secondary all period, 2·R_DS(on)·I_out/n on the primary
+//!   during t_p, referred to the secondary by 1/n;
+//! - output inductor ripple ΔI = V_fw·(t_f/L′ + t_c/L_o) with V_fw = V_o plus the rectifier
+//!   drop 2·R_SR·I_out.
 //!
 //! **Model error budget** (why the tolerances hold, so a miss is a bug). Mode 1 assumes ideal
 //! voltages, a magnetizing current of zero and straight current segments with the slopes
@@ -30,10 +30,9 @@
 //!   2·f_sw);
 //! - on-state drops (R_DS(on),25 = 20 mΩ primary, 2 mΩ synchronous rectifier, TC 0.007 1/K):
 //!   in the output voltage (corrected above) and in the slopes (≤ 0.2 V of 50 V or more);
-//! - leakage in series with L_o: mode 1 neglects it, which shifts its peak and valley
-//!   currents by ε·ΔI/2 with ε = L_lk/(n²·L_o + L_lk) (1 % at the registry default point,
-//!   3.7 % at the second point: 0.5 % of the peak current). This is the main mode-1 error,
-//!   and it shows in the turn-off currents, so in the switching losses;
+//! - leakage in series with L_o: part of the exact mode-1 intervals (V23-CORE-08; the
+//!   first-order model of V23-CORE-04 shifted the peak and valley by ε·ΔI/2, ε =
+//!   L_lk/(n²·L_o + L_lk), up to 0.5 % of the peak current at the second point);
 //! - rectifier snubber (R_sn–C_sn of `FULL_BRIDGE_SNUBBER_RING`, which the solver needs): at
 //!   the leading-leg transition the voltage of its resistor drives the rectifier voltage a
 //!   little below 0, so the idle diode pair conducts a few hundred mA for under a µs. The
@@ -44,7 +43,7 @@
 //!   state, so the defaults 1e-9 and 1e-6 are not reached reliably; 1e-7 is still far below
 //!   the tolerances here.
 //!
-//! Tolerances: losses rel 1e-2 (the series-leakage and snubber effects add up to 0.6 %),
+//! Tolerances: losses rel 1e-2 (snubber, magnetizing current and on-state drops),
 //! waveforms rel 5e-3 (each closed form above includes its first-order effect).
 
 mod common;
@@ -173,6 +172,83 @@ fn avg_voltage(r: &PeriodicResult, a: &str, b: &str) -> f64 {
     integral / r.solution.period
 }
 
+/// Exact intervals of the ideal circuit (module docs): (I_0, I_v, t_c, t_p, L_o) in A, A, s,
+/// s, H, by Newton on the four equations (commutation, periodicity, mean, ripple) with a
+/// central-difference Jacobian, from the first-order values, like
+/// `tests/oracle/v23_full_bridge.py`.
+// Index loops: the Newton step is written in matrix notation.
+#[allow(clippy::needless_range_loop)]
+fn exact_intervals(op: &FullBridgeOperatingPoint) -> (f64, f64, f64, f64, f64) {
+    let (v_in, v_o, i_out, n, l_lk, d_i) =
+        (op.v_in, op.v_out, op.i_out, op.n, op.l_lk, op.i_ripple);
+    let t_h = 0.5 / op.f_sw;
+    let d_eff = n * v_o / v_in;
+    let l_o0 = v_o * (1.0 - d_eff) * t_h / d_i;
+    let t_c0 = 2.0 * l_lk * i_out / (n * v_in);
+    // x = [I_0, t_c, t_c + t_p, L_o].
+    let mut x = [i_out - d_i / 2.0, t_c0, d_eff * t_h + t_c0, l_o0];
+    let scale = [i_out, t_h, t_h, l_o0];
+    let resid = |z: &[f64; 4]| -> [f64; 4] {
+        let [i0, t_c, t_a, l_o] = *z;
+        let l_eff = l_o + l_lk / (n * n);
+        let i_v = i0 - v_o * t_c / l_o;
+        let i_pk = i_v + (v_in / n - v_o) / l_eff * (t_a - t_c);
+        let i_end = i_pk - v_o / l_eff * (t_h - t_a);
+        let area = t_c * (i0 + i_v) + (t_a - t_c) * (i_v + i_pk) + (t_h - t_a) * (i_pk + i_end);
+        [
+            (t_c - l_lk * (i0 + i_v) / (n * v_in)) / t_h,
+            (i_end - i0) / i_out,
+            (0.5 * area / t_h - i_out) / i_out,
+            (i_pk - i_v - d_i) / i_out,
+        ]
+    };
+    for _ in 0..50 {
+        let r = resid(&x);
+        if r.iter().all(|v| v.abs() < 1e-14) {
+            break;
+        }
+        let mut jac = [[0.0; 4]; 4];
+        for j in 0..4 {
+            let h = 1e-7 * scale[j];
+            let (mut xp, mut xm) = (x, x);
+            xp[j] += h;
+            xm[j] -= h;
+            let (rp, rm) = (resid(&xp), resid(&xm));
+            for i in 0..4 {
+                jac[i][j] = (rp[i] - rm[i]) / (2.0 * h);
+            }
+        }
+        // Gauss elimination with partial pivoting: jac·dx = r.
+        let mut a = jac;
+        let mut b = r;
+        for c in 0..4 {
+            let p = (c..4)
+                .max_by(|&i, &k| a[i][c].abs().total_cmp(&a[k][c].abs()))
+                .unwrap();
+            a.swap(c, p);
+            b.swap(c, p);
+            for i in c + 1..4 {
+                let f = a[i][c] / a[c][c];
+                for k in c..4 {
+                    a[i][k] -= f * a[c][k];
+                }
+                b[i] -= f * b[c];
+            }
+        }
+        let mut dx = [0.0; 4];
+        for i in (0..4).rev() {
+            let s: f64 = (i + 1..4).map(|k| a[i][k] * dx[k]).sum();
+            dx[i] = (b[i] - s) / a[i][i];
+        }
+        for j in 0..4 {
+            x[j] -= dx[j];
+        }
+    }
+    let [i0, t_c, t_a, l_o] = x;
+    assert!(resid(&x).iter().all(|v| v.abs() < 1e-12), "{x:?}");
+    (i0, i0 - v_o * t_c / l_o, t_c, t_a - t_c, l_o)
+}
+
 /// Per-device conduction and switching losses of both modes agree within [`REL_LOSSES`].
 #[test]
 fn mode1_matches_mode3_losses() {
@@ -191,14 +267,10 @@ fn mode1_matches_mode3_losses() {
         let w = &r.m1.waveforms;
         assert!(w.zvs_leading && w.zvs_lagging);
         let p_off = |i: f64| op.f_sw * 40e-6 * (i / 15.0) * (op.v_in / 400.0);
-        let i_p = op.i_out + 0.5 * op.i_ripple;
-        assert_close(devices[0].switching, p_off(i_p / op.n), 1e-12, 0.0);
-        assert_close(
-            devices[2].switching,
-            p_off(w.i_commutation / op.n),
-            1e-12,
-            0.0,
-        );
+        let (i_0, i_v, ..) = exact_intervals(op);
+        let i_p = i_v + op.i_ripple;
+        assert_close(devices[0].switching, p_off(i_p / op.n), 1e-9, 0.0);
+        assert_close(devices[2].switching, p_off(i_0 / op.n), 1e-9, 0.0);
     }
 }
 
@@ -210,26 +282,21 @@ fn mode3_waveforms_match_closed_forms() {
         let w = &r.m1.waveforms;
         // Closed forms, evaluated here independently of the code under test.
         let t_h = 0.5 / op.f_sw;
-        let d_eff = op.n * op.v_out / op.v_in;
-        let m_f = op.i_ripple / ((1.0 - d_eff) * t_h);
-        let i_v = op.i_out - 0.5 * op.i_ripple;
-        let t_c = 2.0 * op.l_lk * i_v / (op.n * op.v_in - op.l_lk * m_f);
-        assert_close(w.t_commutation, t_c, 1e-12, 0.0);
+        let (_, i_v, t_c, t_p, l_o) = exact_intervals(op);
+        assert_close(w.t_commutation, t_c, 1e-9, 0.0);
+        assert_close(w.i_valley, i_v, 1e-9, 0.0);
+        assert_close(w.l_out.unwrap(), l_o, 1e-9, 0.0);
+        let d_eff = t_p / t_h;
         let duty = d_eff + t_c / t_h;
-        let l_o = op.v_out * (1.0 - d_eff) * t_h / op.i_ripple;
+        assert_close(w.duty, duty, 1e-9, 0.0);
         let l_sec = op.l_lk / (op.n * op.n);
         let r_th = |r25: f64| r25 * (1.0 + 0.007 * (T_J - 25.0));
         let v_sr = 2.0 * r_th(R_RECTIFIER) * op.i_out;
         let v_pri = d_eff * 2.0 * r_th(R_PRIMARY) * op.i_out / (op.n * op.n);
 
-        // Output voltage: V_o = D_eff·V_in/n less the averaged drops.
+        // Output voltage: V_o = V_out less the averaged drops.
         let v_o = avg_voltage(&r.m3, "out", "m");
-        assert_close(
-            v_o,
-            d_eff * op.v_in / op.n - v_sr - v_pri,
-            REL_WAVEFORMS,
-            0.0,
-        );
+        assert_close(v_o, op.v_out - v_sr - v_pri, REL_WAVEFORMS, 0.0);
 
         // Inductor current: average I_out (current sink), ripple with the series leakage.
         let il = r.m3.current_stats("L_out").unwrap();

@@ -68,19 +68,33 @@
 //!   secondary n·I_r (forward) or n·I_d (reverse), on the secondary side. RMS = amplitude/√2.
 //! - **Switch RMS**: each switch carries its bridge's winding current for one half period:
 //!   `I_rms = Î/2`.
-//! - **Switch current at turn-on** (FHA): the driving current at θ = 0, `−|I_d|·sin φ`
-//!   (driving-side units, negative: the current flows through the body diode, ZVS).
+//! - **Switch currents at the switching instants** (FHA): the driving current
+//!   Î_d·sin(θ − φ) at θ = 0 (turn-on of the leg a (c) upper switch), `i_on = −Î_d·sin φ`,
+//!   and at θ = π (its turn-off), `i_off = +Î_d·sin φ`, in driving-side units (×n for the
+//!   secondary bridge). In inductive operation (φ > 0) the switch turns on with the current in
+//!   its body diode (ZVS) and turns off a forward current; in capacitive operation (φ < 0) the
+//!   current at turn-off is negative (no turn-off loss) and the turn-on is hard.
 //! - **Conduction**: `I_rms²·R_DS(on)(T_j)` for every switch (the receiving bridge conducts
 //!   through the channel, synchronous rectification).
-//! - **Switching** (assumption, like the LLC design literature, e.g. Hillers et al. 2012,
-//!   sec. II): ZVS turn-on of the driving bridge (no turn-on loss; [`ResonantFha::zvs`] reports
-//!   whether the FHA phase supports it) and hard turn-off at the peak of the triangular
-//!   magnetizing current `I_m,pk = V_m/(4·f_sw·L_m)`, with V_m the square-wave voltage across
-//!   L_m (n·V_2 for the CLL in both directions, the receiving port's n·V_2 or V_1 for the CLLC,
-//!   where at resonance both tanks are transparent), in driving-side units (×n for the
-//!   secondary bridge). The energy scales linearly from the datasheet point at the driving DC
-//!   voltage: `P_off = f_sw·E_off,ref·(I_m,pk/I_ref)·(V/V_ref)` per switch. The receiving
-//!   bridge switches at zero current (no switching loss).
+//! - **Switching** of the driving bridge, energies scaled linearly from the datasheet point at
+//!   the driving DC voltage V: `P = f_sw·(E_off,ref·max(i_off, 0) +
+//!   E_on,ref·max(i_on, 0))/I_ref·(V/V_ref)` per switch (dead time and the output-capacitance
+//!   charge are not modelled, so a ZVS turn-on is loss-free). The receiving bridge switches at
+//!   zero current (no switching loss).
+//!
+//! **Accuracy of the switched current.** In continuous conduction of the receiving rectifier
+//! (above resonance, and below resonance at heavy load) the tank current at the switching
+//! instant is the magnetizing current plus the rectifier current, which the fundamental
+//! phasor tracks: against the exact ideal circuit (`tests/oracle/v23_resonant_lib.py`, same
+//! voltages and f_sw) the CLL of Hillers et al. 2012 at 150 kHz gives 6.030 A against 5.724 A
+//! (+5.4 %), the CLLC template tank at 162 kHz 5.804 A against 6.022 A (−3.6 %); in the
+//! capacitive region below resonance (CLL, 36 V, 110 kHz) −4.82 A against −5.95 A (−19 %).
+//! The earlier model (V23-CORE-06), the triangular magnetizing peak V_m/(4·f_sw·L_m), is
+//! exact only when the receiving rectifier has stopped conducting before the switching
+//! instant (light load at or below resonance); it gave 3.63 A at the 150 kHz point and the
+//! wrong sign in capacitive operation. At exactly f_sw = f_r with the rectifier current
+//! ending at the switching instant the FHA gives the magnetizing fundamental, 8/π² of that
+//! peak (−19 %).
 //!
 //! Outside the model: dead time and the output-capacitance charge of the ZVS transition,
 //! harmonics (the exact waveforms are not sinusoidal), the clamped reverse modulation of
@@ -153,8 +167,9 @@ pub struct ResonantFha {
     /// Driving-bridge current at the turn-on of its leg a (c) upper switch in A, FHA
     /// `−Î_d·sin φ` in driving-side units (negative: ZVS).
     pub i_switched: f64,
-    /// Turn-off current of the driving bridge in A (driving-side units), the peak of the
-    /// triangular magnetizing current V_m/(4·f_sw·L_m) (module docs).
+    /// Driving-bridge current at the turn-off of its leg a (c) upper switch in A (driving-side
+    /// units), the FHA tank current at that instant `+Î_d·sin φ = −i_switched` (module docs;
+    /// > 0: hard turn-off of a forward current, < 0 in capacitive operation).
     pub i_turn_off: f64,
 }
 
@@ -167,7 +182,8 @@ pub struct ResonantSwitch {
     /// body diode or channel carries it, zero-voltage turn-on) for the driving bridge, 0 for
     /// the receiving bridge (synchronous rectifier switching at zero current, module docs).
     pub i_turn_on: f64,
-    /// Current at the hard turn-off in A (0 for the receiving bridge and without loss).
+    /// Current at the turn-off in A, drain to source: [`ResonantFha::i_turn_off`] (> 0: hard
+    /// turn-off) for the driving bridge, 0 for the receiving bridge.
     pub i_turn_off: f64,
     /// Conduction and switching loss in W.
     pub losses: Losses,
@@ -363,6 +379,45 @@ impl Tank {
         })
     }
 
+    /// What to change when the gain `m` is outside the FHA range of the tank (no-load gain
+    /// `g_max`): the reverse CLL is a series-resonant tank behind the magnetizing inductance,
+    /// whose gain stays below 1 at every frequency (Hillers et al. 2012, eq. (6); their
+    /// clamped modulation, eqs. 8–20, is not modelled); otherwise a gain above the tank's
+    /// range needs a lower f_sw (above 1 only below the series resonance f_r of the driving
+    /// side), a gain below it a higher one.
+    fn unreachable_hint(&self, m: f64, g_max: f64) -> String {
+        let reverse = self.direction == PowerDirection::Reverse;
+        if self.tank_2.is_none() && reverse {
+            return format!(
+                "in reverse the CLL is a series-resonant tank seen from the secondary (L_p \
+                 across the driving winding) and cannot step up: its gain V_1/(n·V_2) stays \
+                 below 1 at every frequency, so V_2 must exceed V_1/n = {} V; the clamped \
+                 reverse modulation for higher gains (Hillers et al. 2012) is not modelled",
+                self.v_1 / self.n
+            );
+        }
+        let f_r = match (reverse, self.tank_2) {
+            (true, Some((l_2, c_2))) => resonant_frequency(l_2, c_2),
+            _ => resonant_frequency(self.l_1, self.c_1),
+        };
+        if m >= g_max && self.f_sw >= f_r {
+            format!(
+                "a gain above 1 needs f_sw below the series resonance f_r = {f_r:.0} Hz of the \
+                 driving side (lower f_sw), or simulate the circuit (mode 3)"
+            )
+        } else if m >= g_max {
+            format!(
+                "the tank's no-load gain at this frequency is only {g_max:.4}: lower f_sw further \
+                 below f_r = {f_r:.0} Hz or change the turns ratio, or simulate the circuit (mode 3)"
+            )
+        } else {
+            format!(
+                "raise f_sw (the gain falls above the series resonance f_r = {f_r:.0} Hz) or \
+                 change the turns ratio, or simulate the circuit (mode 3)"
+            )
+        }
+    }
+
     /// FHA result and phasors.
     fn solve(&self) -> Result<(ResonantFha, Phasors)> {
         let m = self.gain();
@@ -374,12 +429,13 @@ impl Tank {
         if !(g_lo < 0.0 && g_hi > 0.0) {
             return Err(Error::InvalidParameter(format!(
                 "{}: the first-harmonic approximation has no operating point at f_sw = {} Hz \
-                 for the voltage gain M = {m} (the gain of the tank ranges from {} to {} \
-                 between short circuit and no load); simulate the circuit (mode 3) instead",
+                 for the voltage gain M = {m} (the gain of the tank ranges from {:.4} to \
+                 {:.4} between short circuit and no load); {}",
                 self.name,
                 self.f_sw,
                 g_lo + m,
-                g_hi + m
+                g_hi + m,
+                self.unreachable_hint(m, g_hi + m)
             )));
         }
         for _ in 0..200 {
@@ -414,11 +470,9 @@ impl Tank {
         };
         // Driving-side units: primary current forward, secondary (n × referred) reverse.
         let to_drive = if reverse { self.n } else { 1.0 };
-        let v_m = match (self.tank_2, self.direction) {
-            (None, _) | (Some(_), PowerDirection::Forward) => self.n * self.v_2,
-            (Some(_), PowerDirection::Reverse) => self.v_1,
-        };
-        let i_m_pk = v_m / (4.0 * self.f_sw * self.l_m);
+        // Driving current Î_d·sin(θ − φ) at the switching instants θ = 0 (turn-on of the leg a
+        // (c) upper switch) and θ = π (its turn-off): ∓Î_d·sin φ.
+        let i_switched = -to_drive * i_d.abs() * phi.sin();
         let p_out = if reverse { -p } else { p };
         let res = ResonantFha {
             direction: self.direction,
@@ -433,8 +487,8 @@ impl Tank {
             i_1_rms: i_1 / 2f64.sqrt(),
             i_2_rms: i_2 / 2f64.sqrt(),
             i_m_rms: i_m.abs() / 2f64.sqrt(),
-            i_switched: -to_drive * i_d.abs() * phi.sin(),
-            i_turn_off: to_drive * i_m_pk,
+            i_switched,
+            i_turn_off: -i_switched,
         };
         let all = [
             res.r_ac,
@@ -474,12 +528,11 @@ impl Tank {
             };
             let driving = primary != reverse;
             let (i_on, i_off, sw) = if driving {
-                let i = fha.i_turn_off;
-                (
-                    fha.i_switched,
-                    i,
-                    self.f_sw * fet.e_off_ref * (i / fet.i_ref) * (v / fet.v_ref),
-                )
+                let (i_on, i_off) = (fha.i_switched, fha.i_turn_off);
+                // Turn-off loss for a forward current, hard turn-on loss for a forward
+                // current at turn-on (capacitive operation, φ < 0); module docs.
+                let e = fet.e_off_ref * i_off.max(0.0) + fet.e_on_ref * i_on.max(0.0);
+                (i_on, i_off, self.f_sw * e / fet.i_ref * (v / fet.v_ref))
             } else {
                 (0.0, 0.0, 0.0)
             };
