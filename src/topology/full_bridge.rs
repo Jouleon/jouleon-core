@@ -1097,8 +1097,8 @@ mod tests {
                 &[25.0; 8],
             )
             .unwrap();
-        for k in 0..4 {
-            assert!(rel(l.primary[k].conduction, w.i_switch_rms.powi(2) * 0.05) < 1e-12);
+        for p in &l.primary {
+            assert!(rel(p.conduction, w.i_switch_rms.powi(2) * 0.05) < 1e-12);
         }
         // E_off scaled linearly at I_p/n (leading) and I_0/n (lagging) of the interval oracle
         // (`default_point_matches_the_interval_oracle`), 400 V; no C_oss, so no turn-on loss:
@@ -1112,9 +1112,9 @@ mod tests {
         // Rectifier: 0.7 V·10 A + 10 mΩ·I_rms²; E_rec = 20 µJ·(I_0/20 A)·(100 V/100 V).
         let cond = 0.7 * 10.0 + 0.01 * w.i_rectifier_rms.powi(2);
         let rec = 1e5 * 20e-6 * (4.0 * 4.543_799_707_400_417) / 20.0;
-        for k in 0..4 {
-            assert!(rel(l.rectifier[k].conduction, cond) < 1e-12);
-            assert!(rel(l.rectifier[k].switching, rec) < 1e-9);
+        for r in &l.rectifier {
+            assert!(rel(r.conduction, cond) < 1e-12);
+            assert!(rel(r.switching, rec) < 1e-9);
         }
         assert!(rel(l.total(), l.devices().iter().map(Losses::total).sum()) < 1e-15);
         // Synchronous rectifier: R_DS(on)·I_rms² only.
