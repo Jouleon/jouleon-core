@@ -2109,6 +2109,61 @@ mod tests {
         }
     }
 
+    /// K2 (#249): a switched run reuses its factors too (one factorisation per step before).
+    /// Synchronous buck leg with ideal switches into an R–L load; in the periodic steady state
+    /// the mean inductor voltage is zero, so the mean current is D·V_in/R exactly (volt-second
+    /// balance, Mohan, Undeland & Robbins, *Power Electronics*, 3rd ed., §7.3).
+    #[test]
+    fn switched_run_reuses_factors() {
+        let (v_in, d, f_sw, l, r) = (48.0, 0.25, 100e3, 10e-6, 1.0);
+        let mut c = Circuit::new();
+        let g = NodeId::GROUND;
+        let (vin, sw, out) = (c.add_node("vin"), c.add_node("sw"), c.add_node("out"));
+        let gate = Pwm::new(f_sw, d);
+        c.voltage_source("V", vin, g, Waveform::Dc { value: v_in })
+            .switch("S_hi", vin, sw, 0.0, 1e6, gate.clone())
+            .switch("S_lo", sw, g, 0.0, 1e6, gate.complement())
+            .inductor("L", sw, out, l, 0.0)
+            .resistor("R", out, g, r);
+        let periods = 40.0;
+        let mut opts = SwitchingOptions::new(periods / f_sw, 0.01 / f_sw);
+        opts.rel_tol = 1e-6;
+        let res = c.switching_transient(&opts, None).unwrap();
+        // About 80 gate edges; the steps between them repeat every period.
+        assert!(
+            20 * res.factorizations <= res.steps_accepted,
+            "{} factorisations for {} steps",
+            res.factorizations,
+            res.steps_accepted
+        );
+        // τ = L/R = one period: after 39 periods the start transient is e^-39 ≈ 1e-17.
+        let i = res.current(&c, "L").unwrap();
+        let (t0, t1) = ((periods - 1.0) / f_sw, periods / f_sw);
+        let mean = res.integrate(i, None, t0, t1) / (t1 - t0);
+        let want = d * v_in / r;
+        assert!((mean - want).abs() < 1e-4 * want, "{mean} A vs {want} A");
+    }
+
+    #[test]
+    fn lu_cache_keeps_the_most_recently_used_factors() {
+        let lu = |v: f64| Lu::factor_dense(vec![v], 1).unwrap();
+        let mut cache: LuCache<usize> = LuCache::default();
+        for k in 0..LU_CACHE_ENTRIES + 6 {
+            assert!(!cache.lookup(|&key| key == k));
+            cache.insert(k, lu(k as f64 + 1.0));
+            // Key 0 is used again on every insert, so it is never the least recently used.
+            assert!(cache.lookup(|&key| key == 0));
+        }
+        assert_eq!(cache.entries.len(), LU_CACHE_ENTRIES);
+        assert_eq!(cache.nnz, LU_CACHE_ENTRIES);
+        // The front entry solves with its own factors: 1·x = 1 for key 0.
+        assert_eq!(cache.front().unwrap().solve(&[1.0]).unwrap(), vec![1.0]);
+        // Keys 1 … 6 were evicted (least recently used), 7 and later are kept.
+        assert!((1..=6).all(|k| !cache.lookup(|&key| key == k)));
+        assert!(cache.lookup(|&key| key == 7));
+        assert_eq!(cache.front().unwrap().solve(&[8.0]).unwrap(), vec![1.0]);
+    }
+
     #[test]
     fn step_ladder_is_exact_and_floors() {
         let h_max = 1e-6;
