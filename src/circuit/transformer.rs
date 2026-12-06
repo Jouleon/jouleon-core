@@ -333,7 +333,7 @@ impl Magnetics {
     pub fn stamp_refs(&self, sys: &mut MnaSystem) {
         for n in &self.refs {
             let r = n.0 - 1;
-            sys.a[r * sys.dim + r] += G_REF;
+            sys.a.add(r, r, G_REF);
         }
     }
 
@@ -371,7 +371,7 @@ impl Magnetics {
                 for (j, &ej) in g.elements.iter().enumerate() {
                     let Some(bj) = map[ej] else { continue };
                     let col = sys.branch_row(bj);
-                    sys.a[row * sys.dim + col] -= alpha(method, g.l(k, j), h);
+                    sys.a.add(row, col, -alpha(method, g.l(k, j), h));
                 }
             }
         }

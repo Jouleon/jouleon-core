@@ -14,8 +14,10 @@
 //!
 //! **Assembly is separated from solving.** Each element stamps itself (`stamp_dc`,
 //! `stamp_transient(h, method)` for the matrix, `stamp_rhs` for the right-hand side) into an
-//! `MnaSystem`; a dense LU with partial pivoting solves it and its factors are reused for every
-//! step while h, the method and the topology are unchanged.
+//! `MnaSystem` with a sparse matrix; an LU solves it (dense with partial pivoting below 8
+//! unknowns, otherwise a KLU-style sparse LU whose fill-reducing ordering is computed once per
+//! sparsity pattern, `lu` and `sparse` modules) and its factors are reused for every step
+//! while h, the method and the topology are unchanged.
 //!
 //! - [`Circuit::transient_coupled`]: the fixed-step transient with external n-port devices
 //!   given as per-step Thevenin companions ([`CompanionDevice`], e.g. a field region of
@@ -53,8 +55,9 @@ mod analysis;
 pub mod coupled;
 pub mod electro_thermal;
 pub mod losses;
-mod lu;
+pub(crate) mod lu;
 mod shooting;
+pub(crate) mod sparse;
 mod stamp;
 mod switching;
 pub mod templates;

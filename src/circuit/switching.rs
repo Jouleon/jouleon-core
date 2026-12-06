@@ -663,7 +663,7 @@ impl Engine<'_> {
             }
         }
         self.mag.stamp_refs(&mut sys);
-        let x_sol = Lu::factor(sys.a.clone(), sys.dim)?.solve(&sys.b)?;
+        let x_sol = Lu::factor(&mut sys.a)?.solve(&sys.b)?;
         let v = x_sol[..self.n_nodes].to_vec();
         let mut sol = Sol {
             v,
@@ -1505,7 +1505,7 @@ impl Engine<'_> {
         let (ne, ns) = (self.c.elements.len(), hist.len());
         let key: LuKey = (method, ht.to_bits(), on.to_vec());
         if lu_cache.as_ref().map(|(k, _)| k) != Some(&key) {
-            sys.a.iter_mut().for_each(|v| *v = 0.0);
+            sys.a.clear_values();
             for (j, e) in self.c.elements.iter().enumerate() {
                 e.stamp_transient(sys, self.map[j], ht, method_of(j));
                 if let Some(br) = self.map[j].filter(|_| e.is_switched()) {
@@ -1513,7 +1513,7 @@ impl Engine<'_> {
                 }
             }
             self.mag.stamp_matrix_rows(sys, &self.map, ht, method_of);
-            *lu_cache = Some((key, Lu::factor(sys.a.clone(), sys.dim)?));
+            *lu_cache = Some((key, Lu::factor(&mut sys.a)?));
         }
         sys.b.iter_mut().for_each(|v| *v = 0.0);
         let none = History::default();

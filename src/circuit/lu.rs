@@ -1,6 +1,12 @@
-//! Dense LU factorisation with partial (row) pivoting.
+//! LU factorisation of MNA and nodal systems: dense for small systems, sparse otherwise.
 //!
-//! Algorithm: Doolittle elimination with partial pivoting, P·A = L·U (Golub & Van Loan,
+//! [`Lu::factor`] takes an assembled [`SparseMatrix`]. Systems below [`DENSE_MAX_DIM`]
+//! unknowns use the dense factorisation of this module, larger ones the sparse left-looking LU
+//! of [`super::sparse`] (KLU-style, symbolic analysis cached per pattern). Both equilibrate the
+//! matrix the same way and apply the same singularity test, so the choice changes results only
+//! in the rounding.
+//!
+//! Dense algorithm: Doolittle elimination with partial pivoting, P·A = L·U (Golub & Van Loan,
 //! *Matrix Computations*, 4th ed., Alg. 3.4.1). The factors are kept so that several right-hand
 //! sides can be solved with one factorisation (transient steps with unchanged step size and
 //! topology).
@@ -11,11 +17,53 @@
 //! of two, so scaling adds no round-off. The singularity test then compares each pivot with
 //! `n · ε` times the largest scaled entry (≤ 2), which no longer depends on the units.
 
+use super::sparse::{SparseLu, SparseMatrix};
 use crate::{Error, Result};
 
-/// LU factors of a square matrix (dimensionless storage; units are those of the system).
+/// Systems with fewer unknowns than this are factorised dense. Measured crossover (K1, #248;
+/// factor + solve, release build, RC-ladder MNA matrices): 5 unknowns dense 0.5–0.8 µs vs
+/// sparse 0.8–1.2 µs, 7 about equal (0.8–1.2 µs), 10 dense 1.5–2.4 µs vs sparse 1.1–2.0 µs,
+/// 22 dense 10–12 µs vs sparse 2–4 µs (the 21-unknown full-bridge step matrix: dense 7.0 µs,
+/// sparse 2.6 µs).
+pub(crate) const DENSE_MAX_DIM: usize = 8;
+
+/// LU factors of a square system, dense or sparse.
 #[derive(Debug, Clone)]
-pub(crate) struct Lu {
+pub(crate) enum Lu {
+    Dense(DenseLu),
+    Sparse(SparseLu),
+}
+
+impl Lu {
+    /// Factorises the assembled matrix `a`: dense below [`DENSE_MAX_DIM`] unknowns, sparse
+    /// otherwise (the sparse symbolic analysis is cached in `a`).
+    ///
+    /// Errors as [`DenseLu::factor`].
+    pub(crate) fn factor(a: &mut SparseMatrix) -> Result<Self> {
+        if a.dim() < DENSE_MAX_DIM {
+            Ok(Self::Dense(DenseLu::factor(a.to_dense(), a.dim())?))
+        } else {
+            Ok(Self::Sparse(SparseLu::factor(a)?))
+        }
+    }
+
+    /// Factorises the row-major dense `n × n` matrix `a` (errors as [`DenseLu::factor`]).
+    pub(crate) fn factor_dense(a: Vec<f64>, n: usize) -> Result<Self> {
+        Ok(Self::Dense(DenseLu::factor(a, n)?))
+    }
+
+    /// Solves A·x = b with the stored factors. Non-finite results give [`Error::NonFinite`].
+    pub(crate) fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
+        match self {
+            Self::Dense(f) => f.solve(b),
+            Self::Sparse(f) => f.solve(b),
+        }
+    }
+}
+
+/// Dense LU factors of a square matrix (dimensionless storage; units are those of the system).
+#[derive(Debug, Clone)]
+pub(crate) struct DenseLu {
     n: usize,
     /// Row-major packed L (unit diagonal, below) and U (on and above the diagonal).
     lu: Vec<f64>,
@@ -28,11 +76,11 @@ pub(crate) struct Lu {
 }
 
 /// 1/m rounded to a power of two (m > 0, finite).
-fn inv_pow2(m: f64) -> f64 {
+pub(crate) fn inv_pow2(m: f64) -> f64 {
     2f64.powi(-(m.log2().round() as i32))
 }
 
-impl Lu {
+impl DenseLu {
     /// Factorises the row-major `n × n` matrix `a`.
     ///
     /// Returns [`Error::NonFinite`] for a non-finite entry and [`Error::SingularMatrix`] for a
@@ -136,7 +184,7 @@ mod tests {
     #[test]
     fn solves_with_pivoting() {
         // [0 1; 2 3] x = [1; 8] -> x = [2.5, 1] (needs a row swap).
-        let lu = Lu::factor(vec![0.0, 1.0, 2.0, 3.0], 2).unwrap();
+        let lu = DenseLu::factor(vec![0.0, 1.0, 2.0, 3.0], 2).unwrap();
         assert_eq!(lu.solve(&[1.0, 8.0]).unwrap(), vec![2.5, 1.0]);
         // Factor reuse with a second right-hand side: [1; 2] -> x = [-0.5, 1].
         assert_eq!(lu.solve(&[1.0, 2.0]).unwrap(), vec![-0.5, 1.0]);
@@ -146,7 +194,7 @@ mod tests {
     fn badly_scaled_but_regular() {
         // diag(1e-7, 2e9) with a unit coupling: [1e-7 0; 1 -2e9] x = [1e-7; 1 - 2e9]
         // -> x = [1, 1]. A global n·ε·max|a| test (8.9e-7) would reject the 1e-7 pivot.
-        let lu = Lu::factor(vec![1e-7, 0.0, 1.0, -2e9], 2).unwrap();
+        let lu = DenseLu::factor(vec![1e-7, 0.0, 1.0, -2e9], 2).unwrap();
         let x = lu.solve(&[1e-7, 1.0 - 2e9]).unwrap();
         assert!(
             (x[0] - 1.0).abs() < 1e-12 && (x[1] - 1.0).abs() < 1e-12,
@@ -157,15 +205,15 @@ mod tests {
     #[test]
     fn singular_and_non_finite() {
         assert_eq!(
-            Lu::factor(vec![1.0, 0.0, 0.0, 0.0], 2).unwrap_err(),
+            DenseLu::factor(vec![1.0, 0.0, 0.0, 0.0], 2).unwrap_err(),
             Error::SingularMatrix
         );
         assert_eq!(
-            Lu::factor(vec![1.0, 2.0, 2.0, 4.0], 2).unwrap_err(),
+            DenseLu::factor(vec![1.0, 2.0, 2.0, 4.0], 2).unwrap_err(),
             Error::SingularMatrix
         );
         assert!(matches!(
-            Lu::factor(vec![f64::NAN, 0.0, 0.0, 1.0], 2),
+            DenseLu::factor(vec![f64::NAN, 0.0, 0.0, 1.0], 2),
             Err(Error::NonFinite(_))
         ));
     }

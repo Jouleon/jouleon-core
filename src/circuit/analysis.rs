@@ -167,7 +167,7 @@ fn solve_dc(c: &Circuit, mode: DcMode) -> Result<(MnaSystem, Vec<Option<usize>>,
         e.stamp_dc(&mut sys, *br, 0.0, mode);
     }
     Magnetics::new(c, &[]).stamp_refs(&mut sys);
-    let x = Lu::factor(sys.a.clone(), sys.dim)?.solve(&sys.b)?;
+    let x = Lu::factor(&mut sys.a)?.solve(&sys.b)?;
     Ok((sys, map, x))
 }
 
@@ -266,12 +266,12 @@ impl Circuit {
             };
             // Factorisation key: (method); h and topology are fixed within this run.
             if lu.as_ref().map(|(m, _)| *m) != Some(method) {
-                sys.a.iter_mut().for_each(|v| *v = 0.0);
+                sys.a.clear_values();
                 for (e, br) in self.elements.iter().zip(&map) {
                     e.stamp_transient(&mut sys, *br, opts.h, method);
                 }
                 mag.stamp_matrix(&mut sys, &map, opts.h, method);
-                lu = Some((method, Lu::factor(sys.a.clone(), sys.dim)?));
+                lu = Some((method, Lu::factor(&mut sys.a)?));
                 res.factorizations += 1;
             }
             sys.b.iter_mut().for_each(|v| *v = 0.0);
