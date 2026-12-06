@@ -589,6 +589,8 @@ struct Engine<'c> {
     nnz_lu: Cell<usize>,
     /// Systems and factors of [`Self::consistent`].
     consistent_cache: RefCell<ConsistentCache>,
+    /// Diodes and IGBTs (elements with a forward drop), in element order.
+    diodes: Vec<usize>,
 }
 
 fn layout(c: &Circuit, with_caps: bool) -> (Vec<Option<usize>>, usize) {
@@ -644,6 +646,15 @@ impl<'c> Engine<'c> {
             solves: Cell::new(0),
             nnz_lu: Cell::new(0),
             consistent_cache: RefCell::default(),
+            diodes: c
+                .elements
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    matches!(e.kind, ElementKind::Diode { .. } | ElementKind::Igbt { .. })
+                })
+                .map(|(j, _)| j)
+                .collect(),
         };
         (eng, state_elements)
     }
@@ -787,9 +798,7 @@ impl Engine<'_> {
     /// diode on). Returns the solution and the states with the relaxed currents of the stiff
     /// loops.
     fn settle(&self, t: f64, x: &[f64], on: &mut [bool], reset: bool) -> Result<(Sol, Vec<f64>)> {
-        let diodes: Vec<usize> = (0..on.len())
-            .filter(|&j| self.forward_drop(j).is_some())
-            .collect();
+        let diodes = &self.diodes;
         if reset {
             diodes.iter().for_each(|&j| on[j] = false);
         }
@@ -797,7 +806,7 @@ impl Engine<'_> {
         let max_iter = 4 * diodes.len() + 4;
         for _ in 0..max_iter {
             let sol = self.consistent(t, &x, on, None)?;
-            if let Some(j) = self.violating(t, &sol, on, &diodes) {
+            if let Some(j) = self.violating(t, &sol, on, diodes) {
                 on[j] = !on[j];
                 continue;
             }
@@ -811,7 +820,7 @@ impl Engine<'_> {
                     x[*k] = sol.i[j];
                 }
             }
-            match self.violating(t, &sol, on, &diodes) {
+            match self.violating(t, &sol, on, diodes) {
                 Some(j) => on[j] = !on[j],
                 None => return Ok((sol, x)),
             }
@@ -933,7 +942,8 @@ impl Engine<'_> {
     /// the step, element).
     fn crossing(&self, t: f64, s0: &Sol, s1: &Sol, on: &[bool]) -> Option<(f64, usize)> {
         let mut best: Option<(f64, usize)> = None;
-        for (j, &st) in on.iter().enumerate() {
+        for &j in &self.diodes {
+            let st = on[j];
             let (Some(g0), Some(g1)) = (self.indicator(t, s0, j, st), self.indicator(t, s1, j, st))
             else {
                 continue;
@@ -1012,15 +1022,16 @@ impl Engine<'_> {
                 + 0.5 * self.abs_tol
         };
         let (lv_on, lv_off) = (level(true), level(false));
-        on.iter()
-            .enumerate()
-            .filter(|&(j, &st)| {
+        self.diodes
+            .iter()
+            .copied()
+            .filter(|&j| {
+                let st = on[j];
                 !flips.contains(&j)
                     && self
                         .indicator(t, sol, j, st)
                         .is_some_and(|g| g < if st { lv_on } else { lv_off })
             })
-            .map(|(j, _)| j)
             .collect()
     }
 
@@ -1308,6 +1319,20 @@ impl Circuit {
             matrix_dim: eng.n_nodes + eng.nb,
             nnz_lu: 0,
         };
+        // No step is longer than h_max, so at least this many points are recorded: reserve
+        // them (the waveforms otherwise grow by repeated reallocation).
+        let min_points = (opts.t_stop - opts.t_start.max(opts.record_from)) / opts.h_max;
+        if min_points >= 1.0 {
+            let n = (min_points.ceil() as usize).min(MAX_SWITCHING_STEPS) + 1;
+            res.times.reserve(n);
+            res.node_voltages.iter_mut().for_each(|w| w.reserve(n));
+            res.element_currents.iter_mut().for_each(|w| w.reserve(n));
+            for (j, w) in res.on_states.iter_mut().enumerate() {
+                if self.elements[j].is_switched() {
+                    w.reserve(n);
+                }
+            }
+        }
         let record = |res: &mut SwitchingResult, t: f64, sol: &Sol, on: &[bool]| {
             if t < opts.record_from {
                 return;
@@ -1767,8 +1792,9 @@ impl Engine<'_> {
     /// The diode whose indicator is closest to zero (used when a located event instant is
     /// reached without a sign change).
     fn diode_nearest_zero(&self, t: f64, sol: &Sol, on: &[bool]) -> Option<usize> {
-        (0..on.len())
-            .filter_map(|j| self.indicator(t, sol, j, on[j]).map(|g| (g.abs(), j)))
+        self.diodes
+            .iter()
+            .filter_map(|&j| self.indicator(t, sol, j, on[j]).map(|g| (g.abs(), j)))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, j)| j)
     }

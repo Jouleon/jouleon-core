@@ -64,6 +64,8 @@ pub mod templates;
 pub mod transformer;
 pub mod waveform;
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
@@ -600,14 +602,17 @@ impl Circuit {
     /// parameters. Errors are [`Error::InvalidParameter`] naming the parameter and its range.
     pub fn validate(&self) -> Result<()> {
         let invalid = |m: String| Err(Error::InvalidParameter(m));
+        // Names seen so far (a set: the check is O(n log n), not quadratic, in the circuit size).
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
         for (k, n) in self.nodes.iter().enumerate() {
-            if n.is_empty() || self.nodes[..k].contains(n) {
+            if n.is_empty() || !seen.insert(n) {
                 return invalid(format!("nodes[{k}] must be a non-empty, unique name"));
             }
         }
+        seen.clear();
         for (k, e) in self.elements.iter().enumerate() {
             let name = &e.name;
-            if name.is_empty() || self.elements[..k].iter().any(|o| &o.name == name) {
+            if name.is_empty() || !seen.insert(name) {
                 return invalid(format!("elements[{k}].name must be non-empty and unique"));
             }
             for n in [e.a, e.b] {
