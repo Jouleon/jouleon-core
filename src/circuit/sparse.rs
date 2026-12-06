@@ -560,8 +560,7 @@ impl SparseLu {
         Ok(x)
     }
 
-    /// Entries of L and U together (count), for tests of the fill.
-    #[cfg(test)]
+    /// Entries of L and U together (count; unit diagonal of L included).
     pub fn factor_nnz(&self) -> usize {
         self.l_idx.len() + self.u_idx.len()
     }

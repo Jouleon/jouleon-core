@@ -89,10 +89,30 @@
 //! has no x‴ estimate yet; its LTE is estimated by step doubling,
 //! 4/3·|x(two h/2 steps) − x(one h step)| (Richardson extrapolation for order 2; Hairer,
 //! Nørsett & Wanner I, §II.4). A
-//! step is accepted when LTE ≤ `abs_tol + rel_tol·max|x|` (max over the run) for every state;
-//! the next step is h·min(2, max(0.2, 0.9·r^(−1/(p+1)))) with r the worst ratio and p the order.
-//! A rejected step that would need h < `h_min` returns [`Error::StepTooSmall`]. Steps cut short
-//! by a breakpoint or an event may be shorter than `h_min`.
+//! step is accepted when LTE ≤ `abs_tol + rel_tol·max|x|` (max over the run) for every state.
+//! The proposed next step is h·fac with fac = min(2, max(0.2, 0.9·r^(−1/(p+1)))), r the worst
+//! ratio and p = 2 the order. A rejected step that would need h < `h_min` returns
+//! [`Error::StepTooSmall`]. Steps cut short by a breakpoint or an event may be shorter than
+//! `h_min`.
+//!
+//! **Factor reuse.** The step matrix depends only on the step length and the switch states,
+//! so the step lengths are taken from the ladder h_max·2^(−k/2) (k ≥ 0; even and odd k computed
+//! from h_max and h_max/√2 by exact powers of two, so that the step-doubling half step of a
+//! ladder step is again one): a rejected step retakes the largest ladder step ≤ h·fac; an
+//! accepted step never shrinks h and grows it to the largest ladder step ≤ h·fac (by √2 for
+//! fac ≥ √2, i.e. r ≤ 0.26, by 2 for fac = 2). Compared with a continuous h·fac this costs up to
+//! √2 more steps where the error limits h and keeps r in about (0.09, 1]. A step on the ladder
+//! has the length h exactly (its end time t + h is rounded to the resolution of t, at most half
+//! an ulp of t off; before, every step took the rounded difference and so a new length); only
+//! a step cut at a breakpoint or a located event takes the length to it. The LU factors of the
+//! last [`LU_CACHE_ENTRIES`] (step length, switch states) pairs are kept, so smooth sections,
+//! the step-doubling half steps and alternating switch states reuse them (`rc-ladder-1000` of
+//! `benchmarks/xsim`: 20 factorisations for 1463 steps, before 506 for 1364). The consistent
+//! solutions at events keep their assembled system and the factors per (switch states,
+//! relaxed loops) the same way. Counters: [`SwitchingResult::factorizations`] and
+//! [`SwitchingResult::linear_solves`]. Keeping h while the proposed change is small, to save
+//! LU decompositions, is the step-size strategy of implicit integrators such as RADAU5 (Hairer
+//! & Wanner, *Solving ODEs II*, §IV.8).
 //!
 //! **Period restart.** At every multiple of `t_break` the integration restarts exactly as a run
 //! that starts there: gates set, diodes settled from all-off, step h_max, error scale |x|, LTE
@@ -104,9 +124,12 @@
 //! Methods for Circuit Analysis and Design*, 2nd ed., ch. 13 (LTE of BE/TR, divided
 //! differences); Hairer, Nørsett & Wanner, *Solving ODEs I*, §II.4 (step-size factor).
 
+use std::cell::{Cell, RefCell};
+
 use serde::{Deserialize, Serialize};
 
 use super::lu::Lu;
+use super::sparse::SparseMatrix;
 use super::stamp::{alpha, beta, History, MnaSystem, StepMethod};
 use super::transformer::{find, union, Magnetics};
 use super::{Circuit, ElementKind, NodeId};
@@ -433,6 +456,22 @@ pub struct SwitchingResult {
     /// The `abs_tol` of the run (V or A): switching hysteresis, also the threshold below
     /// which an event current or voltage counts as zero in [`super::losses`].
     pub abs_tol: f64,
+    /// LU factorisations of the run (count): step systems (one per step length and switch
+    /// state that is not in the factor cache, module docs "Factor reuse") and the consistent
+    /// solutions at the start and at events.
+    #[serde(default)]
+    pub factorizations: usize,
+    /// Linear solves with stored LU factors (forward and back substitution, count), step and
+    /// consistent systems together.
+    #[serde(default)]
+    pub linear_solves: usize,
+    /// Unknowns of the step MNA system (count): node voltages plus branch currents.
+    #[serde(default)]
+    pub matrix_dim: usize,
+    /// Largest number of stored entries of the LU factors L and U of a step system (count):
+    /// the fill of the sparse factorisation, n² for a dense one (small systems).
+    #[serde(default)]
+    pub nnz_lu: usize,
 }
 
 impl SwitchingResult {
@@ -542,6 +581,14 @@ struct Engine<'c> {
     /// Largest time constant (s) of an off-state loop that counts as stiff (0: none; module
     /// docs).
     tau_stiff: f64,
+    /// LU factorisations so far (count).
+    factorizations: Cell<usize>,
+    /// Linear solves so far (count).
+    solves: Cell<usize>,
+    /// Largest LU fill of a step system so far (count).
+    nnz_lu: Cell<usize>,
+    /// Systems and factors of [`Self::consistent`].
+    consistent_cache: RefCell<ConsistentCache>,
 }
 
 fn layout(c: &Circuit, with_caps: bool) -> (Vec<Option<usize>>, usize) {
@@ -593,12 +640,26 @@ impl<'c> Engine<'c> {
             dc,
             mag: Magnetics::new(c, &[]),
             tau_stiff: 0.0,
+            factorizations: Cell::new(0),
+            solves: Cell::new(0),
+            nnz_lu: Cell::new(0),
+            consistent_cache: RefCell::default(),
         };
         (eng, state_elements)
     }
 }
 
 impl Engine<'_> {
+    /// [`Lu::factor`], counted.
+    fn factor(&self, a: &mut SparseMatrix) -> Result<Lu> {
+        self.factorizations.set(self.factorizations.get() + 1);
+        Lu::factor(a)
+    }
+
+    fn count_solve(&self) {
+        self.solves.set(self.solves.get() + 1);
+    }
+
     fn ev(&self, sol: &Sol, j: usize) -> f64 {
         let e = &self.c.elements[j];
         sol.volt(e.a) - sol.volt(e.b)
@@ -627,17 +688,29 @@ impl Engine<'_> {
                 }
             }
         }
-        let mut sys = MnaSystem::new(self.n_nodes, self.nb_c + n_extra);
+        let mut cache = self.consistent_cache.borrow_mut();
+        let ConsistentCache { systems, lu } = &mut *cache;
+        let k = match systems.iter().position(|(n, _)| *n == n_extra) {
+            Some(k) => k,
+            None => {
+                let sys = MnaSystem::new(self.n_nodes, self.nb_c + n_extra);
+                systems.push((n_extra, sys));
+                systems.len() - 1
+            }
+        };
+        let sys = &mut systems[k].1;
+        sys.a.clear_values();
+        sys.b.iter_mut().for_each(|v| *v = 0.0);
         for (j, e) in self.c.elements.iter().enumerate() {
             if self.dc {
-                e.stamp_dc_switched(&mut sys, self.map_c[j], t, on[j]);
+                e.stamp_dc_switched(sys, self.map_c[j], t, on[j]);
             } else if let (true, Some(br)) = (is_relaxed(j), self.map_c[j]) {
                 // Free current, v_a − v_b − R·i − (coupling below) = 0.
                 let r = e.winding_r_i0().map_or(0.0, |(r, _)| r);
                 sys.resistive_branch(br, e.a, e.b, r);
             } else {
                 let s = self.state_of[j].map_or(0.0, |k| x[k]);
-                e.stamp_consistent(&mut sys, self.map_c[j], t, s, on[j]);
+                e.stamp_consistent(sys, self.map_c[j], t, s, on[j]);
             }
         }
         for g in &self.mag.groups {
@@ -662,8 +735,15 @@ impl Engine<'_> {
                 }
             }
         }
-        self.mag.stamp_refs(&mut sys);
-        let x_sol = Lu::factor(&mut sys.a)?.solve(&sys.b)?;
+        self.mag.stamp_refs(sys);
+        if !lu.lookup(|(o, r)| o.as_slice() == on && r.as_deref() == relax) {
+            lu.insert(
+                (on.to_vec(), relax.map(<[bool]>::to_vec)),
+                self.factor(&mut sys.a)?,
+            );
+        }
+        let x_sol = lu.front().expect("factorised").solve(&sys.b)?;
+        self.count_solve();
         let v = x_sol[..self.n_nodes].to_vec();
         let mut sol = Sol {
             v,
@@ -990,8 +1070,96 @@ impl Engine<'_> {
     }
 }
 
-/// LU cache key: method, step bits and switch states.
-type LuKey = (StepMethod, u64, Vec<bool>);
+/// Step-system LU factors kept by [`Circuit::switching_transient`] (module docs, "Factor
+/// reuse").
+pub const LU_CACHE_ENTRIES: usize = 8;
+
+/// The most recently used LU factors of a system, at most [`LU_CACHE_ENTRIES`], most recent
+/// first, under a key that determines the matrix. Step system: step length (bits) and switch
+/// states (the method, trapezoidal with backward Euler on the stiff off-state loops, is a
+/// function of the switch states). Consistent system: switch states and relaxed elements.
+struct LuCache<K> {
+    entries: Vec<(K, Lu)>,
+}
+
+impl<K> Default for LuCache<K> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<K> LuCache<K> {
+    /// Moves the factors whose key satisfies `is_key` to the front; false if none is cached.
+    fn lookup(&mut self, is_key: impl Fn(&K) -> bool) -> bool {
+        match self.entries.iter().position(|(k, _)| is_key(k)) {
+            Some(k) => {
+                self.entries[..=k].rotate_right(1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stores the factors of `key` in front, dropping the least recently used entry.
+    fn insert(&mut self, key: K, lu: Lu) {
+        if self.entries.len() >= LU_CACHE_ENTRIES {
+            self.entries.pop();
+        }
+        self.entries.insert(0, (key, lu));
+    }
+
+    /// The factors moved to the front by the last [`Self::lookup`] or [`Self::insert`].
+    fn front(&self) -> Option<&Lu> {
+        self.entries.first().map(|(_, lu)| lu)
+    }
+}
+
+/// Step-system factors: key (step length bits, switch states).
+type StepLuCache = LuCache<(u64, Vec<bool>)>;
+
+/// Assembly and factors of the consistent solutions ([`Engine::consistent`]): one system per
+/// number of extra unknowns (its pattern and symbolic analysis are kept), factors keyed by
+/// (switch states, relaxed elements). The matrix depends on nothing else (states, time and
+/// sources enter only the right-hand side).
+#[derive(Default)]
+struct ConsistentCache {
+    systems: Vec<(usize, MnaSystem)>,
+    lu: LuCache<(Vec<bool>, Option<Vec<bool>>)>,
+}
+
+/// Step k of the ladder h_max·2^(−k/2) in s (k ≥ 0). Even and odd k are computed from h_max
+/// and h_max/√2 by exact powers of two, so that rung k + 2 is exactly half of rung k (the
+/// step-doubling half step of a ladder step is again a ladder step).
+fn ladder_step(k: u32, h_max: f64) -> f64 {
+    let base = if k.is_multiple_of(2) {
+        h_max
+    } else {
+        h_max * std::f64::consts::FRAC_1_SQRT_2
+    };
+    base * 2f64.powi(-((k / 2) as i32))
+}
+
+/// The largest step of the ladder [`ladder_step`] that is at most `h` (s); h_max for
+/// `h` ≥ h_max, 0 for `h` ≤ 0 or NaN (module docs, "Factor reuse").
+fn ladder_floor(h: f64, h_max: f64) -> f64 {
+    if h >= h_max {
+        return h_max;
+    }
+    if h.is_nan() || h <= 0.0 {
+        return 0.0;
+    }
+    // Estimate from the logarithm, then correct its rounding.
+    let mut k = (2.0 * (h_max / h).log2()).ceil().clamp(0.0, 4096.0) as u32;
+    while k > 0 && ladder_step(k - 1, h_max) <= h {
+        k -= 1;
+    }
+    while ladder_step(k, h_max) > h {
+        k += 1;
+    }
+    ladder_step(k, h_max)
+}
 
 /// Progress of a running simulation, passed to the caller's observer after every accepted
 /// time step of [`Circuit::switching_transient_observed`],
@@ -1135,6 +1303,10 @@ impl Circuit {
             steps_rejected: 0,
             late_events: 0,
             abs_tol: opts.abs_tol,
+            factorizations: 0,
+            linear_solves: 0,
+            matrix_dim: eng.n_nodes + eng.nb,
+            nnz_lu: 0,
         };
         let record = |res: &mut SwitchingResult, t: f64, sol: &Sol, on: &[bool]| {
             if t < opts.record_from {
@@ -1181,10 +1353,10 @@ impl Circuit {
         restart(&sol, &x, t, &mut hist, &mut seg, &mut d0);
         let mut scale: Vec<f64> = x.iter().map(|v| v.abs()).collect();
 
-        let mut lu_cache: Option<(LuKey, Lu)> = None;
-        // Separate cache of the step-doubling half steps, so that they never overwrite the
-        // factors of the full step (which the next step usually reuses).
-        let mut lu_half: Option<(LuKey, Lu)> = None;
+        // Factors of the recent step lengths and switch states, also the step-doubling half
+        // steps (module docs, "Factor reuse").
+        let mut lu_cache = StepLuCache::default();
+        // Step length of the ladder h_max·2⁻ᵏ in use (s); steps cut at a breakpoint are shorter.
         let mut h = opts.h_max;
         // Located diode event: (time, refinements so far).
         let mut pending: Option<(f64, usize)> = None;
@@ -1211,11 +1383,20 @@ impl Circuit {
                 bp = bp.min(te);
             }
             let first = seg.first().is_none_or(|s| s.len() == 1);
-            let mut t1 = t + h.min(opts.h_max);
-            if t1 >= bp - 0.01 * (t1 - t) {
+            let h_step = h.min(opts.h_max);
+            let mut t1 = t + h_step;
+            // A step of the ladder has the length h exactly (t1 is t + h rounded to the time
+            // resolution, at most half an ulp of t off); only a step cut at a breakpoint takes
+            // the length to it. So the step lengths stay few and the LU factors are reused.
+            let ht = if t1 >= bp - 0.01 * (t1 - t) {
                 t1 = bp;
+                bp - t
+            } else {
+                h_step
+            };
+            if t1 <= t {
+                return Err(Error::StepTooSmall { t, h: ht });
             }
-            let ht = t1 - t;
 
             if stiff_on != on {
                 stiff = eng.stiff_elements(&on);
@@ -1229,7 +1410,7 @@ impl Circuit {
                 // Both half steps use the same length hh (one factorisation for the pair).
                 let hh = 0.5 * ht;
                 let tm = t + hh;
-                let (_, xm, ym) = eng.step(&mut sys, &mut lu_half, tm, hh, &hist, &on, &stiff)?;
+                let (_, xm, ym) = eng.step(&mut sys, &mut lu_cache, tm, hh, &hist, &on, &stiff)?;
                 let hm: Vec<History> = xm
                     .iter()
                     .zip(&ym)
@@ -1237,7 +1418,7 @@ impl Circuit {
                     .map(|((&x, &y), h0)| History { x, x_prev: h0.x, y })
                     .collect();
                 Some(
-                    eng.step(&mut sys, &mut lu_half, t1, hh, &hm, &on, &stiff)?
+                    eng.step(&mut sys, &mut lu_cache, t1, hh, &hm, &on, &stiff)?
                         .1,
                 )
             } else {
@@ -1272,7 +1453,10 @@ impl Circuit {
                 if h_new < opts.h_min {
                     return Err(Error::StepTooSmall { t, h: h_new });
                 }
-                h = h_new;
+                // The next lower step of the ladder (h_new itself if that is below h_min).
+                h = Some(ladder_floor(h_new, opts.h_max))
+                    .filter(|&l| l >= opts.h_min)
+                    .unwrap_or(h_new);
                 continue;
             }
 
@@ -1411,8 +1595,10 @@ impl Circuit {
                     y: y1[k],
                 };
             }
-            let shortened = t1 == bp;
-            h = if shortened { h.max(ht * fac) } else { ht * fac }.min(opts.h_max);
+            // Hysteresis on the ladder: an accepted step never shrinks h (also a step cut at
+            // a breakpoint keeps it); h grows to the largest ladder step within the proposed
+            // ht·fac (by √2 for fac ≥ √2, i.e. r ≤ 0.258; by 2 for fac = 2).
+            h = h.max(ladder_floor(ht * fac, opts.h_max));
             zero_flips = 0;
             flipped_at_t.clear();
             t = t1;
@@ -1473,6 +1659,9 @@ impl Circuit {
             }
         }
         res.final_state = x;
+        res.factorizations = eng.factorizations.get();
+        res.linear_solves = eng.solves.get();
+        res.nnz_lu = eng.nnz_lu.get();
         Ok(res)
     }
 }
@@ -1487,7 +1676,7 @@ impl Engine<'_> {
     fn step(
         &self,
         sys: &mut MnaSystem,
-        lu_cache: &mut Option<(LuKey, Lu)>,
+        lu_cache: &mut StepLuCache,
         t1: f64,
         ht: f64,
         hist: &[History],
@@ -1503,8 +1692,8 @@ impl Engine<'_> {
             }
         };
         let (ne, ns) = (self.c.elements.len(), hist.len());
-        let key: LuKey = (method, ht.to_bits(), on.to_vec());
-        if lu_cache.as_ref().map(|(k, _)| k) != Some(&key) {
+        let bits = ht.to_bits();
+        if !lu_cache.lookup(|(b, o)| *b == bits && o.as_slice() == on) {
             sys.a.clear_values();
             for (j, e) in self.c.elements.iter().enumerate() {
                 e.stamp_transient(sys, self.map[j], ht, method_of(j));
@@ -1513,7 +1702,9 @@ impl Engine<'_> {
                 }
             }
             self.mag.stamp_matrix_rows(sys, &self.map, ht, method_of);
-            *lu_cache = Some((key, Lu::factor(&mut sys.a)?));
+            let lu = self.factor(&mut sys.a)?;
+            self.nnz_lu.set(self.nnz_lu.get().max(lu.nnz()));
+            lu_cache.insert((bits, on.to_vec()), lu);
         }
         sys.b.iter_mut().for_each(|v| *v = 0.0);
         let none = History::default();
@@ -1534,10 +1725,8 @@ impl Engine<'_> {
                 Some(k) => &hist[k],
                 None => &none,
             });
-        let xs = lu_cache
-            .as_ref()
-            .map(|(_, f)| f.solve(&sys.b))
-            .expect("factorised")?;
+        let xs = lu_cache.front().expect("factorised").solve(&sys.b)?;
+        self.count_solve();
         let mut new = Sol {
             v: xs[..self.n_nodes].to_vec(),
             i: vec![0.0; ne],
@@ -1637,17 +1826,17 @@ fn push_events(
 /// points (segment start, one step, candidate) the Hermite form f[t₀,t₀,t₁,t₂] uses the exact
 /// derivative `d0` at the segment start.
 fn dd3(s: &[(f64, f64)], p: (f64, f64), d0: f64) -> f64 {
-    let mut pts: Vec<(f64, f64)> = s.to_vec();
-    pts.push(p);
-    let n = pts.len();
+    let n = s.len() + 1;
+    let pt = |k: usize| if k + 1 == n { p } else { s[k] };
     if n >= 4 {
-        let q = &pts[n - 4..];
+        let q = [pt(n - 4), pt(n - 3), pt(n - 2), pt(n - 1)];
         let d1 = |a: (f64, f64), b: (f64, f64)| (b.1 - a.1) / (b.0 - a.0);
         let (a, b, c) = (d1(q[0], q[1]), d1(q[1], q[2]), d1(q[2], q[3]));
         let (ab, bc) = ((b - a) / (q[2].0 - q[0].0), (c - b) / (q[3].0 - q[1].0));
         (bc - ab) / (q[3].0 - q[0].0)
     } else {
         // n == 3: nodes t0, t0, t1, t2.
+        let pts = [pt(0), pt(1), pt(2)];
         let (t0, t1, t2) = (pts[0].0, pts[1].0, pts[2].0);
         let f01 = (pts[1].1 - pts[0].1) / (t1 - t0);
         let f12 = (pts[2].1 - pts[1].1) / (t2 - t1);
@@ -1777,6 +1966,121 @@ mod tests {
             "{} vs {want}",
             q_int / (t1 - t0)
         );
+    }
+
+    /// RC ladder of `n` sections (R in Ω, C in F each) driven by a DC source `v` (V) at node
+    /// "n0" (`NodeId(1)`); section k ends at node "nk" (`NodeId(k + 1)`), capacitors start at
+    /// 0 V.
+    fn rc_ladder(n: usize, r: f64, c: f64, v: f64) -> Circuit {
+        let mut ck = Circuit::new();
+        let mut prev = ck.add_node("n0");
+        ck.voltage_source("V1", prev, NodeId::GROUND, Waveform::Dc { value: v });
+        for k in 1..=n {
+            let node = ck.add_node(&format!("n{k}"));
+            ck.resistor(&format!("R{k}"), prev, node, r).capacitor(
+                &format!("C{k}"),
+                node,
+                NodeId::GROUND,
+                c,
+                0.0,
+            );
+            prev = node;
+        }
+        ck
+    }
+
+    /// Exact step response of that ladder at section `j` (1-based) and time `t` (s):
+    /// C·dv/dt = −T·v/R + e₁·V/R with T = tridiag(−1, 2, −1) and T_NN = 1 (open end), so
+    /// v(t) = V·(1 − Σ_k c_k·φ_k·e^(−λ_k·t/(RC))), with the eigenpairs λ_k = 2 − 2·cos θ_k,
+    /// φ_k(j) = sin(j·θ_k), θ_k = (2k − 1)·π/(2N + 1) (k = 1 … N; the rows check by the sine
+    /// sum formulas, the last one by sin((N + 1)θ_k) = sin(Nθ_k)), and c_k = (1·φ_k)/(φ_k·φ_k)
+    /// the expansion of the uniform initial deviation −V·1 (Strang, *Introduction to Applied
+    /// Mathematics*, §1.5 and §2.2, eigenvalues of the second-difference matrices).
+    fn rc_ladder_exact(n: usize, rc: f64, v: f64, j: usize, t: f64) -> f64 {
+        let mut sum = 0.0;
+        for k in 1..=n {
+            let th = (2 * k - 1) as f64 * std::f64::consts::PI / (2 * n + 1) as f64;
+            let (mut dot, mut norm) = (0.0, 0.0);
+            for i in 1..=n {
+                let p = (i as f64 * th).sin();
+                dot += p;
+                norm += p * p;
+            }
+            let lambda = 2.0 - 2.0 * th.cos();
+            sum += dot / norm * (j as f64 * th).sin() * (-lambda * t / rc).exp();
+        }
+        v * (1.0 - sum)
+    }
+
+    /// K2 (#249): on a smooth run the factors are reused. The RC ladder of the
+    /// `benchmarks/xsim` case `rc-ladder-1000` (1000 sections, 1 ms, h_max = 1 µs,
+    /// rel_tol = 1e-6) needed about 500 factorisations before (a new one whenever the step
+    /// length changed by one bit); with the step ladder and the factor cache it needs at most
+    /// 50. The waveform stays at the exact solution (`rc_ladder_exact`).
+    #[test]
+    fn rc_ladder_reuses_factors_and_matches_exact_solution() {
+        let (n, r, c, v) = (1000, 10.0, 1e-6, 1.0);
+        let ck = rc_ladder(n, r, c, v);
+        let mut opts = SwitchingOptions::new(1e-3, 1e-6);
+        opts.rel_tol = 1e-6;
+        opts.abs_tol = 1e-9;
+        let res = ck.switching_transient(&opts, None).unwrap();
+        assert!(
+            res.factorizations <= 50,
+            "{} factorisations",
+            res.factorizations
+        );
+        // One solve per step, three per attempt of the first step (step doubling: every
+        // rejection here is a retaken first step), one for the consistent start solution.
+        assert!(
+            res.linear_solves <= res.steps_accepted + 3 * (res.steps_rejected + 1) + 1,
+            "{} solves for {} + {} steps",
+            res.linear_solves,
+            res.steps_accepted,
+            res.steps_rejected
+        );
+        // dt_max forces 1000 steps; the error control at the start adds the rest.
+        assert!(res.steps_accepted < 1600, "{} steps", res.steps_accepted);
+        // Unknowns: 1001 node voltages and the source current; the factors of a ladder have
+        // no fill beyond the tridiagonal band (L and U: at most 2 entries per column each).
+        assert_eq!(res.matrix_dim, n + 2);
+        assert!(
+            res.nnz_lu > 0 && res.nnz_lu <= 4 * (n + 2),
+            "{}",
+            res.nnz_lu
+        );
+        // Tolerance 1e-5 V: the observed global error is about 2e-6 V (xsim rc-ladder-1000,
+        // max over the grid); 1e-5 V is 1e-5 of the step and well below the case tolerance
+        // of 1e-3.
+        for j in [1, 5, 10] {
+            for t in [2.5e-4, 5e-4, 1e-3] {
+                let got = res.value_at(&res.voltage(NodeId(j + 1)), t);
+                let want = rc_ladder_exact(n, r * c, v, j, t);
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "v_{j}({t}) = {got}, exact {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn step_ladder_is_exact_and_floors() {
+        let h_max = 1e-6;
+        for k in 0..60 {
+            assert_eq!(ladder_step(k + 2, h_max), 0.5 * ladder_step(k, h_max));
+            let hk = ladder_step(k, h_max);
+            assert_eq!(ladder_floor(hk, h_max), hk);
+            // Just below a ladder step: the next lower one.
+            assert_eq!(
+                ladder_floor(hk * (1.0 - 1e-12), h_max),
+                ladder_step(k + 1, h_max)
+            );
+        }
+        assert!((ladder_step(1, h_max) - h_max / 2f64.sqrt()).abs() < 1e-15 * h_max);
+        assert_eq!(ladder_floor(3.0 * h_max, h_max), h_max);
+        assert_eq!(ladder_floor(0.0, h_max), 0.0);
+        assert_eq!(ladder_floor(f64::NAN, h_max), 0.0);
     }
 
     #[test]

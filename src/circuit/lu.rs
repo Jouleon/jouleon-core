@@ -52,6 +52,15 @@ impl Lu {
         Ok(Self::Dense(DenseLu::factor(a, n)?))
     }
 
+    /// Stored entries of the factors L and U (count): n² for the dense factorisation, the
+    /// entries of L (unit diagonal included) and U for the sparse one.
+    pub(crate) fn nnz(&self) -> usize {
+        match self {
+            Self::Dense(f) => f.n * f.n,
+            Self::Sparse(f) => f.factor_nnz(),
+        }
+    }
+
     /// Solves A·x = b with the stored factors. Non-finite results give [`Error::NonFinite`].
     pub(crate) fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
         match self {
