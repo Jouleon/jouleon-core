@@ -105,11 +105,13 @@
 //! has the length h exactly (its end time t + h is rounded to the resolution of t, at most half
 //! an ulp of t off; before, every step took the rounded difference and so a new length); only
 //! a step cut at a breakpoint or a located event takes the length to it. The LU factors of the
-//! last [`LU_CACHE_ENTRIES`] (step length, switch states) pairs are kept, so smooth sections,
-//! the step-doubling half steps and alternating switch states reuse them (`rc-ladder-1000` of
-//! `benchmarks/xsim`: 20 factorisations for 1463 steps, before 506 for 1364). The consistent
-//! solutions at events keep their assembled system and the factors per (switch states,
-//! relaxed loops) the same way. Counters: [`SwitchingResult::factorizations`] and
+//! last [`LU_CACHE_ENTRIES`] (step length, switch states) pairs (within
+//! [`LU_CACHE_MAX_NNZ`] stored entries) are kept, so smooth sections, the step-doubling half
+//! steps and the ladder steps that recur in each switch state of a converter reuse them
+//! (`benchmarks/xsim`, rel_tol 1e-6: `rc-ladder-1000` 17 factorisations for 1463 steps, before
+//! 506 for 1364; `sync-buck` 40 for 20 421 steps, before 3237). The consistent solutions at
+//! events keep their assembled system and the factors per (switch states, relaxed loops) the
+//! same way. Counters: [`SwitchingResult::factorizations`] and
 //! [`SwitchingResult::linear_solves`]. Keeping h while the proposed change is small, to save
 //! LU decompositions, is the step-size strategy of implicit integrators such as RADAU5 (Hairer
 //! & Wanner, *Solving ODEs II*, §IV.8).
@@ -1081,22 +1083,32 @@ impl Engine<'_> {
     }
 }
 
-/// Step-system LU factors kept by [`Circuit::switching_transient`] (module docs, "Factor
-/// reuse").
-pub const LU_CACHE_ENTRIES: usize = 8;
+/// Most LU factorisations kept per cache of [`Circuit::switching_transient`] (count; one cache
+/// for the step system, one for the consistent solutions; module docs, "Factor reuse"). After
+/// each event of a converter the steps climb the step ladder again in each switch state, so
+/// a few dozen (step, state) pairs recur every switching period.
+pub const LU_CACHE_ENTRIES: usize = 64;
 
-/// The most recently used LU factors of a system, at most [`LU_CACHE_ENTRIES`], most recent
-/// first, under a key that determines the matrix. Step system: step length (bits) and switch
+/// Most stored factor entries per cache (count, summed over its factorisations, L and U):
+/// about 64 MiB of values and indices. Large circuits keep fewer than
+/// [`LU_CACHE_ENTRIES`] factorisations (at least one).
+pub const LU_CACHE_MAX_NNZ: usize = 1 << 22;
+
+/// The most recently used LU factors of a system (at most [`LU_CACHE_ENTRIES`] and
+/// [`LU_CACHE_MAX_NNZ`] stored entries), most recent first, under a key that determines the matrix. Step system: step length (bits) and switch
 /// states (the method, trapezoidal with backward Euler on the stiff off-state loops, is a
 /// function of the switch states). Consistent system: switch states and relaxed elements.
 struct LuCache<K> {
     entries: Vec<(K, Lu)>,
+    /// Stored factor entries of `entries` (count).
+    nnz: usize,
 }
 
 impl<K> Default for LuCache<K> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            nnz: 0,
         }
     }
 }
@@ -1113,11 +1125,18 @@ impl<K> LuCache<K> {
         }
     }
 
-    /// Stores the factors of `key` in front, dropping the least recently used entry.
+    /// Stores the factors of `key` in front, dropping the least recently used entries beyond
+    /// [`LU_CACHE_ENTRIES`] and [`LU_CACHE_MAX_NNZ`].
     fn insert(&mut self, key: K, lu: Lu) {
-        if self.entries.len() >= LU_CACHE_ENTRIES {
-            self.entries.pop();
+        let add = lu.nnz();
+        while self.entries.len() >= LU_CACHE_ENTRIES
+            || (!self.entries.is_empty() && self.nnz + add > LU_CACHE_MAX_NNZ)
+        {
+            if let Some((_, old)) = self.entries.pop() {
+                self.nnz -= old.nnz();
+            }
         }
+        self.nnz += add;
         self.entries.insert(0, (key, lu));
     }
 
