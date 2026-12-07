@@ -115,7 +115,7 @@
 //! [`LU_CACHE_MAX_NNZ`] stored entries) are kept, so smooth sections, the step-doubling half
 //! steps and the ladder steps that recur in each switch state of a converter reuse them
 //! (`benchmarks/xsim`, rel_tol 1e-6: `rc-ladder-1000` 17 factorisations for 1463 steps, before
-//! 506 for 1364; `sync-buck` 40 for 20 421 steps, before 3237). The consistent solutions at
+//! 506 for 1364; `sync-buck` 29 for 20 421 steps, before 3237). The consistent solutions at
 //! events keep their assembled system and the factors per (switch states, relaxed loops) the
 //! same way. Counters: [`SwitchingResult::factorizations`] and
 //! [`SwitchingResult::linear_solves`]. Keeping h while the proposed change is small, to save
