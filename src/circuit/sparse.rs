@@ -81,7 +81,7 @@ impl SparseMatrix {
         let pos = match row.binary_search_by_key(&c, |&(j, _)| j) {
             Ok(pos) => pos,
             Err(pos) => {
-                debug_assert!(c < self.n);
+                assert!(c < self.n, "sparse entry column out of range");
                 row.insert(pos, (c, 0.0));
                 self.symbolic = None;
                 pos

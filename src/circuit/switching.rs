@@ -90,6 +90,10 @@
 //! 4/3·|x(two h/2 steps) − x(one h step)| (Richardson extrapolation for order 2; Hairer,
 //! Nørsett & Wanner I, §II.4). A
 //! step is accepted when LTE ≤ `abs_tol + rel_tol·max|x|` (max over the run) for every state.
+//! This bounds the error per step, not the global error: with order p = 2 the global error grows
+//! like C·rel_tol^(2/3) (C about 10 to 1000, depending on run length and oscillation), unless
+//! `dt_max` limits the step (measured in `benchmarks/xsim/README.md`, "Accuracy at tight
+//! tolerances").
 //! The proposed next step is h·fac with fac = min(2, max(0.2, 0.9·r^(−1/(p+1)))), r the worst
 //! ratio and p = 2 the order. A rejected step that would need h < `h_min` returns
 //! [`Error::StepTooSmall`]. Steps cut short by a breakpoint or an event may be shorter than
@@ -1096,9 +1100,10 @@ impl Engine<'_> {
 pub const LU_CACHE_ENTRIES: usize = 64;
 
 /// Most stored factor entries per cache (count, summed over its factorisations, L and U):
-/// about 64 MiB of values and indices. Large circuits keep fewer than
-/// [`LU_CACHE_ENTRIES`] factorisations (at least one).
-pub const LU_CACHE_MAX_NNZ: usize = 1 << 22;
+/// about 32 MiB of values and indices per cache, about 64 MiB for both caches of a run (kept
+/// moderate for mobile devices). Large circuits keep fewer than [`LU_CACHE_ENTRIES`]
+/// factorisations (at least one).
+pub const LU_CACHE_MAX_NNZ: usize = 1 << 21;
 
 /// The most recently used LU factors of a system (at most [`LU_CACHE_ENTRIES`] and
 /// [`LU_CACHE_MAX_NNZ`] stored entries), most recent first, under a key that determines the matrix. Step system: step length (bits) and switch
