@@ -35,19 +35,19 @@ pub use magnetics::{
     COPPER_TC,
 };
 pub use magnetics_design::{
-    fringing_factor, mclyman_surface_coefficient, propose_design, propose_design_with_limits,
-    AirGap, BsatPoint, Conductor, CoreGeometry, DesignCandidate, DesignLimits, DesignMaterial,
-    DesignProposal, DesignTarget, DesignWarning, Excitation, FieldSolverOverrides, MagneticDesign,
-    MagneticDesignResult, Reluctance, WindingDesign, WindingLayout, DESIGN_HARMONICS,
-    MCLYMAN_DELTA_T_MAX, MCLYMAN_EXPONENT,
+    b_sat_at, fringing_factor, mclyman_surface_coefficient, propose_design,
+    propose_design_with_limits, AirGap, BsatPoint, Conductor, CoreGeometry, DesignCandidate,
+    DesignLimits, DesignMaterial, DesignProposal, DesignTarget, DesignWarning, Excitation,
+    FieldSolverOverrides, MagneticDesign, MagneticDesignResult, Reluctance, WindingDesign,
+    WindingLayout, DESIGN_HARMONICS, MCLYMAN_DELTA_T_MAX, MCLYMAN_EXPONENT,
 };
 
 use crate::Result;
 use igbt::{check_finite, check_non_negative, check_positive, slope_resistance};
 pub use table::{Extrapolation, SwitchingEnergyTable, TableValue};
 pub use validity::{
-    dc_bias_warnings, FitQuantity, LossTotal, LossWarning, SteinmetzFitRange,
-    DC_BIAS_RATIO_THRESHOLD,
+    dc_bias_warnings, junction_temperature_warning, saturation_warning, FitQuantity, LossTotal,
+    LossWarning, SteinmetzFitRange, DC_BIAS_RATIO_THRESHOLD,
 };
 pub use waveform::{
     periodic_current_spectrum, InductorWaveformLosses, InductorWaveformThermalResult,

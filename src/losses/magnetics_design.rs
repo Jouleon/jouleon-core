@@ -286,20 +286,7 @@ impl DesignMaterial {
                 self.mu_r
             )));
         }
-        if self.b_sat.is_empty() {
-            return Err(Error::InvalidParameter(
-                "material b_sat table needs at least one point".into(),
-            ));
-        }
-        for p in &self.b_sat {
-            check_t_j(p.t)?;
-            check_positive("material b_sat (T)", p.b_sat)?;
-        }
-        if self.b_sat.windows(2).any(|w| w[1].t <= w[0].t) {
-            return Err(Error::InvalidParameter(
-                "material b_sat temperatures (°C) must be strictly increasing".into(),
-            ));
-        }
+        check_bsat_table(&self.b_sat)?;
         self.steinmetz.validate()
     }
 
@@ -322,19 +309,55 @@ impl DesignMaterial {
     /// [`Error::InvalidParameter`] for an invalid material or temperature.
     pub fn b_sat_at(&self, t: f64) -> Result<f64> {
         self.validate()?;
-        check_t_j(t)?;
-        let p = &self.b_sat;
-        let n = p.len();
-        if t <= p[0].t {
-            return Ok(p[0].b_sat);
-        }
-        if t >= p[n - 1].t {
-            return Ok(p[n - 1].b_sat);
-        }
-        let k = p.partition_point(|q| q.t <= t) - 1;
-        let w = (t - p[k].t) / (p[k + 1].t - p[k].t);
-        Ok(p[k].b_sat * (1.0 - w) + p[k + 1].b_sat * w)
+        b_sat_at(&self.b_sat, t)
     }
+}
+
+/// Checks a B_sat(T) table: at least one point, temperatures in °C (> −273.15) strictly
+/// increasing, B_sat in T finite and > 0.
+fn check_bsat_table(b_sat: &[BsatPoint]) -> Result<()> {
+    if b_sat.is_empty() {
+        return Err(Error::InvalidParameter(
+            "material b_sat table needs at least one point".into(),
+        ));
+    }
+    for p in b_sat {
+        check_t_j(p.t)?;
+        check_positive("material b_sat (T)", p.b_sat)?;
+    }
+    if b_sat.windows(2).any(|w| w[1].t <= w[0].t) {
+        return Err(Error::InvalidParameter(
+            "material b_sat temperatures (°C) must be strictly increasing".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Saturation flux density in T of the table `b_sat` (B_sat(T) points, T in °C ascending,
+/// B_sat in T > 0; at least one point) at the core temperature `t` in °C (finite,
+/// > −273.15): linear interpolation between the points, the end value held outside the
+/// table (not conservative above the table for ferrites, whose B_sat keeps falling with T).
+/// Used by [`DesignMaterial::b_sat_at`] and for the saturation warning of the loss model
+/// ([`super::saturation_warning`]).
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for an empty or invalid table (non-finite or non-positive
+/// value, temperatures not strictly ascending) or an invalid temperature.
+pub fn b_sat_at(b_sat: &[BsatPoint], t: f64) -> Result<f64> {
+    check_bsat_table(b_sat)?;
+    check_t_j(t)?;
+    let p = b_sat;
+    let n = p.len();
+    if t <= p[0].t {
+        return Ok(p[0].b_sat);
+    }
+    if t >= p[n - 1].t {
+        return Ok(p[n - 1].b_sat);
+    }
+    let k = p.partition_point(|q| q.t <= t) - 1;
+    let w = (t - p[k].t) / (p[k + 1].t - p[k].t);
+    Ok(p[k].b_sat * (1.0 - w) + p[k + 1].b_sat * w)
 }
 
 /// Fringing factor `F = 1 + (l_g/√A_e)·ln(2·G/l_g)` (McLyman 3rd ed., chapter 8; SI form, see
@@ -1397,8 +1420,13 @@ mod tests {
         let mut bad = material();
         bad.b_sat.reverse();
         assert!(bad.validate().is_err());
+        assert!(b_sat_at(&bad.b_sat, 50.0).is_err());
         bad.b_sat.clear();
         assert!(bad.validate().is_err());
+        assert!(b_sat_at(&bad.b_sat, 50.0).is_err());
+        // The free function on the table gives the same values as the material method.
+        assert_eq!(b_sat_at(&m.b_sat, 62.5).unwrap(), m.b_sat_at(62.5).unwrap());
+        assert!(b_sat_at(&m.b_sat, f64::NAN).is_err());
     }
 
     #[test]
