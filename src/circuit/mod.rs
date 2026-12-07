@@ -57,6 +57,7 @@ pub mod electro_thermal;
 pub mod losses;
 pub(crate) mod lu;
 mod shooting;
+pub mod signal_expr;
 pub(crate) mod sparse;
 mod stamp;
 mod switching;
