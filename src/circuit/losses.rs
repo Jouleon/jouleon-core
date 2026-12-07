@@ -244,12 +244,12 @@ fn prepare(
             | ElementKind::Igbt { .. }
             | ElementKind::Diode { .. } => p_diss += p,
             ElementKind::Capacitor { c, .. } => {
-                e_a += 0.5 * c * res.value_at(&v, t_a).powi(2);
-                e_b += 0.5 * c * res.value_at(&v, t_b).powi(2);
+                e_a += 0.5 * c * res.value_for_balance(&v, t_a).powi(2);
+                e_b += 0.5 * c * res.value_for_balance(&v, t_b).powi(2);
             }
             ElementKind::Inductor { l, .. } => {
-                e_a += 0.5 * l * res.value_at(i, t_a).powi(2);
-                e_b += 0.5 * l * res.value_at(i, t_b).powi(2);
+                e_a += 0.5 * l * res.value_for_balance(i, t_a).powi(2);
+                e_b += 0.5 * l * res.value_for_balance(i, t_b).powi(2);
             }
             // Copper loss R·∫i²dt/T; the magnetic energy is added per transformer below.
             ElementKind::Transformer { r, .. } | ElementKind::Winding { r, .. } => {
@@ -262,7 +262,7 @@ fn prepare(
         let at = |t: f64| -> Vec<f64> {
             g.elements
                 .iter()
-                .map(|&j| res.value_at(&res.element_currents[j], t))
+                .map(|&j| res.value_for_balance(&res.element_currents[j], t))
                 .collect()
         };
         e_a += g.energy(&at(t_a));

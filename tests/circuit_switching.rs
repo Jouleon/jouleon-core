@@ -182,7 +182,7 @@ fn unresolvable_time_constant_returns_step_too_small() {
 }
 
 /// RC charging v(t) = 1 − e^(−t/τ) (closed form): each halving of the LTE tolerance reduces
-/// the largest error over the accepted points, with the order-2 slope.
+/// the largest error over the accepted points, in proportion to the tolerance (#262).
 #[test]
 fn halving_lte_tolerance_reduces_error() {
     let tau = 1e-3;
@@ -209,11 +209,13 @@ fn halving_lte_tolerance_reduces_error() {
             "error does not fall with the tolerance: {errs:?}"
         );
     }
-    // Least-squares slope of ln(error) over ln(tol). The global error of a second-order method
-    // under LTE control scales as tol^(2/3) (local error h³ ∝ tol, so h ∝ tol^(1/3), global
-    // error ∝ h² ∝ tol^(2/3)); a first-order method would give 1/2. Measured 0.63 (errors
-    // 2.7e-4 … 4.7e-5); the safety factor and the growth limit of the step control pull the
-    // slope slightly below 2/3.
+    // Least-squares slope of ln(error) over ln(tol). h_max = τ never limits the step here, so
+    // every step is an SDIRK4 step (module docs of `switching`, "Step control"): the embedded
+    // third-order estimate ∝ h⁴ is held at tol, so h ∝ tol^(1/4), and the propagated
+    // fourth-order solution has a global error ∝ h⁴ ∝ tol (slope 1, error per unit step; Hairer,
+    // Nørsett & Wanner I, §II.4, local extrapolation). The trapezoidal rule under the same
+    // control gave tol^(2/3) (slope 0.63 measured before #262, errors 2.7e-4 … 4.7e-5, i.e. up to
+    // 7.5 × tol). Measured 0.99 (errors 2.7e-6 … 1.8e-7, below 0.03 × tol).
     let (xs, ys): (Vec<f64>, Vec<f64>) = tols
         .iter()
         .zip(&errs)
@@ -227,9 +229,54 @@ fn halving_lte_tolerance_reduces_error() {
         .map(|(x, y)| (x - mx) * (y - my))
         .sum::<f64>()
         / xs.iter().map(|x| (x - mx).powi(2)).sum::<f64>();
+    assert!((slope - 1.0).abs() < 0.1, "slope {slope}, errors {errs:?}");
+    // Goal of #262: the global error stays within 10 × rel_tol (of the 1 V step).
+    for (t, e) in tols.iter().zip(&errs) {
+        assert!(*e <= 10.0 * t, "error {e} at rel_tol {t}");
+    }
+}
+
+/// #262: the error-controlled steps use SDIRK4, a fourth-order method. RC charging (closed
+/// form 1 − e^(−t/τ)) with h_max = t_stop, so the tolerance alone sets the steps: the largest
+/// error over the accepted points falls like N^(−4) with the number of steps N (global error
+/// ∝ h⁴, N ∝ 1/h). The trapezoidal rule would give N^(−2).
+#[test]
+fn error_controlled_steps_converge_with_order_four() {
+    let tau = 1e-3;
+    let (ln_n, ln_e): (Vec<f64>, Vec<f64>) = [1e-5, 1e-6, 1e-7, 1e-8, 1e-9]
+        .iter()
+        .map(|&rel_tol| {
+            let opts = SwitchingOptions {
+                rel_tol,
+                abs_tol: 1e-14,
+                ..SwitchingOptions::new(5.0 * tau, 5.0 * tau)
+            };
+            let ck = rc(tau);
+            let res = ck.switching_transient(&opts, None).unwrap();
+            let v = res.voltage(ck.node("b").unwrap());
+            let e = res
+                .times
+                .iter()
+                .zip(&v)
+                .map(|(t, v)| (v - (1.0 - (-t / tau).exp())).abs())
+                .fold(0.0, f64::max);
+            assert!(res.steps_sdirk > 0);
+            ((res.steps_accepted as f64).ln(), e.ln())
+        })
+        .unzip();
+    let n = ln_n.len() as f64;
+    let (mx, my) = (ln_n.iter().sum::<f64>() / n, ln_e.iter().sum::<f64>() / n);
+    let slope = ln_n
+        .iter()
+        .zip(&ln_e)
+        .map(|(x, y)| (x - mx) * (y - my))
+        .sum::<f64>()
+        / ln_n.iter().map(|x| (x - mx).powi(2)).sum::<f64>();
+    // Measured −4.03 (25 … 243 steps, errors 3.2e-7 … 3.2e-11). ±0.5: the steps are not uniform
+    // (ladder lengths, growth from the start), so N is only proportional to 1/h on average.
     assert!(
-        (slope - 2.0 / 3.0).abs() < 0.1,
-        "slope {slope}, errors {errs:?}"
+        (slope + 4.0).abs() < 0.5,
+        "slope {slope}: {ln_n:?} {ln_e:?}"
     );
 }
 

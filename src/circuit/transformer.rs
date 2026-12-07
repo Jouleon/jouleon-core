@@ -515,8 +515,11 @@ impl TransformerLosses {
 /// transient `res` of `c`, in element order of the transformer elements (module docs). Use
 /// one period in periodic steady state: the core loss treats the window as one period of a
 /// periodic flux (the iGSE of [`SteinmetzParams::core_loss_piecewise_linear`] on the
-/// accepted time points, exact for the piecewise-linear current between them; a flux that
-/// does not return to its start value is closed by a linear segment).
+/// accepted time points, exact for the piecewise-linear current between them; in a run with
+/// SDIRK4 steps on [`CORE_LOSS_SUBSAMPLES`] sub-intervals per step from the local cubic; a
+/// flux that does not return to its start value is closed by a linear segment, in a run with
+/// SDIRK4 steps by removing the drift as a linear ramp over the window instead, because the
+/// closing segment would span only one sub-interval). `b_peak` keeps the drift.
 ///
 /// Errors: [`Error::InvalidParameter`] for a window outside the recorded range, a result of
 /// another circuit, or invalid core data; [`Error::NonFinite`] on overflow.
@@ -579,10 +582,24 @@ pub fn transformer_losses(
                 let scale = g.l_m / (g.turns_1 * core.a_e);
                 let b: Vec<f64> = im.iter().map(|i| scale * i).collect();
                 let n = t.len() - 1; // drop the closing point at t_b
-                let p = core
-                    .steinmetz
-                    .core_loss_piecewise_linear(period, &t[..n], &b[..n], core.v_e)?
-                    .p;
+                let p = if res.cubic_between_points() {
+                    // Sub-sampled flux: a drift b(t_b) − b(t_a) closed over the last
+                    // sub-interval would weigh |ΔB/Δt|^α·Δt by CORE_LOSS_SUBSAMPLES^(α−1)
+                    // more than over the last step; remove it as a linear ramp instead.
+                    let d = (b[n] - b[0]) / period;
+                    let b_closed: Vec<f64> = t
+                        .iter()
+                        .zip(&b)
+                        .map(|(tk, bk)| bk - d * (tk - t_a))
+                        .collect();
+                    core.steinmetz
+                        .core_loss_piecewise_linear(period, &t[..n], &b_closed[..n], core.v_e)?
+                        .p
+                } else {
+                    core.steinmetz
+                        .core_loss_piecewise_linear(period, &t[..n], &b[..n], core.v_e)?
+                        .p
+                };
                 let b_max = b.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 let b_min = b.iter().copied().fold(f64::INFINITY, f64::min);
                 (Some(p), Some(0.5 * (b_max - b_min)))
@@ -611,11 +628,28 @@ pub fn transformer_losses(
     Ok(out)
 }
 
+/// Sub-intervals per accepted step for the core-loss flux of a run with SDIRK4 steps
+/// ([`SwitchingResult::steps_sdirk`] > 0 with smooth sources; count): the flux between two
+/// accepted points is sampled from the local cubic of [`SwitchingResult::interpolate`] at this
+/// many equal sub-intervals. Reason: SDIRK4 takes long steps (10 to 140 per period of a sine
+/// at rel_tol 1e-3 to 1e-8), and the piecewise-linear iGSE and the peak flux on the accepted
+/// points alone lose about (ωh)²/8 of B̂ (chord of a sine of angular frequency ω over a step
+/// h). With M sub-intervals the chord error is (ωh/M)²/8. Measured in
+/// `tests/circuit_transformer.rs`, `sine_driven_core_loss_matches_closed_form` (error of P
+/// against the closed form, in units of rel_tol, rel_tol 1e-3 … 1e-8): M = 32 gives 4.3, 3.5,
+/// 3.0, 7.9, 8.1, 22 (the cubic dominates down to 1e-6; at 1e-7 the chords are about half of
+/// the error, at 1e-8 most of it); M = 8 gave 5.2,
+/// 5.2, 7.3, 22, 40, 173; M = 1 gave 26, 97, 335, 1257, 3549, 10750; the trapezoidal steps
+/// before #262 gave 17, 28, 159, 232, 644, 3696. Cost: M interpolations per step in the window.
+pub const CORE_LOSS_SUBSAMPLES: usize = 32;
+
 /// The distinct time points of `res` in [t_a, t_b] (s) with the values of `y`: the window
-/// ends interpolated ([`SwitchingResult::value_at`]), the right limit at a repeated time.
+/// ends interpolated ([`SwitchingResult::value_at`]), the right limit at a repeated time. In a
+/// run with SDIRK4 steps the window ends come from the local cubic and every step is split
+/// into [`CORE_LOSS_SUBSAMPLES`] sub-intervals with values from the cubic.
 fn window_points(res: &SwitchingResult, y: &[f64], t_a: f64, t_b: f64) -> (Vec<f64>, Vec<f64>) {
     let mut t = vec![t_a];
-    let mut v = vec![res.value_at(y, t_a)];
+    let mut v = vec![res.value_for_balance(y, t_a)];
     for (k, &tk) in res.times.iter().enumerate() {
         if tk <= t_a || tk >= t_b {
             continue;
@@ -634,11 +668,33 @@ fn window_points(res: &SwitchingResult, y: &[f64], t_a: f64, t_b: f64) -> (Vec<f
     let v_end = if k_end < res.times.len() && res.times[k_end] == t_b {
         y[k_end]
     } else {
-        res.value_at(y, t_b)
+        res.value_for_balance(y, t_b)
     };
     t.push(t_b);
     v.push(v_end);
-    (t, v)
+    if !res.cubic_between_points() {
+        return (t, v);
+    }
+    // Sub-sample every interval between two points from the cubic (inside the interval: the
+    // cubic of the segment that contains it; the points keep their recorded values).
+    let m = CORE_LOSS_SUBSAMPLES;
+    let mut ts = Vec::with_capacity((t.len() - 1) * m + 1);
+    let mut vs = Vec::with_capacity((t.len() - 1) * m + 1);
+    for (w, &vw) in t.windows(2).zip(&v) {
+        ts.push(w[0]);
+        vs.push(vw);
+        for j in 1..m {
+            let s = w[0] + (w[1] - w[0]) * j as f64 / m as f64;
+            // A sub-sample of a very short step can round onto its neighbour: skip it.
+            if s > ts[ts.len() - 1] && s < w[1] {
+                ts.push(s);
+                vs.push(res.interpolate(y, s));
+            }
+        }
+    }
+    ts.push(t_b);
+    vs.push(v_end);
+    (ts, vs)
 }
 
 #[cfg(test)]

@@ -287,9 +287,13 @@ fn leakage_load_divider_in_sinusoidal_steady_state() {
 /// secondary): E = ½C_1v_1² + ½C_2v_2² + ½·iᵀ·L·i is constant. The trapezoidal rule
 /// conserves this quadratic invariant exactly for a linear lossless network (each step is a
 /// Cayley transform; with Tellegen's theorem for the step-averaged voltages and currents,
-/// ΔE = (h/4)·Σ v̄·ī = 0), so the tolerance is round-off: 1e-9 of E(0). E(0) = ½·L_11·i_0²
-/// with L_11 = L_m + L_σ1 (closed form). Checked through the adaptive engine, which uses the
-/// trapezoidal rule on every accepted step.
+/// ΔE = (h/4)·Σ v̄·ī = 0), so with the fixed-step trapezoidal analysis the tolerance is
+/// round-off: 1e-9 of E(0). E(0) = ½·L_11·i_0² with L_11 = L_m + L_σ1 (closed form).
+/// The adaptive engine takes the error-controlled steps of a circuit without switches with
+/// SDIRK4 since #262 (L-stable, not conservative: it damps the energy by its local error, a
+/// drift that grows with the run length), so there the invariant holds to the tolerance:
+/// measured 1.2e-6 = 0.012·rel_tol of E(0) over this 2 ms run (1484 of 1502 steps SDIRK4),
+/// bound 0.05·rel_tol.
 #[test]
 fn lossless_network_conserves_energy() {
     let (l_m, l_s1, l_s2, n1, n2, c1, c2, i0) = (1e-3, 2e-5, 4e-5, 5.0, 10.0, 1e-6, 2e-6, 2.0);
@@ -301,19 +305,47 @@ fn lossless_network_conserves_energy() {
         .capacitor("C1", p, G, c1, 0.0)
         .capacitor("C2", sa, sb, c2, 0.0);
     let e0 = 0.5 * (l_m + l_s1) * i0 * i0;
-    let res = c
-        .switching_transient(&SwitchingOptions::new(2e-3, 2e-6), None)
+    let n = n2 / n1;
+    let energy = |vp: f64, v2: f64, ip: f64, is: f64| {
+        let i_m = ip + n * is;
+        0.5 * c1 * vp.powi(2)
+            + 0.5 * c2 * v2.powi(2)
+            + 0.5 * (l_s1 * ip.powi(2) + l_s2 * is.powi(2) + l_m * i_m.powi(2))
+    };
+
+    // Fixed-step trapezoidal rule: conserved to round-off from the end of the first step on
+    // (the fixed-step analysis starts with one backward-Euler step, which multiplies the
+    // energy of each lossless mode of angular frequency ω by 1/(1 + (ωh)²) once; 0.35 % here,
+    // bounded by 1 %).
+    let fixed = c
+        .transient(&TransientOptions {
+            t_stop: 2e-3,
+            h: 2e-6,
+            method: IntegrationMethod::Trapezoidal,
+            initial: InitialCondition::Elements,
+        })
         .unwrap();
+    let (ip, is) = (fixed.current("T1").unwrap(), fixed.current("T1.2").unwrap());
+    let (vp, va, vb) = (fixed.voltage(p), fixed.voltage(sa), fixed.voltage(sb));
+    let e1 = energy(vp[1], va[1] - vb[1], ip[1], is[1]);
+    assert!(
+        e1 <= e0 && e1 > 0.99 * e0,
+        "E after the first step {e1}, E(0) {e0}"
+    );
+    for k in 1..fixed.times.len() {
+        assert_close(energy(vp[k], va[k] - vb[k], ip[k], is[k]), e1, 1e-9, 0.0);
+    }
+
+    // Adaptive engine: conserved to the tolerance.
+    let opts = SwitchingOptions::new(2e-3, 2e-6);
+    let res = c.switching_transient(&opts, None).unwrap();
+    assert!(res.steps_sdirk > 0);
     let ip = res.current(&c, "T1").unwrap();
     let is = res.current(&c, "T1.2").unwrap();
     let (vp, va, vb) = (res.voltage(p), res.voltage(sa), res.voltage(sb));
-    let n = n2 / n1;
     for k in 0..res.times.len() {
-        let i_m = ip[k] + n * is[k];
-        let e = 0.5 * c1 * vp[k].powi(2)
-            + 0.5 * c2 * (va[k] - vb[k]).powi(2)
-            + 0.5 * (l_s1 * ip[k].powi(2) + l_s2 * is[k].powi(2) + l_m * i_m.powi(2));
-        assert_close(e, e0, 1e-9, 0.0);
+        let e = energy(vp[k], va[k] - vb[k], ip[k], is[k]);
+        assert_close(e, e0, 0.05 * opts.rel_tol, 0.0);
     }
     // Energy is exchanged: the secondary capacitor is charged at some point.
     let v2_max = va
@@ -562,4 +594,131 @@ fn validation_of_transformer_groups() {
         }),
     );
     assert!(bad(&core), "zero A_e");
+}
+
+/// Core loss of a sinusoidal magnetizing flux over the long steps of the adaptive engine
+/// (SDIRK4 in a circuit without switches, #262). Primary (R = 0) on v = V̂·sin ωt, secondary
+/// open through 1e12 Ω (n·V̂/1e12 Ω = 5e-12 A), initial current i(0) = −Î: the magnetizing
+/// current is the steady sine i_m = −Î·cos ωt with Î = V̂/(ω·(L_m + L_σ1)) from the start, so
+/// B̂ = L_m·Î/(N_1·A_e), and for a sinusoidal flux the iGSE equals the Steinmetz equation
+/// P = k·f^α·B̂^β·V_e (Venkatachalam et al., COMPEL 2002: k_i is defined so that the iGSE
+/// reduces to it for a sine). h_max = T/3.3 leaves the step to the error control (10 to 51
+/// steps per period here). Tolerances: B̂ within 5·rel_tol (an amplitude error of the
+/// solution and its interpolation, both of the order of rel_tol; measured at most 2.2·rel_tol);
+/// P within β·5·rel_tol, because a relative amplitude error ε changes P by β·ε to first order
+/// (P ∝ |dB/dt|^α·ΔB^(β−α)); measured at most 7.9·rel_tol. Before #262 (trapezoidal steps,
+/// flux linear between the points) the error of P was 17 to 232·rel_tol over this range.
+#[test]
+fn sine_driven_core_loss_matches_closed_form() {
+    let (v_hat, f, l_m, l_s1, n1, a_e, v_e) = (10.0, 10e3, 1e-3, 10e-6, 10.0, 50e-6, 5e-6);
+    let st = SteinmetzParams {
+        k: 3.0,
+        alpha: 1.5,
+        beta: 2.5,
+    };
+    let w = TAU * f;
+    let i_hat = v_hat / (w * (l_m + l_s1));
+    let b_hat = l_m * i_hat / (n1 * a_e);
+    let p_expected = st.k * f.powf(st.alpha) * b_hat.powf(st.beta) * v_e;
+    let mut c = Circuit::new();
+    let (p, sa, sb) = (c.add_node("p"), c.add_node("sa"), c.add_node("sb"));
+    let mut w1 = winding(p, G, n1, 0.0, l_s1);
+    w1.i0 = -i_hat;
+    c.voltage_source(
+        "V1",
+        p,
+        G,
+        Waveform::Sine {
+            offset: 0.0,
+            amplitude: v_hat,
+            f,
+            phase: 0.0,
+        },
+    )
+    .transformer(
+        "T1",
+        l_m,
+        &[w1, winding(sa, sb, 5.0, 0.1, 1e-6)],
+        Some(TransformerCore {
+            steinmetz: st,
+            a_e,
+            v_e,
+        }),
+    )
+    .resistor("Rbig", sa, sb, 1e12);
+    let t = 1.0 / f;
+    for rel_tol in [1e-3, 1e-4, 1e-5, 1e-6] {
+        let mut opts = SwitchingOptions::new(2.0 * t, t / 3.3);
+        opts.rel_tol = rel_tol;
+        let res = c.switching_transient(&opts, None).unwrap();
+        assert!(res.steps_sdirk > 0 && res.smooth_sources);
+        let tl = transformer_losses(&c, &res, (t, 2.0 * t)).unwrap();
+        assert_close(tl[0].b_peak.unwrap(), b_hat, 5.0 * rel_tol, 0.0);
+        assert_close(
+            tl[0].p_core.unwrap(),
+            p_expected,
+            st.beta * 5.0 * rel_tol,
+            0.0,
+        );
+    }
+}
+
+/// Core loss of a drifting flux in a run with SDIRK4 steps: the circuit of
+/// `sine_driven_core_loss_matches_closed_form` with R_1 = 0.5 Ω and i(0) = 0, window
+/// (T, 2T). The current is the steady sine of amplitude Î = V̂/|R_1 + jω(L_m + L_σ1)| plus a
+/// decaying offset Î·sin φ·e^(−t/τ) (sin φ = 1 − 3e-5, τ = (L_m + L_σ1)/R_1 = 2.02 ms), which
+/// drifts by 4.6 % of Î over the window. The iGSE is defined for a closed period: the drift is
+/// removed as a linear ramp, so the flux is the sine plus the curvature of the offset against
+/// its chord, at most Î·(T/τ)²/8 = 3.1e-4·Î; P = k·f^α·B̂^β·V_e then holds to
+/// β·((T/τ)²/8 + 5·rel_tol) (the second term as in the drift-free test). Closing the drift by
+/// the segment over the last sub-interval instead gave P 4 % to 27 % high (second review of
+/// #262); measured now at most 4e-4.
+#[test]
+fn drifting_flux_core_loss_over_sdirk_steps() {
+    let (v_hat, f, l_m, l_s1, n1, a_e, v_e, r1) = (10.0, 10e3, 1e-3, 10e-6, 10.0, 50e-6, 5e-6, 0.5);
+    let st = SteinmetzParams {
+        k: 3.0,
+        alpha: 1.5,
+        beta: 2.5,
+    };
+    let w = TAU * f;
+    let l11 = l_m + l_s1;
+    let i_hat = v_hat / (r1 * r1 + (w * l11).powi(2)).sqrt();
+    let b_hat = l_m * i_hat / (n1 * a_e);
+    let p_expected = st.k * f.powf(st.alpha) * b_hat.powf(st.beta) * v_e;
+    let t = 1.0 / f;
+    let tau = l11 / r1;
+    let mut c = Circuit::new();
+    let (p, sa, sb) = (c.add_node("p"), c.add_node("sa"), c.add_node("sb"));
+    c.voltage_source(
+        "V1",
+        p,
+        G,
+        Waveform::Sine {
+            offset: 0.0,
+            amplitude: v_hat,
+            f,
+            phase: 0.0,
+        },
+    )
+    .transformer(
+        "T1",
+        l_m,
+        &[winding(p, G, n1, r1, l_s1), winding(sa, sb, 5.0, 0.1, 1e-6)],
+        Some(TransformerCore {
+            steinmetz: st,
+            a_e,
+            v_e,
+        }),
+    )
+    .resistor("Rbig", sa, sb, 1e12);
+    for rel_tol in [1e-5, 1e-7] {
+        let mut opts = SwitchingOptions::new(2.0 * t, t / 3.3);
+        opts.rel_tol = rel_tol;
+        let res = c.switching_transient(&opts, None).unwrap();
+        assert!(res.steps_sdirk > 0 && res.smooth_sources);
+        let tl = transformer_losses(&c, &res, (t, 2.0 * t)).unwrap();
+        let bound = st.beta * ((t / tau).powi(2) / 8.0 + 5.0 * rel_tol);
+        assert_close(tl[0].p_core.unwrap(), p_expected, bound, 0.0);
+    }
 }

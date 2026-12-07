@@ -90,14 +90,51 @@
 //! 4/3·|x(two h/2 steps) − x(one h step)| (Richardson extrapolation for order 2; Hairer,
 //! Nørsett & Wanner I, §II.4). A
 //! step is accepted when LTE ≤ `abs_tol + rel_tol·max|x|` (max over the run) for every state.
-//! This bounds the error per step, not the global error: with order p = 2 the global error grows
-//! like C·rel_tol^(2/3) (C about 10 to 1000, depending on run length and oscillation), unless
-//! `dt_max` limits the step (measured in `benchmarks/xsim/README.md`, "Accuracy at tight
-//! tolerances").
+//! With the trapezoidal rule this bounds the error per step, not the global error: with order 2
+//! the global error grows like C·rel_tol^(2/3) (C about 10 to 1000, depending on run length and
+//! oscillation), unless `dt_max` limits the step.
+//!
+//! **SDIRK4 for error-controlled steps (#262).** In a circuit without switches, IGBTs and
+//! diodes whose sources are all smooth (DC or sine, [`super::Waveform::is_smooth`]), a step
+//! whose length the error control sets (h < h_max) is taken with SDIRK4 instead
+//! (Hairer & Wanner, *Solving ODEs II*, §IV.6, Table 6.5): five singly diagonally implicit
+//! stages, each a backward-Euler companion of step γ·h with γ = 1/4 from a history built from
+//! the earlier stages, so all stages share one LU factorisation (key: step γh, backward Euler,
+//! switch states; γh of a ladder step is again a ladder step). The method is L-stable and
+//! stiffly accurate (the last stage is the solution, consistent at the step end), of order 4,
+//! with an embedded solution of order 3. The error estimate is the difference of the two,
+//! filtered by (I − γhJ)⁻¹ (one more homogeneous stage solve; it damps the stiff modes that the
+//! embedded solution does not, a near-ideal transformer would otherwise shrink the step to
+//! nothing; Hairer & Wanner II, §IV.8). Because the propagated solution is one order above the
+//! controlled estimate (local extrapolation), the global error is proportional to rel_tol
+//! rather than rel_tol^(2/3), and the steps grow like rel_tol^(−1/4): `rc-step`,
+//! `rlc-ringdown` and `cauer-thermal` stay within 2.3·rel_tol for rel_tol 1e-3 … 1e-8 with up to
+//! 6 times fewer steps (`benchmarks/xsim/README.md`, "Accuracy at tight tolerances"). A step of
+//! length h_max (`dt_max` sets it) keeps the cheaper trapezoidal rule; after a trapezoidal step
+//! is rejected for its error, the next [`TRAPEZOIDAL_RETRY_STEPS`] accepted steps of length
+//! h_max are SDIRK4 steps too (no alternation between a rejected trapezoidal step and an
+//! SDIRK4 step at each return to h_max). The trapezoidal rule stays on every step of a switched
+//! circuit: the loss evaluation integrates v·i of the recorded points piecewise linearly
+//! ([`SwitchingResult::integrate`]), which together with the trapezoidal rule gives a discrete
+//! energy balance that holds step by step; with SDIRK4 steps the dissipated power of two
+//! identical periods of a resonant converter differed by up to 2e-5 relative (above the
+//! `loss_tol` of shooting). Step, pulse and PWL sources keep the trapezoidal rule too: their
+//! jumps and kinks are not breakpoints, and the SDIRK4 stages (first stage at h/4) do not see
+//! a jump in the first quarter of a step, nor does the embedded estimate catch it, so the jump
+//! moved to the step start (an RC step response 400 × rel_tol off); the trapezoidal error
+//! estimate rejects such steps. Runs with SDIRK4 steps integrate the loss powers with the
+//! cubic output and Gauss quadrature ([`SwitchingResult::integrate`]), so that the longer
+//! steps do not cost loss accuracy. One-step methods need no restart after an event, unlike the
+//! multistep BDF of DASSL, and SDIRK4 needs no history beyond the step start.
+//!
 //! The proposed next step is h·fac with fac = min(2, max(0.2, 0.9·r^(−1/(p+1)))), r the worst
-//! ratio and p = 2 the order. A rejected step that would need h < `h_min` returns
-//! [`Error::StepTooSmall`]. Steps cut short by a breakpoint or an event may be shorter than
-//! `h_min`.
+//! ratio and p the order of the estimate (2 for the trapezoidal LTE, 3 for SDIRK4). A rejected
+//! step that would need h < `h_min` returns [`Error::StepTooSmall`]. Steps cut short by a
+//! breakpoint or an event may be shorter than `h_min`. Sampled output between the points
+//! ([`SwitchingResult::interpolate`]) is a local cubic, O(h⁴), so that it does not add the
+//! h²/8·|x″| of linear interpolation to the integration error; with a step, pulse or PWL source
+//! it stays linear (a cubic across a source jump that is not an event rings: 0.9 A overshoot on
+//! a 1 A step).
 //!
 //! **Factor reuse.** The step matrix depends only on the step length and the switch states,
 //! so the step lengths are taken from the ladder h_max·2^(−k/2) (k ≥ 0; even and odd k computed
@@ -158,6 +195,51 @@ pub const MAX_EVENT_REFINEMENTS: usize = 6;
 /// bound L·G_cut on the time constant of that loop is at most this fraction of
 /// [`SwitchingOptions::h_max`] (dimensionless).
 pub const STIFF_TIME_CONSTANT_FRACTION: f64 = 1e-3;
+
+/// Most accepted points of the local interpolation polynomial of
+/// [`SwitchingResult::interpolate`] (count; degree = count − 1).
+pub const INTERPOLATION_POINTS: usize = 4;
+
+/// Largest ratio between a spacing of the points of [`SwitchingResult::interpolate`] and the
+/// step that contains the sample time, either way (dimensionless).
+pub const INTERPOLATION_SPACING_RATIO: f64 = 8.0;
+
+/// Nodes (on [−1, 1]) and weights of three-point Gauss–Legendre quadrature (Abramowitz &
+/// Stegun 25.4.29): ±√(3/5) with 5/9, 0 with 8/9.
+const GAUSS3: [(f64, f64); 3] = [
+    (-0.774_596_669_241_483_4, 5.0 / 9.0),
+    (0.0, 8.0 / 9.0),
+    (0.774_596_669_241_483_4, 5.0 / 9.0),
+];
+
+/// Stages of the SDIRK4 method (count; module docs, "Step control").
+pub const SDIRK_STAGES: usize = 5;
+
+/// Diagonal γ of SDIRK4 (Hairer & Wanner, *Solving ODEs II*, §IV.6, Table 6.5: L-stable,
+/// stiffly accurate, order 4, embedded order 3). γ = 1/4, so the stage step γ·h of a ladder
+/// step h is again a ladder step.
+const SDIRK_GAMMA: f64 = 0.25;
+
+/// Coefficients a_ij (j < i) of SDIRK4 below the diagonal γ (same source). The last row is
+/// also the weight vector b (stiffly accurate).
+const SDIRK_A: [[f64; SDIRK_STAGES]; SDIRK_STAGES] = [
+    [0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.5, 0.0, 0.0, 0.0, 0.0],
+    [17.0 / 50.0, -1.0 / 25.0, 0.0, 0.0, 0.0],
+    [371.0 / 1360.0, -137.0 / 2720.0, 15.0 / 544.0, 0.0, 0.0],
+    [25.0 / 24.0, -49.0 / 48.0, 125.0 / 16.0, -85.0 / 12.0, 0.0],
+];
+
+/// Stage times c_i = Σ_j a_ij + γ of SDIRK4 (dimensionless, fraction of the step).
+const SDIRK_C: [f64; SDIRK_STAGES] = [0.25, 0.75, 11.0 / 20.0, 0.5, 1.0];
+
+/// Weights b̂ of the embedded third-order solution of SDIRK4 (same source).
+const SDIRK_B_EMBEDDED: [f64; SDIRK_STAGES] =
+    [59.0 / 48.0, -17.0 / 96.0, 225.0 / 32.0, -85.0 / 12.0, 0.0];
+
+/// Accepted SDIRK4 steps of length h_max after which a step of length h_max tries the
+/// trapezoidal rule again (module docs, "Step control"; count).
+pub const TRAPEZOIDAL_RETRY_STEPS: usize = 8;
 
 /// Pulse-width-modulated gate signal of a [`ElementKind::Switch`] or [`ElementKind::Igbt`].
 ///
@@ -461,6 +543,18 @@ pub struct SwitchingResult {
     pub steps_accepted: usize,
     /// Number of rejected steps (LTE or event location).
     pub steps_rejected: usize,
+    /// Steps, accepted and rejected, taken with SDIRK4 (count; module docs, "Step control"):
+    /// [`SDIRK_STAGES`] + 1 linear solves each (the stages and the error filter) with one
+    /// factorisation of step γ·h. The others are
+    /// trapezoidal steps (one solve, three for the step doubling after an event).
+    #[serde(default)]
+    pub steps_sdirk: usize,
+    /// Every independent source is [`super::Waveform::is_smooth`] (DC or sine): the waveforms are
+    /// smooth between the recorded events, and [`Self::interpolate`] uses the local cubic.
+    /// False: a step, pulse or PWL source may jump or kink between points, and
+    /// [`Self::interpolate`] is linear like [`Self::value_at`].
+    #[serde(default)]
+    pub smooth_sources: bool,
     /// Number of diode events applied after [`MAX_EVENT_REFINEMENTS`] retakes without the
     /// sign change being located (the state changed at the end of the last retaken step, up
     /// to that step late). 0 in a well-resolved run.
@@ -509,7 +603,12 @@ impl SwitchingResult {
 
     /// ∫ u·w dt over [t_a, t_b] (s) for waveforms `u`, `w` on [`Self::times`], both linear
     /// between points: per segment (s₁ − s₀)/6·(2u₀w₀ + u₀w₁ + u₁w₀ + 2u₁w₁) (exact for
-    /// piecewise-linear waveforms). Pass `w` = `None` for ∫ u dt. Unit: that of u·w times s.
+    /// piecewise-linear waveforms; with the trapezoidal rule it matches the integration step by
+    /// step). A run with SDIRK4 steps ([`Self::steps_sdirk`] > 0, a circuit without switches)
+    /// takes longer steps, over which the linear quadrature would lose about (ωh)²/6: there
+    /// u and w are the local cubics of [`Self::interpolate`] and each segment is integrated by
+    /// three-point Gauss–Legendre quadrature (exact for polynomials up to degree 5; Abramowitz
+    /// & Stegun 25.4.29). Pass `w` = `None` for ∫ u dt. Unit: that of u·w times s.
     pub fn integrate(&self, u: &[f64], w: Option<&[f64]>, t_a: f64, t_b: f64) -> f64 {
         self.integrate_where(u, w, t_a, t_b, |_| true)
     }
@@ -532,6 +631,16 @@ impl SwitchingResult {
             if s1 <= s0 || !keep(k) {
                 continue;
             }
+            if self.cubic_between_points() {
+                let (mid, half) = (0.5 * (s0 + s1), 0.5 * (s1 - s0));
+                for (x, wg) in GAUSS3 {
+                    let s = mid + half * x;
+                    let uw = self.interpolate_from(u, s, k)
+                        * w.map_or(1.0, |w| self.interpolate_from(w, s, k));
+                    sum += half * wg * uw;
+                }
+                continue;
+            }
             let at = |y: &[f64], s: f64| y[k - 1] + (y[k] - y[k - 1]) * (s - t0) / (t1 - t0);
             let (u0, u1) = (at(u, s0), at(u, s1));
             let (w0, w1) = match w {
@@ -543,8 +652,130 @@ impl SwitchingResult {
         sum
     }
 
+    /// True for a run with SDIRK4 steps and smooth sources ([`Self::steps_sdirk`] > 0 and
+    /// [`Self::smooth_sources`]): the waveforms between the accepted points follow the local
+    /// cubic of [`Self::interpolate`], and the post-processing (loss quadrature, window ends,
+    /// core-loss flux) uses it instead of the linear interpolation.
+    pub(crate) fn cubic_between_points(&self) -> bool {
+        self.steps_sdirk > 0 && self.smooth_sources
+    }
+
+    /// Value of waveform `y` at a window end `t` (s) consistent with [`Self::integrate`]: the
+    /// cubic of [`Self::interpolate`] in a run with SDIRK4 steps, else linear
+    /// ([`Self::value_at`]). Used for the stored energies of the power balance.
+    pub(crate) fn value_for_balance(&self, y: &[f64], t: f64) -> f64 {
+        if self.cubic_between_points() {
+            self.interpolate(y, t)
+        } else {
+            self.value_at(y, t)
+        }
+    }
+
+    /// Value of waveform `y` at time `t` (s) by local polynomial interpolation: the Lagrange
+    /// polynomial through up to [`INTERPOLATION_POINTS`] accepted points around `t` (cubic,
+    /// interpolation error O(h⁴) for a smooth waveform, against h²/8·|y″| of
+    /// [`Self::value_at`]; measured in `benchmarks/xsim/README.md`, "Accuracy at tight
+    /// tolerances": at most 3.2 × rel_tol on the case grids where linear interpolation gave up
+    /// to 10⁴ × rel_tol, and lower than degree 5, which overshoots across the growing steps
+    /// after a fast transient). The points are taken alternately on the side nearer to `t` and only
+    /// from the segment between two events that contains `t` (an event time appears twice and
+    /// bounds the segment: the waveform is smooth inside one and may jump at its ends); a point
+    /// is taken only while each spacing stays within a factor [`INTERPOLATION_SPACING_RATIO`] of
+    /// the step that contains `t`, so a cluster of short steps (event location) cannot amplify
+    /// its round-off. With two points it is the linear interpolation of [`Self::value_at`].
+    /// Right limit at an event time; clamped to the first/last point outside the range.
+    /// Unit: that of `y`. Source: Lagrange form of the interpolation polynomial (Hairer, Nørsett
+    /// & Wanner I, §II.6 on dense output).
+    pub fn interpolate(&self, y: &[f64], t: f64) -> f64 {
+        let k = self.times.partition_point(|&s| s <= t);
+        self.interpolate_from(y, t, k)
+    }
+
+    /// [`Self::interpolate`] at every time of `times` (s). Non-decreasing times are found by a
+    /// running index instead of a search per time (sampled output on a grid).
+    pub fn interpolate_all(&self, y: &[f64], times: &[f64]) -> Vec<f64> {
+        let ts = &self.times;
+        let mut k = 0;
+        let mut last = f64::NEG_INFINITY;
+        times
+            .iter()
+            .map(|&t| {
+                if t >= last {
+                    while k < ts.len() && ts[k] <= t {
+                        k += 1;
+                    }
+                } else {
+                    k = ts.partition_point(|&s| s <= t);
+                }
+                last = t;
+                self.interpolate_from(y, t, k)
+            })
+            .collect()
+    }
+
+    /// [`Self::interpolate`] with k = the number of points at or before `t`.
+    fn interpolate_from(&self, y: &[f64], t: f64, k: usize) -> f64 {
+        let ts = &self.times;
+        let n = ts.len();
+        if k == 0 {
+            return y[0];
+        }
+        if k == n {
+            return y[n - 1];
+        }
+        if !self.smooth_sources {
+            let (t0, t1) = (ts[k - 1], ts[k]);
+            return y[k - 1] + (y[k] - y[k - 1]) * (t - t0) / (t1 - t0);
+        }
+        // ts[k − 1] ≤ t < ts[k]: the step [k − 1, k] contains t and has a positive length.
+        let h0 = ts[k] - ts[k - 1];
+        let ok_gap = |g: f64| {
+            g > 0.0
+                && g * INTERPOLATION_SPACING_RATIO >= h0
+                && g <= INTERPOLATION_SPACING_RATIO * h0
+        };
+        let (mut a, mut b) = (k - 1, k);
+        while b - a + 1 < INTERPOLATION_POINTS {
+            let left = (a > 0 && ok_gap(ts[a] - ts[a - 1])).then(|| a - 1);
+            let right = (b + 1 < n && ok_gap(ts[b + 1] - ts[b])).then_some(b + 1);
+            match (left, right) {
+                (Some(l), Some(r)) => {
+                    if t - ts[l] <= ts[r] - t {
+                        a = l;
+                    } else {
+                        b = r;
+                    }
+                }
+                (Some(l), None) => a = l,
+                (None, Some(r)) => b = r,
+                (None, None) => break,
+            }
+        }
+        // Lagrange form on times relative to the step start (conditioning).
+        let t0 = ts[k - 1];
+        let u = t - t0;
+        let mut buf = [0.0; INTERPOLATION_POINTS];
+        let us = &mut buf[..=b - a];
+        for (u_i, s) in us.iter_mut().zip(&ts[a..=b]) {
+            *u_i = s - t0;
+        }
+        let us = &*us;
+        let mut sum = 0.0;
+        for (i, (&ui, &yi)) in us.iter().zip(&y[a..=b]).enumerate() {
+            let w: f64 = us
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .map(|(_, &uj)| (u - uj) / (ui - uj))
+                .product();
+            sum += w * yi;
+        }
+        sum
+    }
+
     /// Value of waveform `y` at time `t` (s), linear between points; the right limit at an
-    /// event time; clamped to the first/last point outside the range.
+    /// event time; clamped to the first/last point outside the range. [`Self::interpolate`] is
+    /// the higher-order interpolation for sampled output.
     pub fn value_at(&self, y: &[f64], t: f64) -> f64 {
         let ts = &self.times;
         let k = ts.partition_point(|&s| s <= t);
@@ -1106,9 +1337,11 @@ pub const LU_CACHE_ENTRIES: usize = 64;
 pub const LU_CACHE_MAX_NNZ: usize = 1 << 21;
 
 /// The most recently used LU factors of a system (at most [`LU_CACHE_ENTRIES`] and
-/// [`LU_CACHE_MAX_NNZ`] stored entries), most recent first, under a key that determines the matrix. Step system: step length (bits) and switch
-/// states (the method, trapezoidal with backward Euler on the stiff off-state loops, is a
-/// function of the switch states). Consistent system: switch states and relaxed elements.
+/// [`LU_CACHE_MAX_NNZ`] stored entries), most recent first, under a key that determines the
+/// matrix. Step system: step length (bits), the rule of the non-stiff rows (trapezoidal, or
+/// backward Euler for an SDIRK stage) and the switch states (the stiff off-state loops, backward
+/// Euler, are a function of the switch states). Consistent system: switch states and relaxed
+/// elements.
 struct LuCache<K> {
     entries: Vec<(K, Lu)>,
     /// Stored factor entries of `entries` (count).
@@ -1157,8 +1390,12 @@ impl<K> LuCache<K> {
     }
 }
 
-/// Step-system factors: key (step length bits, switch states).
-type StepLuCache = LuCache<(u64, Vec<bool>)>;
+/// Result of [`Engine::sdirk_step`]: solution at the step end, states x, y = k·dx/dt and the
+/// error estimate per state (V or A).
+type SdirkStep = (Sol, Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// Step-system factors: key (step length bits, rule of the non-stiff rows, switch states).
+type StepLuCache = LuCache<(u64, StepMethod, Vec<bool>)>;
 
 /// Assembly and factors of the consistent solutions ([`Engine::consistent`]): one system per
 /// number of extra unknowns (its pattern and symbolic analysis are kept), factors keyed by
@@ -1327,6 +1564,12 @@ impl Circuit {
                 .collect(),
         };
 
+        // Sources without jumps or kinks (their edges are not breakpoints): needed for SDIRK4
+        // steps and the cubic output (module docs).
+        let smooth_sources = self.elements.iter().all(|e| match &e.kind {
+            ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) => w.is_smooth(),
+            _ => true,
+        });
         let mut t = opts.t_start;
         let mut on = vec![false; ne];
         eng.set_gates(t, &mut on);
@@ -1342,6 +1585,8 @@ impl Circuit {
             final_state: Vec::new(),
             steps_accepted: 0,
             steps_rejected: 0,
+            steps_sdirk: 0,
+            smooth_sources,
             late_events: 0,
             abs_tol: opts.abs_tol,
             factorizations: 0,
@@ -1429,6 +1674,12 @@ impl Circuit {
         let mut sys = MnaSystem::new(eng.n_nodes, eng.nb);
         // Stiff off-state loops of the switch states `stiff_on` (recomputed when they change).
         let (mut stiff_on, mut stiff) = (on.clone(), eng.stiff_elements(&on));
+        // Accepted SDIRK4 steps of length h_max still to take before the trapezoidal rule is
+        // tried again at h_max (module docs, "Step control"; count).
+        let mut tr_retry = 0usize;
+        // No switch, IGBT or diode and only smooth sources: SDIRK4 may take the
+        // error-controlled steps (module docs).
+        let smooth = smooth_sources && !self.elements.iter().any(|e| e.is_switched());
         while t < opts.t_stop {
             if res.steps_accepted + res.steps_rejected >= MAX_SWITCHING_STEPS {
                 return Err(Error::InvalidParameter(format!(
@@ -1464,46 +1715,80 @@ impl Circuit {
                 stiff = eng.stiff_elements(&on);
                 stiff_on.clone_from(&on);
             }
-            let (new, x1, y1) = eng.step(&mut sys, &mut lu_cache, t1, ht, &hist, &on, &stiff)?;
-            // First step after an event: no x‴ estimate from the segment yet; estimate the
-            // LTE by step doubling (two half steps, Richardson: LTE ≈ 4/3·|x_h/2 − x_h| for a
-            // second-order method).
-            let x_half = if first && ns > 0 {
-                // Both half steps use the same length hh (one factorisation for the pair).
-                let hh = 0.5 * ht;
-                let tm = t + hh;
-                let (_, xm, ym) = eng.step(&mut sys, &mut lu_cache, tm, hh, &hist, &on, &stiff)?;
-                let hm: Vec<History> = xm
-                    .iter()
-                    .zip(&ym)
-                    .zip(&hist)
-                    .map(|((&x, &y), h0)| History { x, x_prev: h0.x, y })
-                    .collect();
-                Some(
-                    eng.step(&mut sys, &mut lu_cache, t1, hh, &hm, &on, &stiff)?
-                        .1,
-                )
+            // Rule of this step (module docs, "Step control"): in a circuit without switches
+            // and diodes the trapezoidal rule for a step of length h_max (dt_max sets the step),
+            // SDIRK4 where the error control sets it; the trapezoidal rule throughout in a
+            // switched circuit.
+            let use_sdirk = smooth && ns > 0 && (h_step < opts.h_max || tr_retry > 0);
+            let (new, x1, y1, lte, p) = if use_sdirk {
+                res.steps_sdirk += 1;
+                let (new, x1, y1, err) =
+                    eng.sdirk_step(&mut sys, &mut lu_cache, t, t1, ht, &hist, &on, &stiff)?;
+                // The estimate is the error of the embedded third-order solution: ∝ h⁴.
+                (new, x1, y1, err, 3.0)
             } else {
-                None
+                let (new, x1, y1) = eng.step(
+                    &mut sys,
+                    &mut lu_cache,
+                    t1,
+                    ht,
+                    &hist,
+                    &on,
+                    &stiff,
+                    StepMethod::Trapezoidal,
+                    true,
+                )?;
+                // First step after an event: no x‴ estimate from the segment yet; estimate the
+                // LTE by step doubling (two half steps, Richardson: LTE ≈ 4/3·|x_h/2 − x_h| for
+                // a second-order method).
+                let x_half = if first && ns > 0 {
+                    // Both half steps use the same length hh (one factorisation for the pair).
+                    let hh = 0.5 * ht;
+                    let tm = t + hh;
+                    let tr = StepMethod::Trapezoidal;
+                    let (_, xm, ym) = eng.step(
+                        &mut sys,
+                        &mut lu_cache,
+                        tm,
+                        hh,
+                        &hist,
+                        &on,
+                        &stiff,
+                        tr,
+                        true,
+                    )?;
+                    let hm: Vec<History> = xm
+                        .iter()
+                        .zip(&ym)
+                        .zip(&hist)
+                        .map(|((&x, &y), h0)| History { x, x_prev: h0.x, y })
+                        .collect();
+                    Some(
+                        eng.step(&mut sys, &mut lu_cache, t1, hh, &hm, &on, &stiff, tr, true)?
+                            .1,
+                    )
+                } else {
+                    None
+                };
+                let lte = (0..ns)
+                    .map(|k| match &x_half {
+                        Some(xh) => (xh[k] - x1[k]).abs() * 4.0 / 3.0,
+                        None => ht.powi(3) / 12.0 * (6.0 * dd3(&seg[k], (ht, x1[k]), d0[k])).abs(),
+                    })
+                    .collect();
+                (new, x1, y1, lte, 2.0)
             };
 
-            // Local truncation error.
+            // Error ratio against the limit abs_tol + rel_tol·max|x|.
             let mut r: f64 = 0.0;
             for k in 0..ns {
                 if stiff[state_elements[k]] {
                     // Quasi-static (backward Euler, module docs): no error control.
                     continue;
                 }
-                let s = &seg[k];
-                let lte = if let Some(xh) = &x_half {
-                    (xh[k] - x1[k]).abs() * 4.0 / 3.0
-                } else {
-                    ht.powi(3) / 12.0 * (6.0 * dd3(s, (ht, x1[k]), d0[k])).abs()
-                };
                 let sc = scale[k].max(x1[k].abs());
-                r = r.max(lte / (opts.abs_tol + opts.rel_tol * sc));
+                r = r.max(lte[k] / (opts.abs_tol + opts.rel_tol * sc));
             }
-            let p = 2.0;
             let fac = if r > 0.0 {
                 (0.9 * r.powf(-1.0 / (p + 1.0))).clamp(0.2, 2.0)
             } else {
@@ -1511,6 +1796,11 @@ impl Circuit {
             };
             if r > 1.0 {
                 res.steps_rejected += 1;
+                if !use_sdirk {
+                    // The trapezoidal rule does not reach the tolerance at this length:
+                    // SDIRK4 for the next steps, also at h_max.
+                    tr_retry = TRAPEZOIDAL_RETRY_STEPS;
+                }
                 let h_new = ht * fac;
                 if h_new < opts.h_min {
                     return Err(Error::StepTooSmall { t, h: h_new });
@@ -1644,6 +1934,9 @@ impl Circuit {
 
             // Accept.
             res.steps_accepted += 1;
+            if use_sdirk && h_step >= opts.h_max {
+                tr_retry = tr_retry.saturating_sub(1);
+            }
             for k in 0..ns {
                 let s = &mut seg[k];
                 s.push((ht, x1[k]));
@@ -1719,6 +2012,7 @@ impl Circuit {
                 }
                 if period_start {
                     h = opts.h_max;
+                    tr_retry = 0;
                     for (s, v) in scale.iter_mut().zip(&x) {
                         *s = v.abs();
                     }
@@ -1735,10 +2029,12 @@ impl Circuit {
 
 impl Engine<'_> {
     /// One step to `t1` (s) of length `ht` (s) from the histories `hist` with switch states
-    /// `on`: trapezoidal, backward Euler for the elements marked in `stiff` (stiff off-state
-    /// loops of `on`, module docs). Returns the solution and the new states x and
-    /// y = k·dx/dt. The LU factors are cached per (step, states); `stiff` is a function of
-    /// `on`.
+    /// `on`: rule `method` (trapezoidal, or backward Euler for an SDIRK stage), backward Euler
+    /// for the elements marked in `stiff` (stiff off-state loops of `on`, module docs). Returns
+    /// the solution and the new states x and y = k·dx/dt. The LU factors are cached per (step,
+    /// rule, states); `stiff` is a function of `on`. Without `sources` the independent sources
+    /// and the forward drops are left out (the homogeneous step of the error filter in
+    /// [`Self::sdirk_step`]).
     #[allow(clippy::too_many_arguments)]
     fn step(
         &self,
@@ -1749,8 +2045,9 @@ impl Engine<'_> {
         hist: &[History],
         on: &[bool],
         stiff: &[bool],
+        method: StepMethod,
+        sources: bool,
     ) -> Result<(Sol, Vec<f64>, Vec<f64>)> {
-        let method = StepMethod::Trapezoidal;
         let method_of = |j: usize| {
             if stiff[j] {
                 StepMethod::BackwardEuler
@@ -1760,7 +2057,7 @@ impl Engine<'_> {
         };
         let (ne, ns) = (self.c.elements.len(), hist.len());
         let bits = ht.to_bits();
-        if !lu_cache.lookup(|(b, o)| *b == bits && o.as_slice() == on) {
+        if !lu_cache.lookup(|(b, m, o)| *b == bits && *m == method && o.as_slice() == on) {
             sys.a.clear_values();
             for (j, e) in self.c.elements.iter().enumerate() {
                 e.stamp_transient(sys, self.map[j], ht, method_of(j));
@@ -1771,17 +2068,25 @@ impl Engine<'_> {
             self.mag.stamp_matrix_rows(sys, &self.map, ht, method_of);
             let lu = self.factor(&mut sys.a)?;
             self.nnz_lu.set(self.nnz_lu.get().max(lu.nnz()));
-            lu_cache.insert((bits, on.to_vec()), lu);
+            lu_cache.insert((bits, method, on.to_vec()), lu);
         }
         sys.b.iter_mut().for_each(|v| *v = 0.0);
         let none = History::default();
         for (j, e) in self.c.elements.iter().enumerate() {
             let hs = self.state_of[j].map_or(&none, |k| &hist[k]);
+            if !sources
+                && matches!(
+                    e.kind,
+                    ElementKind::VoltageSource(_) | ElementKind::CurrentSource(_)
+                )
+            {
+                continue;
+            }
             e.stamp_rhs(sys, self.map[j], t1, ht, method_of(j), hs);
             // Right-hand side of an on-diode or IGBT: v_f0 / v_ce0 (stamp_switched, matrix
             // done above).
             if let (Some(br), Some(v_f0)) = (self.map[j], self.forward_drop(j)) {
-                if on[j] {
+                if on[j] && sources {
                     let k = sys.branch_row(br);
                     sys.b[k] += v_f0;
                 }
@@ -1829,6 +2134,102 @@ impl Engine<'_> {
         }
 
         Ok((new, x1, y1))
+    }
+
+    /// One SDIRK4 step (module docs, "Step control") from `t0` to `t1` = t0 + `ht` (s) from the
+    /// histories `hist` with switch states `on`: five backward-Euler stages of length γ·`ht`
+    /// that share one LU factorisation. Stage i solves X_i = x̂_i + γh·X′_i with
+    /// x̂_i = x_n + h·Σ_(j<i) a_ij·X′_j at t0 + c_i·h, i.e. a backward-Euler companion of step γh
+    /// from the history x̂_i; h·X′_j = (X_j − x̂_j)/γ. The method is stiffly accurate, so the
+    /// solution at `t1` is the last stage (circuit equations satisfied at `t1`, y = k·X′_5 the
+    /// consistent derivative). Returns the solution, x, y and the error estimate per state (V or
+    /// A): the difference x_(n+1) − x̂_(n+1) to the embedded third-order solution
+    /// x̂_(n+1) = x_n + h·Σ b̂_j·X′_j, filtered by (I − γhJ)⁻¹ (one more solve, below).
+    #[allow(clippy::too_many_arguments)]
+    fn sdirk_step(
+        &self,
+        sys: &mut MnaSystem,
+        lu_cache: &mut StepLuCache,
+        t0: f64,
+        t1: f64,
+        ht: f64,
+        hist: &[History],
+        on: &[bool],
+        stiff: &[bool],
+    ) -> Result<SdirkStep> {
+        let ns = hist.len();
+        let hg = SDIRK_GAMMA * ht;
+        // h·X′_j per stage and state.
+        let mut hdx: Vec<Vec<f64>> = Vec::with_capacity(SDIRK_STAGES);
+        let mut stage_hist = hist.to_vec();
+        let mut last = None;
+        for i in 0..SDIRK_STAGES {
+            for (k, s) in stage_hist.iter_mut().enumerate() {
+                let xh = hist[k].x + (0..i).map(|j| SDIRK_A[i][j] * hdx[j][k]).sum::<f64>();
+                *s = History {
+                    x: xh,
+                    x_prev: xh,
+                    y: 0.0,
+                };
+            }
+            let ti = if i + 1 == SDIRK_STAGES {
+                t1
+            } else {
+                t0 + SDIRK_C[i] * ht
+            };
+            let (sol, xi, yi) = self.step(
+                sys,
+                lu_cache,
+                ti,
+                hg,
+                &stage_hist,
+                on,
+                stiff,
+                StepMethod::BackwardEuler,
+                true,
+            )?;
+            hdx.push(
+                xi.iter()
+                    .zip(&stage_hist)
+                    .map(|(x, s)| (x - s.x) / SDIRK_GAMMA)
+                    .collect(),
+            );
+            last = Some((sol, xi, yi));
+        }
+        let (sol, x1, y1) = last.expect("SDIRK has stages");
+        // Filtered estimate (I − γhJ)⁻¹·(x_(n+1) − x̂_(n+1)): one homogeneous backward-Euler
+        // stage from the raw difference with the stage factors. The raw difference of the
+        // embedded solution, which is not stiffly accurate, is O(1) in the stiff modes (a
+        // near-ideal transformer, τ = L_σ/R far below h) and would shrink the step to nothing;
+        // the filter damps those modes by 1/(1 + γh/τ) and leaves the smooth ones (|γhλ| ≪ 1)
+        // unchanged (Hairer & Wanner, *Solving ODEs II*, §IV.8, eq. (8.20); Shampine 1980).
+        let raw: Vec<History> = (0..ns)
+            .map(|k| {
+                let emb = hist[k].x
+                    + (0..SDIRK_STAGES)
+                        .map(|j| SDIRK_B_EMBEDDED[j] * hdx[j][k])
+                        .sum::<f64>();
+                let d = x1[k] - emb;
+                History {
+                    x: d,
+                    x_prev: d,
+                    y: 0.0,
+                }
+            })
+            .collect();
+        let (_, filtered, _) = self.step(
+            sys,
+            lu_cache,
+            t1,
+            hg,
+            &raw,
+            on,
+            stiff,
+            StepMethod::BackwardEuler,
+            false,
+        )?;
+        let err = filtered.iter().map(|e| e.abs()).collect();
+        Ok((sol, x1, y1, err))
     }
 
     /// The diode whose indicator is closest to zero (used when a located event instant is
@@ -2117,14 +2518,19 @@ mod tests {
             "{} factorisations",
             res.factorizations
         );
-        // One solve per step, three per attempt of the first step (step doubling: every
-        // rejection here is a retaken first step), one for the consistent start solution.
+        // One solve per trapezoidal step, three per attempt of the first step (step doubling:
+        // every trapezoidal rejection here is a retaken first step), six per SDIRK4 step (#262:
+        // the error-controlled steps at the start; five stages and the error filter), one for
+        // the consistent start solution.
+        let tr = res.steps_accepted + res.steps_rejected - res.steps_sdirk;
         assert!(
-            res.linear_solves <= res.steps_accepted + 3 * (res.steps_rejected + 1) + 1,
-            "{} solves for {} + {} steps",
+            res.linear_solves
+                <= tr + 2 * (res.steps_rejected + 1) + (SDIRK_STAGES + 1) * res.steps_sdirk + 1,
+            "{} solves for {} + {} steps ({} SDIRK4)",
             res.linear_solves,
             res.steps_accepted,
-            res.steps_rejected
+            res.steps_rejected,
+            res.steps_sdirk
         );
         // dt_max forces 1000 steps; the error control at the start adds the rest.
         assert!(res.steps_accepted < 1600, "{} steps", res.steps_accepted);
@@ -2274,5 +2680,129 @@ mod tests {
         ];
         let near = [(0.0, f(0.0)), (0.5, f(0.5)), (0.7, f(1.2))];
         assert!((dd3(&far, (0.8, f(2.0)), 0.0) - dd3(&near, (0.8, f(2.0)), 0.0)).abs() < 1e-12);
+    }
+
+    /// #262: the SDIRK4 tableau satisfies the Runge–Kutta order conditions (Butcher trees,
+    /// Hairer, Nørsett & Wanner I, §II.2, Table 2.2): the solution b = last row of A up to
+    /// order 4, the embedded b̂ up to order 3 but not 4 (else the estimate would vanish); the
+    /// row sums are c and the diagonal is γ (stiffly accurate: c_5 = 1).
+    #[test]
+    fn sdirk4_tableau_order_conditions() {
+        let n = SDIRK_STAGES;
+        let a = |i: usize, j: usize| {
+            if i == j {
+                SDIRK_GAMMA
+            } else {
+                SDIRK_A[i][j]
+            }
+        };
+        for (i, ci) in SDIRK_C.iter().enumerate() {
+            let row: f64 = (0..=i).map(|j| a(i, j)).sum();
+            assert!((row - ci).abs() < 1e-15, "c_{i}");
+        }
+        assert_eq!(SDIRK_C[n - 1], 1.0);
+        let b: Vec<f64> = (0..n).map(|j| a(n - 1, j)).collect();
+        let c = SDIRK_C;
+        let ac: Vec<f64> = (0..n)
+            .map(|i| (0..n).map(|j| a(i, j) * c[j]).sum())
+            .collect();
+        let ac2: Vec<f64> = (0..n)
+            .map(|i| (0..n).map(|j| a(i, j) * c[j] * c[j]).sum())
+            .collect();
+        let aac: Vec<f64> = (0..n)
+            .map(|i| (0..n).map(|j| a(i, j) * ac[j]).sum())
+            .collect();
+        // Σ b_i·φ_i(tree) = 1/γ(tree) for the eight trees up to order 4.
+        let conditions = |w: &[f64]| -> Vec<f64> {
+            let s = |f: &dyn Fn(usize) -> f64| (0..n).map(|i| w[i] * f(i)).sum::<f64>();
+            vec![
+                s(&|_| 1.0) - 1.0,
+                s(&|i| c[i]) - 1.0 / 2.0,
+                s(&|i| c[i] * c[i]) - 1.0 / 3.0,
+                s(&|i| ac[i]) - 1.0 / 6.0,
+                s(&|i| c[i].powi(3)) - 1.0 / 4.0,
+                s(&|i| c[i] * ac[i]) - 1.0 / 8.0,
+                s(&|i| ac2[i]) - 1.0 / 12.0,
+                s(&|i| aac[i]) - 1.0 / 24.0,
+            ]
+        };
+        for (k, r) in conditions(&b).iter().enumerate() {
+            assert!(r.abs() < 1e-13, "b, condition {k}: {r}");
+        }
+        let rh = conditions(&SDIRK_B_EMBEDDED);
+        for (k, r) in rh[..4].iter().enumerate() {
+            assert!(r.abs() < 1e-13, "b̂, condition {k}: {r}");
+        }
+        assert!(rh[4..].iter().any(|r| r.abs() > 1e-3), "b̂ is of order 4");
+        // L-stability: R(∞) = 1 − bᵀA⁻¹1 = 0 for a stiffly accurate method with invertible A
+        // (Hairer & Wanner II, Prop. IV.3.8); checked by solving A·z = 1 (lower triangular).
+        let mut z = [0.0; SDIRK_STAGES];
+        for i in 0..n {
+            z[i] = (1.0 - (0..i).map(|j| a(i, j) * z[j]).sum::<f64>()) / a(i, i);
+        }
+        let r_inf = 1.0 - (0..n).map(|j| b[j] * z[j]).sum::<f64>();
+        assert!(r_inf.abs() < 1e-12, "R(∞) = {r_inf}");
+    }
+
+    fn result_with(times: Vec<f64>) -> SwitchingResult {
+        SwitchingResult {
+            times,
+            node_voltages: Vec::new(),
+            element_currents: Vec::new(),
+            on_states: Vec::new(),
+            events: Vec::new(),
+            state_elements: Vec::new(),
+            final_state: Vec::new(),
+            steps_accepted: 0,
+            steps_rejected: 0,
+            steps_sdirk: 0,
+            smooth_sources: true,
+            late_events: 0,
+            abs_tol: 1e-9,
+            factorizations: 0,
+            linear_solves: 0,
+            matrix_dim: 0,
+            nnz_lu: 0,
+        }
+    }
+
+    /// #262: the output interpolation reproduces a cubic exactly on non-uniform points,
+    /// takes no point across an event (time listed twice) and falls back to linear
+    /// interpolation where the spacing jumps by more than the ratio limit.
+    #[test]
+    fn interpolate_is_cubic_inside_a_segment() {
+        let f = |t: f64| 2.0 - t + 0.5 * t * t - 0.25 * t * t * t;
+        let ts = vec![0.0, 0.3, 0.5, 1.0, 1.4, 2.0, 2.5];
+        let y: Vec<f64> = ts.iter().map(|&t| f(t)).collect();
+        let res = result_with(ts);
+        for t in [0.1, 0.45, 0.77, 1.2, 1.9, 2.3] {
+            assert!((res.interpolate(&y, t) - f(t)).abs() < 1e-14, "t = {t}");
+        }
+        // Clamped outside, exact at the points.
+        assert_eq!(res.interpolate(&y, -1.0), y[0]);
+        assert_eq!(res.interpolate(&y, 3.0), y[6]);
+        assert!((res.interpolate(&y, 1.4) - y[4]).abs() < 1e-15);
+        // The running index of `interpolate_all` gives the same values, sorted or not.
+        let ts = [-1.0, 0.1, 0.45, 0.45, 1.4, 2.3, 3.0, 0.77, 1.9];
+        let all = res.interpolate_all(&y, &ts);
+        for (t, v) in ts.iter().zip(&all) {
+            assert_eq!(*v, res.interpolate(&y, *t), "t = {t}");
+        }
+
+        // An event at t = 1 (left limit 0, right limit 10, then constant 10): left of it the
+        // interpolant sees only the zeros, right of it only the tens.
+        let ts = vec![0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.25, 1.5, 1.75];
+        let y = vec![0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 10.0, 10.0];
+        let res = result_with(ts);
+        assert_eq!(res.interpolate(&y, 0.9), 0.0);
+        assert_eq!(res.interpolate(&y, 1.1), 10.0);
+        assert_eq!(res.interpolate(&y, 1.0), 10.0);
+
+        // A point 1e-3 after a step of length 1 (ratio 1000 > 8) is not taken: linear between
+        // the two points of the step, whatever the far points hold.
+        let ts = vec![0.0, 1.0, 1.001, 1.002];
+        let y = vec![0.0, 1.0, 5.0, -7.0];
+        let res = result_with(ts);
+        assert!((res.interpolate(&y, 0.5) - 0.5).abs() < 1e-15);
     }
 }

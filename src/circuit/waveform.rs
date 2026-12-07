@@ -42,6 +42,14 @@ pub enum Waveform {
 }
 
 impl Waveform {
+    /// True for an infinitely differentiable waveform ([`Waveform::Dc`], [`Waveform::Sine`]);
+    /// false for [`Waveform::Step`], [`Waveform::Pulse`] and [`Waveform::Pwl`], whose jumps
+    /// and kinks are not breakpoints of the transient engine (module docs of
+    /// [`super::switching`], "SDIRK4 for error-controlled steps").
+    pub fn is_smooth(&self) -> bool {
+        matches!(self, Waveform::Dc { .. } | Waveform::Sine { .. })
+    }
+
     /// Checks finiteness and ranges; `name` is the owning element (used in the message).
     pub fn validate(&self, name: &str) -> Result<()> {
         let bad = |p: &str, range: &str| {
