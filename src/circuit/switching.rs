@@ -102,9 +102,15 @@
 //! accepted step never shrinks h and grows it to the largest ladder step ≤ h·fac (by √2 for
 //! fac ≥ √2, i.e. r ≤ 0.26, by 2 for fac = 2). Compared with a continuous h·fac this costs up to
 //! √2 more steps where the error limits h and keeps r in about (0.09, 1]. A step on the ladder
-//! has the length h exactly (its end time t + h is rounded to the resolution of t, at most half
-//! an ulp of t off; before, every step took the rounded difference and so a new length); only
-//! a step cut at a breakpoint or a located event takes the length to it. The LU factors of the
+//! has the length h exactly (before, every step took the rounded difference of its end points
+//! and so a new length); only a step cut at a breakpoint or a located event takes the length
+//! to it. The end times are counted on a local clock τ that restarts at every breakpoint,
+//! t = t_b + τ: τ + h rounds to the resolution of τ, and the step cut at the next breakpoint
+//! takes the remaining (t_next − t_b) − τ, so the integrated time of each interval matches the
+//! clock to the rounding of τ, and each period of a periodic run sees the same rounding (the
+//! two-period check of shooting reproduces Φ to ~1e-14; with the global clock t + h, the
+//! rounding grew with t and moved the second period by ~2e-12). The LTE divided differences
+//! take the node distances from the step lengths (`dd3`). The LU factors of the
 //! last [`LU_CACHE_ENTRIES`] (step length, switch states) pairs (within
 //! [`LU_CACHE_MAX_NNZ`] stored entries) are kept, so smooth sections, the step-doubling half
 //! steps and the ladder steps that recur in each switch state of a converter reuse them
@@ -1369,13 +1375,13 @@ impl Circuit {
         };
         record(&mut res, t, &sol, &on);
 
-        // Integration history and LTE data of the current segment (since the last event).
+        // Integration history and LTE data of the current segment (since the last event); a
+        // segment point is (length of the step to it in s, state), see `dd3`.
         let mut hist: Vec<History> = Vec::new();
         let mut seg: Vec<Vec<(f64, f64)>> = Vec::new();
         let mut d0: Vec<f64> = Vec::new();
         let restart = |sol: &Sol,
                        x: &[f64],
-                       t: f64,
                        hist: &mut Vec<History>,
                        seg: &mut Vec<Vec<(f64, f64)>>,
                        d0: &mut Vec<f64>| {
@@ -1388,20 +1394,24 @@ impl Circuit {
                     y: eng.y_of(sol, j),
                 })
                 .collect();
-            *seg = x.iter().map(|&v| vec![(t, v)]).collect();
+            *seg = x.iter().map(|&v| vec![(0.0, v)]).collect();
             *d0 = state_elements
                 .iter()
                 .map(|&j| eng.derivative(sol, j))
                 .collect();
         };
-        restart(&sol, &x, t, &mut hist, &mut seg, &mut d0);
+        restart(&sol, &x, &mut hist, &mut seg, &mut d0);
         let mut scale: Vec<f64> = x.iter().map(|v| v.abs()).collect();
 
         // Factors of the recent step lengths and switch states, also the step-doubling half
         // steps (module docs, "Factor reuse").
         let mut lu_cache = StepLuCache::default();
-        // Step length of the ladder h_max·2⁻ᵏ in use (s); steps cut at a breakpoint are shorter.
+        // Step length in use (s), on the ladder h_max·2^(−k/2); steps cut at a breakpoint are
+        // shorter.
         let mut h = opts.h_max;
+        // Start of the current interval between breakpoints (s) and the local clock τ since
+        // then (s): t = t_seg0 + τ, rounded once.
+        let (mut t_seg0, mut tau) = (t, 0.0);
         // Located diode event: (time, refinements so far).
         let mut pending: Option<(f64, usize)> = None;
         // The pending event is a step of the minimum length at a crossing that lies at the
@@ -1428,13 +1438,16 @@ impl Circuit {
             }
             let first = seg.first().is_none_or(|s| s.len() == 1);
             let h_step = h.min(opts.h_max);
-            let mut t1 = t + h_step;
-            // A step of the ladder has the length h exactly (t1 is t + h rounded to the time
-            // resolution, at most half an ulp of t off); only a step cut at a breakpoint takes
-            // the length to it. So the step lengths stay few and the LU factors are reused.
+            // A step has the length h exactly; its end time is counted on the local clock τ
+            // since the last breakpoint, t = t_seg0 + τ (module docs, "Factor reuse"). Only a
+            // step cut at a breakpoint takes the length to it, on the local clock.
+            let tau1 = tau + h_step;
+            let mut t1 = t_seg0 + tau1;
             let ht = if t1 >= bp - 0.01 * (t1 - t) {
                 t1 = bp;
-                bp - t
+                Some((bp - t_seg0) - tau)
+                    .filter(|&d| d > 0.0)
+                    .unwrap_or(bp - t)
             } else {
                 h_step
             };
@@ -1480,7 +1493,7 @@ impl Circuit {
                 let lte = if let Some(xh) = &x_half {
                     (xh[k] - x1[k]).abs() * 4.0 / 3.0
                 } else {
-                    ht.powi(3) / 12.0 * (6.0 * dd3(s, (t1, x1[k]), d0[k])).abs()
+                    ht.powi(3) / 12.0 * (6.0 * dd3(s, (ht, x1[k]), d0[k])).abs()
                 };
                 let sc = scale[k].max(x1[k].abs());
                 r = r.max(lte / (opts.abs_tol + opts.rel_tol * sc));
@@ -1567,7 +1580,7 @@ impl Circuit {
                         x = x_new;
                         push_events(&mut res, &eng, t, &before, &before_on, &sol, &on, opts);
                         record(&mut res, t, &sol, &on);
-                        restart(&sol, &x, t, &mut hist, &mut seg, &mut d0);
+                        restart(&sol, &x, &mut hist, &mut seg, &mut d0);
                         continue;
                     }
                     // The consistent solution at `t` keeps the state (the indicator is still
@@ -1628,7 +1641,7 @@ impl Circuit {
             res.steps_accepted += 1;
             for k in 0..ns {
                 let s = &mut seg[k];
-                s.push((t1, x1[k]));
+                s.push((ht, x1[k]));
                 if s.len() > 4 {
                     s.remove(1);
                 }
@@ -1645,6 +1658,11 @@ impl Circuit {
             h = h.max(ladder_floor(ht * fac, opts.h_max));
             zero_flips = 0;
             flipped_at_t.clear();
+            if t1 == bp {
+                (t_seg0, tau) = (t1, 0.0);
+            } else {
+                tau = tau1;
+            }
             t = t1;
             x = x1;
             sol = new;
@@ -1685,12 +1703,12 @@ impl Circuit {
                     x = x_new;
                     push_events(&mut res, &eng, t, &before, &before_on, &sol, &on, opts);
                     record(&mut res, t, &sol, &on);
-                    restart(&sol, &x, t, &mut hist, &mut seg, &mut d0);
+                    restart(&sol, &x, &mut hist, &mut seg, &mut d0);
                 } else if period_start {
                     // Same states: nothing to record, but restart from the settled solution
                     // (and the relaxed stiff-loop currents) like the start of a run.
                     x = x_new;
-                    restart(&sol, &x, t, &mut hist, &mut seg, &mut d0);
+                    restart(&sol, &x, &mut hist, &mut seg, &mut d0);
                 } else {
                     sol = before;
                 }
@@ -1870,18 +1888,37 @@ fn push_events(
 /// kept, the first one is the segment start) plus the candidate point `p`. With only three
 /// points (segment start, one step, candidate) the Hermite form f[t₀,t₀,t₁,t₂] uses the exact
 /// derivative `d0` at the segment start.
+///
+/// A point is (h, x): the length h (s) of the step that ended at it (0 for the segment start)
+/// and the state x. The points used are consecutive steps (the segment keeps its start and the
+/// last three points), so the node distances are sums of the step lengths the integration
+/// took, not differences of the rounded time points (which differ from a ladder step by up to
+/// half an ulp of t; divided by h³ that rounding would be noise in the LTE estimate).
 fn dd3(s: &[(f64, f64)], p: (f64, f64), d0: f64) -> f64 {
     let n = s.len() + 1;
-    let pt = |k: usize| if k + 1 == n { p } else { s[k] };
+    let raw = |k: usize| if k + 1 == n { p } else { s[k] };
+    // The last min(n, 4) points with local times from 0 by the summed step lengths.
+    let first = n.saturating_sub(4);
+    let mut u = 0.0;
+    let pt = |k: usize, u: &mut f64| {
+        let (h, x) = raw(k);
+        if k > first {
+            *u += h;
+        }
+        (*u, x)
+    };
+    let mut q = [(0.0, 0.0); 4];
+    for (i, k) in (first..n).enumerate() {
+        q[i] = pt(k, &mut u);
+    }
     if n >= 4 {
-        let q = [pt(n - 4), pt(n - 3), pt(n - 2), pt(n - 1)];
         let d1 = |a: (f64, f64), b: (f64, f64)| (b.1 - a.1) / (b.0 - a.0);
         let (a, b, c) = (d1(q[0], q[1]), d1(q[1], q[2]), d1(q[2], q[3]));
         let (ab, bc) = ((b - a) / (q[2].0 - q[0].0), (c - b) / (q[3].0 - q[1].0));
         (bc - ab) / (q[3].0 - q[0].0)
     } else {
         // n == 3: nodes t0, t0, t1, t2.
-        let pts = [pt(0), pt(1), pt(2)];
+        let pts = [q[0], q[1], q[2]];
         let (t0, t1, t2) = (pts[0].0, pts[1].0, pts[2].0);
         let f01 = (pts[1].1 - pts[0].1) / (t1 - t0);
         let f12 = (pts[2].1 - pts[1].1) / (t2 - t1);
@@ -2144,6 +2181,38 @@ mod tests {
         assert!((mean - want).abs() < 1e-4 * want, "{mean} A vs {want} A");
     }
 
+    /// With `t_break` = T every period of a run is the same function of its start state
+    /// (module docs, "Period restart"), also with steps of exact ladder length: the second
+    /// period of a two-period run equals a one-period run from the state at T. A sine-driven
+    /// RC with T = 10 ms and h_max = 1 µs takes 10 000 steps per period, where the rounding of
+    /// a global clock t + h (an ulp of 1e-2 s is 1.7e-18 s) would differ between the periods.
+    #[test]
+    fn second_period_repeats_the_period_map() {
+        let (f, r, cap) = (100.0, 1e3, 1e-6);
+        let mut c = Circuit::new();
+        let (s, o) = (c.add_node("s"), c.add_node("o"));
+        let src = Waveform::Sine {
+            offset: 0.0,
+            amplitude: 10.0,
+            f,
+            phase: 0.3,
+        };
+        c.voltage_source("V", s, NodeId::GROUND, src)
+            .resistor("R", s, o, r)
+            .capacitor("C", o, NodeId::GROUND, cap, 0.0);
+        let t = 1.0 / f;
+        let mut opts = SwitchingOptions::new(2.0 * t, 1e-6);
+        opts.t_break = t;
+        let two = c.switching_transient(&opts, Some(&[1.0])).unwrap();
+        let k = two.times.partition_point(|&s| s < t);
+        let v = two.voltage(o);
+        let one = c
+            .switching_transient(&SwitchingOptions { t_stop: t, ..opts }, Some(&[v[k]]))
+            .unwrap();
+        let d = (one.final_state[0] - two.final_state[0]).abs();
+        assert!(d <= 1e-13 * v[k].abs().max(1.0), "{d:e} V");
+    }
+
     #[test]
     fn lu_cache_keeps_the_most_recently_used_factors() {
         let lu = |v: f64| Lu::factor_dense(vec![v], 1).unwrap();
@@ -2185,10 +2254,20 @@ mod tests {
 
     #[test]
     fn dd3_of_cubic() {
-        // x = t³: third divided difference 1 on any nodes; Hermite with x'(0) = 0 too.
+        // x = t³: third divided difference 1 on any nodes; Hermite with x'(0) = 0 too. Points
+        // are (step length, value): nodes 0, 0.5, 1.2 (and 2.0).
         let f = |t: f64| t * t * t;
-        let s = [(0.0, 0.0), (0.5, f(0.5)), (1.2, f(1.2))];
-        assert!((dd3(&s, (2.0, f(2.0)), 0.0) - 1.0).abs() < 1e-12);
-        assert!((dd3(&s[..2], (1.2, f(1.2)), 0.0) - 1.0).abs() < 1e-12);
+        let s = [(0.0, 0.0), (0.5, f(0.5)), (0.7, f(1.2))];
+        assert!((dd3(&s, (0.8, f(2.0)), 0.0) - 1.0).abs() < 1e-12);
+        assert!((dd3(&s[..2], (0.7, f(1.2)), 0.0) - 1.0).abs() < 1e-12);
+        // Only the last four points count: a far segment start changes nothing.
+        let far = [
+            (0.0, f(-50.0)),
+            (50.0, f(0.0)),
+            (0.5, f(0.5)),
+            (0.7, f(1.2)),
+        ];
+        let near = [(0.0, f(0.0)), (0.5, f(0.5)), (0.7, f(1.2))];
+        assert!((dd3(&far, (0.8, f(2.0)), 0.0) - dd3(&near, (0.8, f(2.0)), 0.0)).abs() < 1e-12);
     }
 }
