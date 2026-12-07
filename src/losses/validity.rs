@@ -92,6 +92,11 @@ pub enum LossWarning {
     /// neither the current waveform nor the core loss of the linear model is valid. See
     /// [`dc_bias_warnings`].
     FluxDensityAboveSaturation { b_max: f64, b_sat: f64 },
+    /// The junction temperature `t_j` in °C of a semiconductor exceeds the maximum junction
+    /// temperature `t_j_max` in °C of its datasheet (since v2.7.0): the device is operated
+    /// outside its ratings (destruction or drastically shortened life), and the loss models,
+    /// fitted at or below `t_j_max`, are extrapolated. See [`junction_temperature_warning`].
+    JunctionTemperatureAboveMaximum { t_j: f64, t_j_max: f64 },
 }
 
 /// Ratio `|B_dc| / (ΔB/2)` (dimensionless) above which [`dc_bias_warnings`] reports
@@ -156,6 +161,51 @@ pub fn dc_bias_warnings(b_dc: f64, delta_b: f64, b_sat: Option<f64>) -> Result<V
         }
     }
     Ok(out)
+}
+
+/// Saturation warning of a magnetic core with peak flux density `b_max` in T (the largest
+/// |B(t)| over the period; finite, ≥ 0) and saturation flux density `b_sat` in T (finite, > 0)
+/// at the core temperature: [`LossWarning::FluxDensityAboveSaturation`] when `b_max > b_sat`
+/// (strictly; `b_max = b_sat` is still on the curve), `None` otherwise.
+///
+/// For a linear inductor `B(t) = L·i(t)/(N·A_e)` (flux linkage λ = L·i = N·A_e·B), so
+/// `b_max = L·max|i|/(N·A_e)`. [`dc_bias_warnings`] uses the same comparison with
+/// `b_max = |B_dc| + ΔB/2`, which equals the peak for waveforms symmetric about their mean.
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for a non-finite or negative `b_max`, or an invalid `b_sat`.
+pub fn saturation_warning(b_max: f64, b_sat: f64) -> Result<Option<LossWarning>> {
+    check_non_negative("peak flux density b_max (T)", b_max)?;
+    check_finite("saturation flux density b_sat (T)", b_sat)?;
+    if b_sat <= 0.0 {
+        return Err(Error::InvalidParameter(format!(
+            "saturation flux density b_sat = {b_sat} T must be > 0"
+        )));
+    }
+    Ok((b_max > b_sat).then_some(LossWarning::FluxDensityAboveSaturation { b_max, b_sat }))
+}
+
+/// Warning for a junction temperature `t_j` in °C (finite) above the maximum junction
+/// temperature `t_j_max` in °C (finite, > −273.15) of the device's datasheet:
+/// [`LossWarning::JunctionTemperatureAboveMaximum`] when `t_j > t_j_max` (strictly; operation
+/// at the rating is allowed by the datasheet), `None` otherwise.
+///
+/// The limit is the datasheet's absolute maximum rating (e.g. T_j,max / T_vj,op,max), not a
+/// derated design limit; a design margin is the user's choice.
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for a non-finite `t_j` or an invalid `t_j_max`.
+pub fn junction_temperature_warning(t_j: f64, t_j_max: f64) -> Result<Option<LossWarning>> {
+    check_finite("junction temperature t_j (°C)", t_j)?;
+    check_finite("maximum junction temperature t_j_max (°C)", t_j_max)?;
+    if t_j_max <= -273.15 {
+        return Err(Error::InvalidParameter(format!(
+            "maximum junction temperature t_j_max = {t_j_max} °C must be > -273.15 °C"
+        )));
+    }
+    Ok((t_j > t_j_max).then_some(LossWarning::JunctionTemperatureAboveMaximum { t_j, t_j_max }))
 }
 
 impl SteinmetzFitRange {
@@ -433,6 +483,39 @@ impl LossTotal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saturation_warning_is_strict_and_checks_inputs() {
+        assert_eq!(saturation_warning(0.39, 0.39).unwrap(), None);
+        assert_eq!(
+            saturation_warning(0.4, 0.39).unwrap(),
+            Some(LossWarning::FluxDensityAboveSaturation {
+                b_max: 0.4,
+                b_sat: 0.39
+            })
+        );
+        assert_eq!(saturation_warning(0.0, 0.3).unwrap(), None);
+        assert!(saturation_warning(-0.1, 0.3).is_err());
+        assert!(saturation_warning(f64::NAN, 0.3).is_err());
+        assert!(saturation_warning(0.1, 0.0).is_err());
+        assert!(saturation_warning(0.1, f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn junction_temperature_warning_is_strict_and_checks_inputs() {
+        assert_eq!(junction_temperature_warning(175.0, 175.0).unwrap(), None);
+        assert_eq!(junction_temperature_warning(-40.0, 150.0).unwrap(), None);
+        assert_eq!(
+            junction_temperature_warning(8098.0, 175.0).unwrap(),
+            Some(LossWarning::JunctionTemperatureAboveMaximum {
+                t_j: 8098.0,
+                t_j_max: 175.0
+            })
+        );
+        assert!(junction_temperature_warning(f64::NAN, 150.0).is_err());
+        assert!(junction_temperature_warning(100.0, f64::INFINITY).is_err());
+        assert!(junction_temperature_warning(100.0, -300.0).is_err());
+    }
 
     #[test]
     fn fit_range_bounds_inclusive() {

@@ -189,6 +189,11 @@ pub struct InductorWaveformLosses {
     pub f_0: f64,
     /// Peak flux density B̂ = (B_max − B_min)/2 in T (AC part; DC bias not modelled).
     pub b_peak: f64,
+    /// Largest flux density magnitude max|B(t)| = L·max|i(t)|/(N·A_e) in T over the period
+    /// (DC part included), for the saturation check ([`super::saturation_warning`] against
+    /// B_sat at the core temperature). Since v2.7.0.
+    #[serde(default)]
+    pub b_max: f64,
     /// RMS inductor current in A (exact for the piecewise-linear waveform).
     pub i_rms: f64,
     /// Fit-range warnings (only with a fit range), then the DC-bias warning
@@ -324,6 +329,7 @@ impl InductorParams {
             spectrum,
             p_core,
             b_peak,
+            b_abs_max: b_max.abs().max(b_min.abs()),
             dc_bias,
             period,
             t_corners,
@@ -337,6 +343,8 @@ struct PreparedWaveform {
     spectrum: CurrentSpectrum,
     p_core: f64,
     b_peak: f64,
+    /// max|B(t)| over the corners in T.
+    b_abs_max: f64,
     /// DC-bias warning of the waveform (empty or one [`LossWarning::DcBiasNotModelled`]).
     dc_bias: Vec<LossWarning>,
     /// Period in s and flux corners (times in s, flux densities in T, closing point dropped)
@@ -371,6 +379,7 @@ impl PreparedWaveform {
             },
             f_0,
             b_peak: self.b_peak,
+            b_max: self.b_abs_max,
             i_rms: self.spectrum.i_rms_total(),
             warnings,
         })
@@ -441,6 +450,8 @@ mod tests {
         let [LossWarning::DcBiasNotModelled { b_dc, delta_b }] = r.warnings[..] else {
             panic!("{:?}", r.warnings)
         };
+        // Peak |B| = 0.0225 T/A · 22 A = 0.495 T (= B_dc + ΔB/2 for the symmetric triangle).
+        assert!((r.b_max - 0.495).abs() < 1e-12, "{}", r.b_max);
         assert!((b_dc - 0.45).abs() < 1e-12, "{b_dc}");
         assert!((delta_b - 0.09).abs() < 1e-12, "{delta_b}");
         // Zero-mean triangle −2 → 2 A: B_dc = 0 → no warning.
@@ -448,6 +459,21 @@ mod tests {
             .losses_from_current_waveform(l, &t, &[-2.0, 2.0, -2.0], 25.0, 8, None)
             .unwrap();
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        // Peak |B| = L·max|i|/(N·A_e) = 0.0225 T/A · 2 A = 0.045 T.
+        assert!((r.b_max - 0.045).abs() < 1e-15, "{}", r.b_max);
+        // DCM-like waveform 0 → 22 A → 0 → 0: peak 0.0225 T/A · 22 A = 0.495 T, which a
+        // mean-plus-half-swing estimate (|B_dc| + ΔB/2 = 0.1375 + 0.2475 T) underestimates.
+        let r = ind
+            .losses_from_current_waveform(
+                l,
+                &[0.0, 1.25e-6, 2.5e-6, 5e-6],
+                &[0.0, 22.0, 0.0, 0.0],
+                25.0,
+                8,
+                None,
+            )
+            .unwrap();
+        assert!((r.b_max - 0.495).abs() < 1e-12, "{}", r.b_max);
         // InductorParams::dc_flux_density closed form and errors.
         assert!((ind.dc_flux_density(l, -20.0).unwrap() + 0.45).abs() < 1e-12);
         assert!(ind.dc_flux_density(0.0, 1.0).is_err());
