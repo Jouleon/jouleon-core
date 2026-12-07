@@ -334,8 +334,8 @@ fn check_bsat_table(b_sat: &[BsatPoint]) -> Result<()> {
 }
 
 /// Saturation flux density in T of the table `b_sat` (B_sat(T) points, T in °C ascending,
-/// B_sat in T > 0; at least one point) at the core temperature `t` in °C (finite,
-/// > −273.15): linear interpolation between the points, the end value held outside the
+/// B_sat in T > 0; at least one point) at the core temperature `t` in °C (finite, above
+/// −273.15): linear interpolation between the points, the end value held outside the
 /// table (not conservative above the table for ferrites, whose B_sat keeps falling with T).
 /// Used by [`DesignMaterial::b_sat_at`] and for the saturation warning of the loss model
 /// ([`super::saturation_warning`]).
