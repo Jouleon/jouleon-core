@@ -14,8 +14,10 @@
 //!
 //! **Assembly is separated from solving.** Each element stamps itself (`stamp_dc`,
 //! `stamp_transient(h, method)` for the matrix, `stamp_rhs` for the right-hand side) into an
-//! `MnaSystem`; a dense LU with partial pivoting solves it and its factors are reused for every
-//! step while h, the method and the topology are unchanged.
+//! `MnaSystem` with a sparse matrix; an LU solves it (dense with partial pivoting below 8
+//! unknowns, otherwise a KLU-style sparse LU whose fill-reducing ordering is computed once per
+//! sparsity pattern, `lu` and `sparse` modules) and its factors are reused for every step
+//! while h, the method and the topology are unchanged.
 //!
 //! - [`Circuit::transient_coupled`]: the fixed-step transient with external n-port devices
 //!   given as per-step Thevenin companions ([`CompanionDevice`], e.g. a field region of
@@ -53,13 +55,16 @@ mod analysis;
 pub mod coupled;
 pub mod electro_thermal;
 pub mod losses;
-mod lu;
+pub(crate) mod lu;
 mod shooting;
+pub(crate) mod sparse;
 mod stamp;
 mod switching;
 pub mod templates;
 pub mod transformer;
 pub mod waveform;
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -597,14 +602,17 @@ impl Circuit {
     /// parameters. Errors are [`Error::InvalidParameter`] naming the parameter and its range.
     pub fn validate(&self) -> Result<()> {
         let invalid = |m: String| Err(Error::InvalidParameter(m));
+        // Names seen so far (a set: the check is O(n log n), not quadratic, in the circuit size).
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
         for (k, n) in self.nodes.iter().enumerate() {
-            if n.is_empty() || self.nodes[..k].contains(n) {
+            if n.is_empty() || !seen.insert(n) {
                 return invalid(format!("nodes[{k}] must be a non-empty, unique name"));
             }
         }
+        seen.clear();
         for (k, e) in self.elements.iter().enumerate() {
             let name = &e.name;
-            if name.is_empty() || self.elements[..k].iter().any(|o| &o.name == name) {
+            if name.is_empty() || !seen.insert(name) {
                 return invalid(format!("elements[{k}].name must be non-empty and unique"));
             }
             for n in [e.a, e.b] {

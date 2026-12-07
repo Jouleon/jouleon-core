@@ -162,10 +162,10 @@ pub struct CoupledTransientResult {
     pub newton_iterations: usize,
 }
 
-/// Adds `v` at (r, c) of the dense MNA matrix (ground rows/columns are skipped).
+/// Adds `v` at (r, c) of the MNA matrix (ground rows/columns are skipped).
 fn add(sys: &mut MnaSystem, r: Option<usize>, c: Option<usize>, v: f64) {
     if let (Some(r), Some(c)) = (r, c) {
-        sys.a[r * sys.dim + c] += v;
+        sys.a.add(r, c, v);
     }
 }
 
@@ -269,10 +269,10 @@ impl Circuit {
             for (p, &(a, b)) in d.ports.iter().enumerate() {
                 let k = sys0.branch_row(nb0 + off + p);
                 stamp_kcl(&mut sys0, k, a, b);
-                sys0.a[k * sys0.dim + k] = 1.0;
+                sys0.a.set(k, k, 1.0);
             }
         }
-        let x0 = Lu::factor(sys0.a.clone(), sys0.dim)?.solve(&sys0.b)?;
+        let x0 = Lu::factor(&mut sys0.a)?.solve(&sys0.b)?;
         let mut hist: Vec<History> = self
             .elements
             .iter()
@@ -342,7 +342,7 @@ impl Circuit {
         let ports: Vec<Vec<(NodeId, NodeId)>> = devices.iter().map(|d| d.ports.clone()).collect();
         // Stamps the circuit elements and the device ports with the companions `r_eq`.
         let stamp_matrix = |sys: &mut MnaSystem, method: StepMethod, r_eq: &[Vec<f64>]| {
-            sys.a.iter_mut().for_each(|v| *v = 0.0);
+            sys.a.clear_values();
             for (e, br) in self.elements.iter().zip(&map) {
                 e.stamp_transient(sys, *br, opts.h, method);
             }
@@ -379,7 +379,7 @@ impl Circuit {
             let x = if !nonlinear {
                 if lu.as_ref().map(|(m, _)| *m) != Some(method) {
                     stamp_matrix(&mut sys, method, &r_eq);
-                    lu = Some((method, Lu::factor(sys.a.clone(), sys.dim)?));
+                    lu = Some((method, Lu::factor(&mut sys.a)?));
                     res.factorizations += 1;
                 }
                 for (d, off) in devices.iter_mut().zip(&port_offset) {
@@ -430,7 +430,7 @@ impl Circuit {
                         });
                     }
                     stamp_matrix(&mut sys, method, &lin_r);
-                    let x = Lu::factor(sys.a.clone(), sys.dim)?.solve(&sys.b)?;
+                    let x = Lu::factor(&mut sys.a)?.solve(&sys.b)?;
                     res.factorizations += 1;
                     solves += 1;
                     newton_iterations += 1;

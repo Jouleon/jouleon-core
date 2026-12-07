@@ -2,6 +2,7 @@
 //!
 //! Stamps follow Ho, Ruehli, Brennan (1975) and Vlach & Singhal, 2nd ed., ch. 13.
 
+use super::sparse::SparseMatrix;
 use super::{Element, ElementKind, NodeId};
 
 /// Integration rule of one transient step.
@@ -57,13 +58,12 @@ pub(crate) fn beta(method: StepMethod, k: f64, h: f64, s: &History) -> f64 {
     }
 }
 
-/// Dense MNA system A·x = b: rows/columns 0..n_nodes are node voltages of `NodeId(1..)`,
-/// then branch currents.
+/// MNA system A·x = b with a sparse matrix: rows/columns 0..n_nodes are node voltages of
+/// `NodeId(1..)`, then branch currents.
 #[derive(Debug, Clone)]
 pub(crate) struct MnaSystem {
     pub n_nodes: usize,
-    pub dim: usize,
-    pub a: Vec<f64>,
+    pub a: SparseMatrix,
     pub b: Vec<f64>,
 }
 
@@ -76,15 +76,14 @@ impl MnaSystem {
         let dim = n_nodes + n_branches;
         Self {
             n_nodes,
-            dim,
-            a: vec![0.0; dim * dim],
+            a: SparseMatrix::new(dim),
             b: vec![0.0; dim],
         }
     }
 
     fn add_a(&mut self, r: Option<usize>, c: Option<usize>, v: f64) {
         if let (Some(r), Some(c)) = (r, c) {
-            self.a[r * self.dim + c] += v;
+            self.a.add(r, c, v);
         }
     }
 
@@ -130,14 +129,14 @@ impl MnaSystem {
     pub(crate) fn resistive_branch(&mut self, br: usize, a: NodeId, b: NodeId, r: f64) {
         self.branch(br, a, b);
         let k = self.n_nodes + br;
-        self.a[k * self.dim + k] -= r;
+        self.a.add(k, k, -r);
     }
 
     /// Branch `br` (current a → b) fixed to i = `i` (A): a current source with a branch row.
     pub(crate) fn fixed_current(&mut self, br: usize, a: NodeId, b: NodeId, i: f64) {
         let k = self.n_nodes + br;
         self.branch_kcl(br, a, b);
-        self.a[k * self.dim + k] = 1.0;
+        self.a.set(k, k, 1.0);
         self.b[k] = i;
     }
 
@@ -152,7 +151,7 @@ impl MnaSystem {
     /// Adds `v` to the matrix entry (row of branch `row_br`, column of branch `col_br`).
     pub(crate) fn add_branch_entry(&mut self, row_br: usize, col_br: usize, v: f64) {
         let (r, c) = (self.n_nodes + row_br, self.n_nodes + col_br);
-        self.a[r * self.dim + c] += v;
+        self.a.add(r, c, v);
     }
 
     /// Adds v to the right-hand side of branch row `br` (V or A).
@@ -190,7 +189,7 @@ impl Element {
                     // Branch row: i = i0.
                     let k = sys.branch_row(br);
                     sys.branch_kcl(br, a, b);
-                    sys.a[k * sys.dim + k] = 1.0;
+                    sys.a.set(k, k, 1.0);
                     sys.b[k] = *i0;
                 } else {
                     sys.branch(br, a, b); // short: v_a − v_b = 0
@@ -230,7 +229,7 @@ impl Element {
                 // v_a − v_b − alpha·i = −beta
                 sys.branch(br, a, b);
                 let k = sys.branch_row(br);
-                sys.a[k * sys.dim + k] -= alpha(method, *l, h);
+                sys.a.add(k, k, -alpha(method, *l, h));
             }
             (ElementKind::VoltageSource(_), Some(br)) => sys.branch(br, a, b),
             // v_a − v_b − R·i − Σ_j α(L_kj)·i_j = −β: the inductance terms are stamped per
@@ -347,7 +346,7 @@ impl Element {
             (ElementKind::Capacitor { .. }, Some(br)) => {
                 let k = sys.branch_row(br);
                 sys.branch_kcl(br, a, b);
-                sys.a[k * sys.dim + k] = 1.0;
+                sys.a.set(k, k, 1.0);
             }
             (ElementKind::Inductor { .. }, Some(br)) => sys.branch(br, a, b),
             (ElementKind::Transformer { .. } | ElementKind::Winding { .. }, Some(br)) => {

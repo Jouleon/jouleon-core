@@ -73,6 +73,39 @@ fn floating_node_is_singular() {
     assert_eq!(c.dc_operating_point().unwrap_err(), Error::SingularMatrix);
 }
 
+/// Same checks on a circuit large enough for the sparse LU (K1, #248; the dense LU serves
+/// fewer than 8 unknowns): a chain of 40 series resistors of 50 Ω from a 1 V source, with a
+/// floating pair of nodes joined by a resistor and reached only through a capacitor. Then the
+/// chain end grounded through R_g = 10 MΩ and the pair through 1 kΩ, which must be regular:
+/// the far end is at V·R_g/(R_g + 40·50 Ω) by the divider rule, the pair at 0 V.
+#[test]
+fn floating_node_is_singular_in_a_large_circuit() {
+    let build = |grounded: bool| {
+        let mut c = Circuit::new();
+        let nodes: Vec<NodeId> = (0..=40).map(|k| c.add_node(&format!("n{k}"))).collect();
+        c.voltage_source("V1", nodes[0], GND, dc(1.0));
+        for k in 1..=40 {
+            c.resistor(&format!("R{k}"), nodes[k - 1], nodes[k], 50.0);
+        }
+        let (f1, f2) = (c.add_node("f1"), c.add_node("f2"));
+        c.capacitor("C1", nodes[40], f1, 1e-6, 0.0)
+            .resistor("Rf", f1, f2, 1e3);
+        if grounded {
+            c.resistor("Rg", nodes[40], GND, 10e6)
+                .resistor("Rg2", f2, GND, 1e3);
+        }
+        (c, nodes[40], f1)
+    };
+    let (c, _, _) = build(false);
+    // No DC path to ground at all except through the source: n0…n40 are fixed by V1, but f1
+    // and f2 float.
+    assert_eq!(c.dc_operating_point().unwrap_err(), Error::SingularMatrix);
+    let (c, end, f1) = build(true);
+    let op = c.dc_operating_point().unwrap();
+    assert_close(op.voltage(end), 10e6 / (10e6 + 40.0 * 50.0), 1e-12, 0.0);
+    assert_close(op.voltage(f1), 0.0, 0.0, 1e-15);
+}
+
 #[test]
 fn voltage_source_loop_and_inductor_loop_are_singular() {
     let mut c = Circuit::new();

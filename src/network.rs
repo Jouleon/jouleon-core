@@ -6,10 +6,14 @@
 //! The same solver is used for electrical circuits (G in S, I in A, potential in V) and for
 //! thermal networks (G = 1/R_th in W/K, I = power in W, potential = temperature rise in K).
 //!
-//! Phase 0 uses dense Gaussian elimination with partial pivoting, which is enough for small
-//! networks. It will be replaced by sparse LU (`faer`) and extended to full MNA with voltage
-//! sources and transient integration in phase 4.
+//! [`Network::solve`] assembles `G` as a sparse matrix and factorises it with the LU of the
+//! circuit solver (dense below a few nodes, sparse left-looking LU with a fill-reducing
+//! ordering above, both equilibrated; see `circuit::lu` and `circuit::sparse`), so large
+//! thermal networks cost O(nnz) per solve instead of O(n³). [`solve_dense`] stays as the
+//! independent dense reference.
 
+use crate::circuit::lu::Lu;
+use crate::circuit::sparse::SparseMatrix;
 use crate::{Error, Result};
 
 /// A node index. `None` is the reference node (ground / ambient).
@@ -89,18 +93,18 @@ impl Network {
                 )));
             }
         }
-        let mut g = vec![vec![0.0; n]; n];
+        let mut g = SparseMatrix::new(n);
         let mut rhs = vec![0.0; n];
         for &(a, b, cond) in &self.conductances {
             if let Some(a) = a {
-                g[a][a] += cond;
+                g.add(a, a, cond);
             }
             if let Some(b) = b {
-                g[b][b] += cond;
+                g.add(b, b, cond);
             }
             if let (Some(a), Some(b)) = (a, b) {
-                g[a][b] -= cond;
-                g[b][a] -= cond;
+                g.add(a, b, -cond);
+                g.add(b, a, -cond);
             }
         }
         for &(node, i) in &self.sources {
@@ -108,11 +112,20 @@ impl Network {
                 rhs[node] += i;
             }
         }
-        solve_dense(g, rhs)
+        // A non-finite solution means a numerically singular G (documented above).
+        Lu::factor(&mut g)
+            .and_then(|lu| lu.solve(&rhs))
+            .map_err(|e| match e {
+                Error::NonFinite(_) => Error::SingularMatrix,
+                e => e,
+            })
     }
 }
 
 /// Solves a dense linear system with Gaussian elimination and partial pivoting.
+///
+/// [`Network::solve`] no longer uses it (sparse LU); it is kept as a small independent dense
+/// solver and as the reference of the property tests.
 ///
 /// `a` must be square with `b.len()` rows and columns, otherwise [`Error::InvalidParameter`].
 /// A (numerically) singular matrix or a non-finite solution gives [`Error::SingularMatrix`].

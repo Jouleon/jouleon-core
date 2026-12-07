@@ -456,7 +456,7 @@ fn shooting(
             }
         }
         let rhs: Vec<f64> = phi.iter().zip(&x).map(|(p, x)| x - p).collect();
-        let dx = Lu::factor(a, n)?.solve(&rhs)?;
+        let dx = Lu::factor_dense(a, n)?.solve(&rhs)?;
         if dx.iter().any(|v| !v.is_finite()) {
             return Err(Error::NonFinite("Newton shooting step".into()));
         }
