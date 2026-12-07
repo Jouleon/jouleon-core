@@ -444,10 +444,11 @@ fn min_max_columns(
             push(i_min, i_max);
             (col, i_min, i_max) = (c, i, i);
         } else {
-            if y[i] < y[i_min] {
+            // A NaN sample (gap of a computed signal) yields to any finite one.
+            if y[i] < y[i_min] || (y[i_min].is_nan() && !y[i].is_nan()) {
                 i_min = i;
             }
-            if y[i] > y[i_max] {
+            if y[i] > y[i_max] || (y[i_max].is_nan() && !y[i].is_nan()) {
                 i_max = i;
             }
         }
