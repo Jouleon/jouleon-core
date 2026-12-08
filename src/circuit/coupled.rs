@@ -121,7 +121,7 @@ pub struct Linearization {
 
 /// Maximum Newton solves per step of [`Circuit::transient_coupled`] with non-linear devices
 /// (count).
-pub const MAX_NEWTON_ITERATIONS: usize = 50;
+pub const MAX_NEWTON_ITERATIONS: usize = 200;
 
 /// A [`CompanionDevice`] bound to circuit nodes for [`Circuit::transient_coupled`].
 pub struct CoupledDevice<'a> {
