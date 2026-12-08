@@ -96,8 +96,17 @@ fn flyback_template_windings() {
         0.0,
     );
     assert_eq!(w1.i0, 0.0);
-    let i_v = op.waveforms().unwrap().i_valley;
-    assert_close(w2.i0, 2.0 * i_v, 1e-15, 0.0);
+    // v2.11.0: the secondary starts with the magnetizing current at the switch turn-on,
+    // I_on = I_min + n·V_out·t_c/L_m (exact CCM model with turn-on commutation; it was I_v
+    // when the commutation was neglected).
+    let w = op.waveforms().unwrap();
+    assert_close(
+        w.i_m_turn_on,
+        w.i_valley + 24.0 * w.t_commutation / 100e-6,
+        1e-12,
+        0.0,
+    );
+    assert_close(w2.i0, 2.0 * w.i_m_turn_on, 1e-15, 0.0);
     let [_, w2] = FlybackTemplate::windings(&flyback(2.0, 0.0)).unwrap();
     assert_close(w2.i0, 2.0 * 0.7, 1e-12, 0.0);
     let gate = FlybackTemplate::gate(&op).unwrap();
@@ -186,19 +195,46 @@ fn flyback_mode_boundary() {
     assert_close(below.i_peak, 1.6, 1e-3, 0.0);
 }
 
-/// Leakage: D = n·V_out/(k·V_in + n·V_out) with k = L_m/(L_m + L_lk) = 100/101;
-/// I_pk = I_m + ΔI/2 with ΔI = V_in·D·T/(L_m + L_lk); clamp power
-/// ½·L_lk·I_pk²·V_cl/(V_cl − n·V_out)·f_sw (issue #237); switch blocks V_in + V_cl.
+/// I_mid of the exact CCM model with leakage (module docs of `topology::flyback`, v2.11.0),
+/// written out here from the four linear intervals of the ideal circuit: charge balance
+/// I_out/n = I_mid·(1 − D_eff) − a_r·I_pk² − a_c·I_min², I_pk,min = I_mid ± ΔI/2,
+/// a_r = L_lk/(2T·(V_cl − V_r)), a_c = L_lk/(2T·(V_in + V_r)); smaller root of the
+/// quadratic. Returns (D_eff, ΔI, I_mid) for `flyback(i_out, l_lk)` (V_r = 24 V, T = 10 µs).
+fn ccm_exact(i_out: f64, l_lk: f64) -> (f64, f64, f64) {
+    let (t, v_r, l_m) = (1e-5, 24.0, 100e-6);
+    let k = l_m / (l_m + l_lk);
+    let d_eff = v_r / (k * 48.0 + v_r);
+    let d_i = 48.0 * d_eff * t / (l_m + l_lk);
+    let a_r = l_lk / (2.0 * t * (60.0 - v_r));
+    let a_c = l_lk / (2.0 * t * (48.0 + v_r));
+    let qa = a_r + a_c;
+    let qb = (1.0 - d_eff) - (a_r - a_c) * d_i;
+    let qc = i_out / 2.0 + qa * d_i * d_i / 4.0;
+    let i_mid = (qb - (qb * qb - 4.0 * qa * qc).sqrt()) / (2.0 * qa);
+    (d_eff, d_i, i_mid)
+}
+
+/// Leakage: D_eff = n·V_out/(k·V_in + n·V_out) with k = L_m/(L_m + L_lk) = 100/101;
+/// I_pk = I_mid + ΔI/2 with ΔI = V_in·D_eff·T/(L_m + L_lk) and I_mid from the exact charge
+/// balance ([`ccm_exact`]); clamp power ½·L_lk·I_pk²·V_cl/(V_cl − n·V_out)·f_sw (issue #237);
+/// switch blocks V_in + V_cl. The gate duty adds the turn-on commutation,
+/// D = D_eff + L_lk·I_min/((V_in + n·V_out)·T).
+///
+/// Constants changed in v2.11.0 (issue #246): I_mid was I_out/(n·(1 − D)), which neglected
+/// the charge that the leakage reset and the turn-on commutation take from the secondary, and
+/// D was D_eff. The tolerance is unchanged.
 #[test]
 fn flyback_clamp_loss_closed_form() {
     let w = flyback(2.0, 1e-6).waveforms().unwrap();
-    let k = 100.0 / 101.0;
-    let d = 24.0 / (k * 48.0 + 24.0);
-    let i_m = 2.0 / (2.0 * (1.0 - d));
-    let d_i = 48.0 * d * 1e-5 / 101e-6;
-    let i_pk = i_m + 0.5 * d_i;
-    assert_close(w.duty, d, 1e-12, 0.0);
+    let (d_eff, d_i, i_mid) = ccm_exact(2.0, 1e-6);
+    let i_pk = i_mid + 0.5 * d_i;
+    let i_min = i_mid - 0.5 * d_i;
+    let t_c = 1e-6 * i_min / 72.0;
+    assert_close(w.duty_eff, d_eff, 1e-12, 0.0);
+    assert_close(w.duty, d_eff + t_c / 1e-5, 1e-12, 0.0);
+    assert_close(w.t_commutation, t_c, 1e-12, 0.0);
     assert_close(w.i_peak, i_pk, 1e-12, 0.0);
+    assert_close(w.i_valley, i_min, 1e-12, 0.0);
     assert_close(
         w.p_clamp,
         0.5 * 1e-6 * i_pk * i_pk * 60.0 / (60.0 - 24.0) * 100e3,
@@ -759,10 +795,11 @@ fn flyback_transition_currents() {
         (w.i_switch_on, w.i_rectifier_on, w.i_rectifier_off),
         (0.0, 0.0, 0.0)
     );
-    // I_pk of `flyback_clamp_loss_closed_form`; t_r = L_lk·I_pk/(V_cl − n·V_out).
-    let k = 100.0 / 101.0;
-    let d = 24.0 / (k * 48.0 + 24.0);
-    let i_pk = 2.0 / (2.0 * (1.0 - d)) + 0.5 * 48.0 * d * 1e-5 / 101e-6;
+    // I_pk of `flyback_clamp_loss_closed_form` (exact CCM model since v2.11.0, the constant
+    // changed from I_out/(n·(1 − D)) + ΔI/2 with the issue #246 fix); t_r = L_lk·I_pk/(V_cl −
+    // n·V_out).
+    let (_, d_i, i_mid) = ccm_exact(2.0, 1e-6);
+    let i_pk = i_mid + 0.5 * d_i;
     assert_close(w.i_switch_off, i_pk, 1e-12, 0.0);
     assert_close(w.t_reset, 1e-6 * i_pk / 36.0, 1e-12, 0.0);
 
@@ -897,4 +934,124 @@ fn push_pull_recommended_options_converge() {
     assert_eq!((o.ss_tol, o.loss_tol), (1e-7, 1e-4));
     assert_eq!(o.h_max, 1e-7);
     assert!(simulate_periodic(&t, &JunctionTemperature::Fixed(25.0), &o).is_ok());
+}
+
+/// Reference case `tests/reference/topology/flyback-ccm-clamp-reset` (v2.11.0, issue #246):
+/// flyback 48 V → 12 V, 4 A, n = 2, L_m = 100 µH, L_lk = 1 µH, V_cl = 60 V, 100 kHz in CCM,
+/// exact for the ideal circuit (module docs of `topology::flyback`, intervals A–D). Hand
+/// numbers (closed form evaluated in double precision by a separate script, see the case
+/// README; 12 significant digits in the assertions, the rounded values here):
+/// D_eff = 24/(48·100/101 + 24) = 0.335548173, ΔI = 48·D_eff·10 µs/101 µH = 1.594684385 A,
+/// a_r = 1 µH/(2·10 µs·36 V), a_c = 1 µH/(2·10 µs·72 V), I_mid = 3.046164192 A (smaller root),
+/// I_min = 2.248821999 A, I_pk = 3.843506384 A, t_r = L_lk·I_pk/36 V = 106.7641 ns,
+/// t_c = L_lk·I_min/72 V = 31.2336 ns, D = D_eff + t_c/T = 0.338671537,
+/// I_on = I_min + 24·t_c/L_m = 2.256318072 A, P_clamp = 1.231045111 W,
+/// I_sw,avg = 1.025646773 A, P_in = 48·I_sw,avg = 49.231045111 W = P_out + P_clamp,
+/// I_sw,rms = 1.786047153 A, I_rec,rms = 4.976341109 A. The old model (reset and commutation
+/// neglected) gave I_pk = 3.807342 A and P_clamp = 1.207988 W.
+///
+/// The switch and rectifier currents are also integrated over the period from the
+/// piecewise-linear waveform of the four intervals (independent of the closed-form RMS
+/// expressions of the code): the rectifier mean must be I_out (charge balance) and the
+/// switch mean times V_in must be P_out + P_clamp (energy balance).
+#[test]
+fn flyback_ccm_clamp_reset_reference() {
+    let op = flyback(4.0, 1e-6);
+    let w = op.waveforms().unwrap();
+    assert_eq!(w.mode, FlybackMode::Continuous);
+    assert_close(w.duty_eff, 0.335_548_172_757, 1e-9, 0.0);
+    assert_close(w.duty, 0.338_671_536_645, 1e-9, 0.0);
+    assert_close(w.i_valley, 2.248_821_998_95, 1e-9, 0.0);
+    assert_close(w.i_peak, 3.843_506_384_34, 1e-9, 0.0);
+    assert_close(w.i_m_on_avg, 3.046_164_191_65, 1e-9, 0.0);
+    assert_close(w.i_peak - w.i_valley, 1.594_684_385_38, 1e-9, 0.0);
+    assert_close(w.i_m_turn_on, 2.256_318_072_28, 1e-9, 0.0);
+    assert_close(w.t_reset, 106.764_066_232e-9, 1e-9, 0.0);
+    assert_close(w.t_commutation, 31.233_638_874_4e-9, 1e-9, 0.0);
+    assert_close(w.p_clamp, 1.231_045_110_54, 1e-9, 0.0);
+    assert_close(w.i_switch_avg, 1.025_646_773_14, 1e-9, 0.0);
+    assert_close(48.0 * w.i_switch_avg, 49.231_045_110_5, 1e-9, 0.0);
+    assert_close(w.i_switch_rms, 1.786_047_153_38, 1e-9, 0.0);
+    assert_close(w.i_rectifier_rms, 4.976_341_108_85, 1e-9, 0.0);
+    assert_close(w.i_rectifier_avg, 4.0, 1e-12, 0.0);
+    assert!((48.0 * w.i_switch_avg - 48.0 - w.p_clamp).abs() < 1e-9);
+    assert_eq!(
+        (w.i_switch_on, w.i_rectifier_on, w.i_rectifier_off),
+        (0.0, 0.0, 0.0)
+    );
+
+    // Independent integration (time in units of T = 10 µs), period starting at the turn-on.
+    let (t, l_m) = (1e-5, 100e-6);
+    let (i_min, i_pk, i_on) = (2.248_821_998_95, 3.843_506_384_34, 2.256_318_072_28);
+    let (d, d_eff) = (0.338_671_536_645, 0.335_548_172_757);
+    let x_c = 31.233_638_874_4e-9 / t;
+    let x_r = 106.764_066_232e-9 / t;
+    let i_mr = i_pk - 24.0 * x_r * t / l_m;
+    let switch = |x: f64| {
+        if x < x_c {
+            i_min * x / x_c
+        } else if x < d {
+            i_min + (i_pk - i_min) * (x - x_c) / d_eff
+        } else {
+            0.0
+        }
+    };
+    let rect = |x: f64| {
+        let y = x - d;
+        let x_off = 1.0 - d - x_r;
+        if x < x_c {
+            2.0 * i_on * (1.0 - x / x_c)
+        } else if y < 0.0 {
+            0.0
+        } else if y < x_r {
+            2.0 * i_mr * y / x_r
+        } else {
+            2.0 * (i_mr + (i_on - i_mr) * (y - x_r) / x_off)
+        }
+    };
+    let (avg, ms) = mean_and_ms(4_000_000, switch);
+    assert_close(48.0 * avg, 48.0 + 1.231_045_110_54, 1e-5, 0.0);
+    assert_close(ms.sqrt(), w.i_switch_rms, 1e-5, 0.0);
+    let (avg, ms) = mean_and_ms(4_000_000, rect);
+    assert_close(avg, 4.0, 1e-5, 0.0);
+    assert_close(ms.sqrt(), w.i_rectifier_rms, 1e-5, 0.0);
+}
+
+/// Mode 1 (exact CCM, reference case `flyback-ccm-clamp-reset`) against mode 3 with ideal
+/// devices (r_on = 0, V_F = 0, no switching energies) and a large output capacitor (1 mF):
+/// the circuit engine is the reference solver. Remaining differences: the ε share of the
+/// leakage on the secondary (`FLYBACK_SECONDARY_LEAKAGE_SHARE` = 1e-3 of L_lk) and the output
+/// voltage ripple I_out·D·T/C = 1.4 mV (1.1e-4 of V_out). Tolerance 0.3 % (plan v2.11.0 §2).
+/// The mode-1 power balance P_in = P_out + P_clamp holds to 1e-9 W.
+#[test]
+fn flyback_ccm_clamp_reset_mode3() {
+    let op = flyback(4.0, 1e-6);
+    let w = op.waveforms().unwrap();
+    assert!((op.v_in * w.i_switch_avg - op.p_out().unwrap() - w.p_clamp).abs() < 1e-9);
+    let tpl = FlybackTemplate {
+        operating_point: op,
+        c_out: 1e-3,
+        devices: vec![ideal_switch(), ideal_diode()],
+    };
+    let r = simulate_periodic(
+        &PeriodicTemplate::Flyback(tpl),
+        &JunctionTemperature::Fixed(25.0),
+        &shooting_opts(op.f_sw),
+    )
+    .unwrap();
+    let s = r.current_stats("S").unwrap();
+    // Tolerances from the review of v2.11.0: the ε = 1e-3 leakage share of the template and the
+    // output ripple (≈ 1.1e-4) bound P_clamp to ≈ 1e-3 and the currents to ≈ 2e-4 (measured:
+    // −5.3e-4 and ≤ 4.4e-5).
+    assert_close(r.power("V_cl").unwrap(), w.p_clamp, 1e-3, 0.0);
+    assert_close(s.max, w.i_peak, 2e-4, 0.0);
+    assert_close(s.rms, w.i_switch_rms, 2e-4, 0.0);
+    assert_close(s.avg, w.i_switch_avg, 2e-4, 0.0);
+    assert_close(
+        r.current_stats("D").unwrap().rms,
+        w.i_rectifier_rms,
+        2e-4,
+        0.0,
+    );
+    assert_close(r.current_stats("D").unwrap().avg, 4.0, 1e-4, 0.0);
 }

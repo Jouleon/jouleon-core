@@ -38,7 +38,7 @@ pub const FLYBACK_SECONDARY_LEAKAGE_SHARE: f64 = 1e-3;
 /// voltage (V). Period T = 1/f_sw.
 ///
 /// The duty cycle is the mode-1 value ([`FlybackOperatingPoint::waveforms`], including the
-/// leakage divider), in CCM and in DCM. In DCM the idle interval (switch, clamp and rectifier
+/// leakage divider and, in CCM, the turn-on commutation t_c), in CCM and in DCM. In DCM the idle interval (switch, clamp and rectifier
 /// off) leaves both windings in loops of off-state elements only; the switching engine treats
 /// them as stiff off-state loops (quasi-static, module docs of `circuit::switching`), so the
 /// magnetizing current stays at its quasi-static value V/r_off instead of ringing (the
@@ -120,8 +120,9 @@ impl FlybackTemplate {
     /// The two windings `T` (primary) and `T.2` (secondary) of the template circuit of `op`:
     /// N_1 = n, L_σ1 = (1 − ε)·L_lk; N_2 = 1, L_σ2 = ε·L_lk/n² (ε =
     /// [`FLYBACK_SECONDARY_LEAKAGE_SHARE`], the total leakage referred to the primary stays
-    /// L_lk); start currents 0 A (primary, the leakage is reset) and n·I_v (secondary: the
-    /// rectifier carries the magnetizing valley current I_v of
+    /// L_lk); start currents 0 A (primary, the leakage is reset) and n·I_on (secondary: at
+    /// the switch turn-on the rectifier carries the magnetizing current
+    /// [`crate::topology::FlybackWaveforms::i_m_turn_on`] of
     /// [`FlybackOperatingPoint::waveforms`] referred to the secondary, 0 in DCM).
     ///
     /// # Errors
@@ -140,7 +141,7 @@ impl FlybackTemplate {
             TemplateWinding {
                 turns: 1.0,
                 l_leak: eps * op.l_lk / (n * n),
-                i0: n * w.i_valley,
+                i0: n * w.i_m_turn_on,
             },
         ])
     }
@@ -169,7 +170,7 @@ impl FlybackTemplate {
         let out = c.add_node("out");
         c.voltage_source("V_in", n_in, g, Waveform::Dc { value: op.v_in });
         // At t = 0 the leakage is reset (primary current 0) and the rectifier carries the
-        // magnetizing valley current n·I_v (0 in DCM), see [`Self::windings`].
+        // magnetizing current n·I_on at the turn-on (0 in DCM), see [`Self::windings`].
         let mut w2 = TransformerWinding::new(g, s, tw2.turns, 0.0, tw2.l_leak);
         w2.i0 = tw2.i0;
         let mut w1 = TransformerWinding::new(n_in, d, tw1.turns, 0.0, tw1.l_leak);

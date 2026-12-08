@@ -613,6 +613,38 @@ impl SwitchingResult {
         self.integrate_where(u, w, t_a, t_b, |_| true)
     }
 
+    /// Average power (1/T)·∫ v·i dt over [t_a, t_b] (s), T = t_b − t_a, of element `element`
+    /// (index into `c.elements`) in W, v = v_a − v_b and i from a to b (positive = absorbed);
+    /// the integral is [`Self::integrate`]. The one place where the integral is divided by
+    /// the span, so that a zero or negative span is an error instead of an inf/NaN.
+    ///
+    /// Errors: [`Error::InvalidParameter`] for an element index outside `c.elements` or the
+    /// recorded waveforms, for non-finite times or t_b ≤ t_a; [`Error::NonFinite`] for an
+    /// overflow of the integral.
+    pub fn average_power(&self, c: &Circuit, element: usize, t_a: f64, t_b: f64) -> Result<f64> {
+        if element >= c.elements.len() || element >= self.element_currents.len() {
+            return Err(Error::InvalidParameter(format!(
+                "element index {element} out of range ({} elements)",
+                c.elements.len().min(self.element_currents.len())
+            )));
+        }
+        if !(t_a.is_finite() && t_b.is_finite() && t_b > t_a) {
+            return Err(Error::InvalidParameter(format!(
+                "average power window [{t_a}, {t_b}] s needs finite t_b > t_a"
+            )));
+        }
+        let v = self.element_voltage(c, element);
+        let p = self.integrate(&v, Some(&self.element_currents[element]), t_a, t_b) / (t_b - t_a);
+        if p.is_finite() {
+            Ok(p)
+        } else {
+            Err(Error::NonFinite(format!(
+                "average power of element {}",
+                c.elements[element].name
+            )))
+        }
+    }
+
     /// Like [`Self::integrate`], only over the segments k (ending at `times[k]`) where
     /// `keep(k)` is true.
     pub(crate) fn integrate_where(
@@ -2804,5 +2836,45 @@ mod tests {
         let y = vec![0.0, 1.0, 5.0, -7.0];
         let res = result_with(ts);
         assert!((res.interpolate(&y, 0.5) - 0.5).abs() < 1e-15);
+    }
+
+    /// v2.11.0 §2 "average_power": P = V²/R for DC (10 V on 2 Ω → 50 W) and P = V̂²/(2R) for
+    /// a sine over one period (10 V amplitude on 5 Ω → 10 W), Ohm's law; t_b ≤ t_a is an
+    /// error, as is an unknown element index.
+    #[test]
+    fn average_power_of_resistors() {
+        let g = NodeId::GROUND;
+        let mut c = Circuit::new();
+        let a = c.add_node("a");
+        c.voltage_source("V", a, g, Waveform::Dc { value: 10.0 })
+            .resistor("R", a, g, 2.0);
+        let res = c
+            .switching_transient(&SwitchingOptions::new(1e-3, 1e-4), None)
+            .unwrap();
+        let p = res.average_power(&c, 1, 0.0, 1e-3).unwrap();
+        assert!((p - 50.0).abs() < 1e-9 * 50.0, "{p} W");
+        let p_src = res.average_power(&c, 0, 2e-4, 7e-4).unwrap();
+        assert!((p_src + 50.0).abs() < 1e-9 * 50.0, "{p_src} W");
+        assert!(res.average_power(&c, 1, 5e-4, 5e-4).is_err());
+        assert!(res.average_power(&c, 1, 6e-4, 5e-4).is_err());
+        assert!(res.average_power(&c, 1, f64::NAN, 5e-4).is_err());
+        assert!(res.average_power(&c, 2, 0.0, 1e-3).is_err());
+
+        let f = 50.0;
+        let mut c = Circuit::new();
+        let a = c.add_node("a");
+        let src = Waveform::Sine {
+            offset: 0.0,
+            amplitude: 10.0,
+            f,
+            phase: 0.0,
+        };
+        c.voltage_source("V", a, g, src).resistor("R", a, g, 5.0);
+        let res = c
+            .switching_transient(&SwitchingOptions::new(1.0 / f, 1e-3 / f), None)
+            .unwrap();
+        let p = res.average_power(&c, 1, 0.0, 1.0 / f).unwrap();
+        // 1e-5: time discretisation of the transient at h = T/1000 (the exact value is 10 W).
+        assert!((p - 10.0).abs() < 1e-5 * 10.0, "{p} W");
     }
 }

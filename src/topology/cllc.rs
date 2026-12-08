@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::resonant::{
     check_positive, resonant_frequency, PowerDirection, ResonantFha, ResonantLosses,
-    ResonantSharedHeatsinkResult, ResonantThermalResult, Tank,
+    ResonantSharedHeatsinkResult, ResonantThermalResult, Tank, ZvsTransition,
 };
 use crate::coupling::FixedPointOptions;
 use crate::losses::MosfetParams;
@@ -55,10 +55,23 @@ pub struct CllcOperatingPoint {
     /// Power flow direction (default forward, V_1 → V_2; omitted in the project file then).
     #[serde(default, skip_serializing_if = "PowerDirection::is_forward")]
     pub direction: PowerDirection,
+    /// Charge-equivalent output capacitance C_oss per switch of the driving bridge in F
+    /// (finite, ≥ 0; C_oss = Q_oss/V at the bridge voltage). With `t_dead` > 0 it sets the
+    /// ZVS transition and the capacitive turn-on loss C_oss·V_r² ([`super::resonant`] module
+    /// docs, "ZVS transition"); 0 (default, omitted in the project file): ZVS turn-on is
+    /// loss-free.
+    #[serde(default, skip_serializing_if = "super::resonant::is_zero")]
+    pub c_oss: f64,
+    /// Dead time of the bridges in s (finite, ≥ 0); 0 (default, omitted in the project
+    /// file): no ZVS transition model.
+    #[serde(default, skip_serializing_if = "super::resonant::is_zero")]
+    pub t_dead: f64,
 }
 
 impl CllcOperatingPoint {
-    /// Checks that every field is finite and > 0 ([`crate::Error::InvalidParameter`]).
+    /// Checks that every field is finite and > 0, `c_oss` and `t_dead` finite and ≥ 0,
+    /// `t_dead` < 1/(2·f_sw)
+    /// ([`crate::Error::InvalidParameter`]).
     pub fn validate(&self) -> Result<()> {
         for (name, x, unit) in [
             ("v_in", self.v_in, "V"),
@@ -72,6 +85,16 @@ impl CllcOperatingPoint {
             ("f_sw", self.f_sw, "Hz"),
         ] {
             check_positive("CLLC", name, x, unit)?;
+        }
+        ZvsTransition::from_parts("CLLC", self.c_oss, self.t_dead)?;
+        // The back-swing of the ZVS model needs the dead time inside one half period; a dead
+        // time of T/2 or more is no valid gate pattern either (review v2.11.0).
+        if self.t_dead >= 0.5 / self.f_sw {
+            return Err(crate::Error::InvalidParameter(format!(
+                "CLLC: t_dead = {} s must be below half the switching period ({} s)",
+                self.t_dead,
+                0.5 / self.f_sw
+            )));
         }
         Ok(())
     }
@@ -100,6 +123,7 @@ impl CllcOperatingPoint {
             l_m: self.l_m,
             f_sw: self.f_sw,
             direction: self.direction,
+            zvs: ZvsTransition::from_parts("CLLC", self.c_oss, self.t_dead)?,
         })
     }
 
@@ -191,6 +215,8 @@ mod tests {
             l_m: 150e-6,
             f_sw: 162e3,
             direction: PowerDirection::Forward,
+            c_oss: 0.0,
+            t_dead: 0.0,
         }
     }
 

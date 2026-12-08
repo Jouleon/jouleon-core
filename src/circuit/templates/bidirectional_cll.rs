@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::resonant::{validate, Spec, RESONANT_SNUBBER_REL};
 use super::{TemplateCircuit, TemplateDevice};
-use crate::topology::BidirectionalCllOperatingPoint;
+use crate::topology::{BidirectionalCllOperatingPoint, PowerDirection};
 use crate::{Error, Result};
 
 /// Part of L_s placed on the secondary winding of the [`BidirectionalCllTemplate`]
@@ -90,10 +90,21 @@ impl BidirectionalCllTemplate {
 
     /// Checks the operating point ([`BidirectionalCllOperatingPoint::validate`]), `t_dead`,
     /// `k_snubber`, `secondary_leakage_rel`, the device count and the devices
-    /// ([`crate::Error::InvalidParameter`]).
+    /// ([`crate::Error::InvalidParameter`]). Reverse power flow with V_1 ≥ n·V_2 is
+    /// [`Error::Unsupported`]: the 50 % square-wave drive of the template cannot step up in
+    /// reverse; that needs the clamped modulation of Hillers et al. 2012 (eqs. 8–20), which
+    /// is not implemented (as in mode 1, [`BidirectionalCllOperatingPoint::fha`]).
     pub fn validate(&self) -> Result<()> {
         let op = &self.operating_point;
         op.validate()?;
+        if op.direction == PowerDirection::Reverse && op.v_in >= op.n * op.v_out {
+            return Err(Error::Unsupported(format!(
+                "bidirectional CLL reverse with V_1 > n·V_2 needs the clamped modulation \
+                 (Hillers 2012 eq. 8–20); here V_1 = {} V, n·V_2 = {} V",
+                op.v_in,
+                op.n * op.v_out
+            )));
+        }
         let eps = self.secondary_leakage_rel;
         if !(eps.is_finite() && eps > 0.0 && eps < 1.0) {
             return Err(Error::InvalidParameter(format!(
@@ -126,6 +137,7 @@ impl BidirectionalCllTemplate {
             f_sw: op.f_sw,
             direction: op.direction,
             t_dead: self.t_dead,
+            c_oss: op.c_oss,
             k_snubber: self.k_snubber,
             devices: &self.devices,
             start: op.tank()?.start_state().ok(),

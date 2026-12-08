@@ -309,6 +309,7 @@ mod tests {
             switch: Some(("M1".into(), SwitchModel::Mosfet(fet(r_25, alpha)))),
             diode: None,
             v_commutation: None,
+            c_oss: 0.0,
         }];
         let mut net = ThermalNetwork::new(1);
         net.add_resistance(Some(0), None, r_th).unwrap();
@@ -375,6 +376,7 @@ mod tests {
             switch: None,
             diode: Some(("D1".into(), d)),
             v_commutation: None,
+            c_oss: 0.0,
         }];
         let t_j = 100.0;
         let r = simulate_electro_thermal(
@@ -420,6 +422,7 @@ mod tests {
             switch: Some((n.into(), SwitchModel::Mosfet(fet(r, 0.0)))),
             diode: None,
             v_commutation: None,
+            c_oss: 0.0,
         };
         let devices = vec![dev("S1", r1), dev("S2", r2)];
         // Nodes: 0, 1 junctions, 2 sink.
@@ -456,6 +459,7 @@ mod tests {
             switch: Some(("R1".into(), SwitchModel::Mosfet(fet(0.1, 0.0)))),
             diode: None,
             v_commutation: None,
+            c_oss: 0.0,
         }];
         assert!(apply_junction_temperatures(&mut c, &devices, &[25.0]).is_err());
         assert!(apply_junction_temperatures(&mut c, &devices, &[]).is_err());

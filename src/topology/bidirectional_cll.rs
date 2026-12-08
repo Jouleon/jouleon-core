@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use super::resonant::{
     check_positive, resonant_frequency, PowerDirection, ResonantFha, ResonantLosses,
-    ResonantSharedHeatsinkResult, ResonantThermalResult, Tank,
+    ResonantSharedHeatsinkResult, ResonantThermalResult, Tank, ZvsTransition,
 };
 use crate::coupling::FixedPointOptions;
 use crate::losses::MosfetParams;
@@ -55,10 +55,23 @@ pub struct BidirectionalCllOperatingPoint {
     /// Power flow direction (default forward, V_1 → V_2; omitted in the project file then).
     #[serde(default, skip_serializing_if = "PowerDirection::is_forward")]
     pub direction: PowerDirection,
+    /// Charge-equivalent output capacitance C_oss per switch of the driving bridge in F
+    /// (finite, ≥ 0; C_oss = Q_oss/V at the bridge voltage). With `t_dead` > 0 it sets the
+    /// ZVS transition and the capacitive turn-on loss C_oss·V_r² ([`super::resonant`] module
+    /// docs, "ZVS transition"); 0 (default, omitted in the project file): ZVS turn-on is
+    /// loss-free.
+    #[serde(default, skip_serializing_if = "super::resonant::is_zero")]
+    pub c_oss: f64,
+    /// Dead time of the bridges in s (finite, ≥ 0); 0 (default, omitted in the project
+    /// file): no ZVS transition model.
+    #[serde(default, skip_serializing_if = "super::resonant::is_zero")]
+    pub t_dead: f64,
 }
 
 impl BidirectionalCllOperatingPoint {
-    /// Checks that every field is finite and > 0 ([`crate::Error::InvalidParameter`]).
+    /// Checks that every field is finite and > 0, `c_oss` and `t_dead` finite and ≥ 0,
+    /// `t_dead` < 1/(2·f_sw)
+    /// ([`crate::Error::InvalidParameter`]).
     pub fn validate(&self) -> Result<()> {
         for (name, x, unit) in [
             ("v_in", self.v_in, "V"),
@@ -70,6 +83,16 @@ impl BidirectionalCllOperatingPoint {
             ("f_sw", self.f_sw, "Hz"),
         ] {
             check_positive("bidirectional CLL", name, x, unit)?;
+        }
+        ZvsTransition::from_parts("bidirectional CLL", self.c_oss, self.t_dead)?;
+        // The back-swing of the ZVS model needs the dead time inside one half period; a dead
+        // time of T/2 or more is no valid gate pattern either (review v2.11.0).
+        if self.t_dead >= 0.5 / self.f_sw {
+            return Err(crate::Error::InvalidParameter(format!(
+                "bidirectional CLL: t_dead = {} s must be below half the switching period ({} s)",
+                self.t_dead,
+                0.5 / self.f_sw
+            )));
         }
         Ok(())
     }
@@ -93,6 +116,7 @@ impl BidirectionalCllOperatingPoint {
             l_m: self.l_p,
             f_sw: self.f_sw,
             direction: self.direction,
+            zvs: ZvsTransition::from_parts("bidirectional CLL", self.c_oss, self.t_dead)?,
         })
     }
 
@@ -102,8 +126,9 @@ impl BidirectionalCllOperatingPoint {
     /// # Errors
     ///
     /// [`crate::Error::InvalidParameter`] for an invalid operating point or when the FHA has
-    /// no operating point (the voltage gain is not reachable at f_sw, e.g. M_rev ≥ 1 in
-    /// reverse, or f_sw = f_r with M ≠ 1).
+    /// no operating point (the voltage gain is not reachable at f_sw, e.g. f_sw = f_r with
+    /// M ≠ 1); [`crate::Error::Unsupported`] in reverse with M_rev = V_1/(n·V_2) ≥ 1, which
+    /// needs the clamped modulation of Hillers et al. 2012 (eqs. 8–20, not implemented).
     pub fn fha(&self) -> Result<ResonantFha> {
         self.tank()?.fha()
     }
@@ -185,6 +210,8 @@ mod tests {
             l_p: 172e-6,
             f_sw: 150e3,
             direction: PowerDirection::Forward,
+            c_oss: 0.0,
+            t_dead: 0.0,
         }
     }
 
@@ -208,12 +235,14 @@ mod tests {
 
     #[test]
     fn reverse_gain_above_one_has_no_fha_point() {
-        // M_rev = 450/(12.5·30) = 1.2 > 1: eq. 6 never exceeds 1.
+        // M_rev = 450/(12.5·30) = 1.2 > 1: eq. 6 never exceeds 1. Since v2.11.0 (plan §1.3)
+        // this is `Unsupported` (the clamped modulation is not implemented), not the generic
+        // `InvalidParameter`.
         let o = BidirectionalCllOperatingPoint {
             direction: PowerDirection::Reverse,
             ..op()
         };
-        assert!(matches!(o.fha(), Err(Error::InvalidParameter(_))));
+        assert!(matches!(o.fha(), Err(Error::Unsupported(_))));
     }
 
     #[test]

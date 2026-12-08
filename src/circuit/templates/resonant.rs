@@ -66,6 +66,9 @@ pub(super) struct Spec<'a> {
     pub f_sw: f64,
     pub direction: PowerDirection,
     pub t_dead: f64,
+    /// Charge-equivalent output capacitance per switch of the driving bridge in F (≥ 0),
+    /// passed to [`DeviceSpec::c_oss`] (operating point `c_oss`).
+    pub c_oss: f64,
     /// Snubber capacitance referred to the primary as a fraction of C_1.
     pub k_snubber: f64,
     pub devices: &'a [TemplateDevice],
@@ -222,7 +225,9 @@ impl Spec<'_> {
         let v = if k < 4 { self.v_1 } else { self.v_2 };
         let dev = &self.devices[k];
         if driving {
-            return dev.add(c, name, (drain, source), gate, t_j, v);
+            let mut spec = dev.add(c, name, (drain, source), gate, t_j, v)?;
+            spec.c_oss = self.c_oss;
+            return Ok(spec);
         }
         let (r_on, r_25, tc) = match dev {
             TemplateDevice::Resistive { r_on } => (*r_on, *r_on, 0.0),
@@ -254,6 +259,7 @@ impl Spec<'_> {
             switch: None,
             diode: Some((name.into(), diode)),
             v_commutation: Some(v),
+            c_oss: 0.0,
         })
     }
 

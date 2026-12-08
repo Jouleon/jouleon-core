@@ -173,6 +173,7 @@ impl TemplateDevice {
                     switch: Some((name.into(), SwitchModel::Mosfet(m))),
                     diode: None,
                     v_commutation,
+                    c_oss: 0.0,
                 }
             }
             TemplateDevice::Mosfet { params, body_diode } => {
@@ -193,6 +194,7 @@ impl TemplateDevice {
                     switch: Some((name.into(), SwitchModel::Mosfet(params.clone()))),
                     diode,
                     v_commutation,
+                    c_oss: 0.0,
                 }
             }
             TemplateDevice::Igbt { igbt, diode } => {
@@ -209,6 +211,7 @@ impl TemplateDevice {
                     switch: Some((name.into(), SwitchModel::Igbt(igbt.clone()))),
                     diode,
                     v_commutation,
+                    c_oss: 0.0,
                 }
             }
             TemplateDevice::Diode(d) => DeviceSpec {
@@ -216,6 +219,7 @@ impl TemplateDevice {
                 switch: None,
                 diode: Some(body(c, d, name)?),
                 v_commutation,
+                c_oss: 0.0,
             },
         })
     }
@@ -679,16 +683,13 @@ pub fn simulate_periodic_observed(
         .elements
         .iter()
         .enumerate()
-        .map(|(j, e)| ElementPower {
-            name: e.name.clone(),
-            p: w.integrate(
-                &w.element_voltage(&tc.circuit, j),
-                Some(&w.element_currents[j]),
-                0.0,
-                tc.period,
-            ) / tc.period,
+        .map(|(j, e)| {
+            Ok(ElementPower {
+                name: e.name.clone(),
+                p: w.average_power(&tc.circuit, j, 0.0, tc.period)?,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     Ok(PeriodicResult {
         template: tc,
         solution,

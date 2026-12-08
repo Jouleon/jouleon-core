@@ -33,6 +33,8 @@ fn cllc_period_map_is_affine_within_one_switching_sequence() {
         l_m: 150e-6,
         f_sw: 162e3,
         direction: PowerDirection::Forward,
+        c_oss: 0.0,
+        t_dead: 0.0,
     };
     let ideal = vec![TemplateDevice::Resistive { r_on: 1e-6 }; RESONANT_SWITCHES];
     let mut t = CllcTemplate::from_operating_point(&op, ideal).unwrap();

@@ -231,6 +231,67 @@ fn sweep_axis_values() {
     assert!(grid_sweep(&four, &mut |_| Ok(Evaluation::default()), &mut cont()).is_err());
 }
 
+/// 3×2 grid in row-major order (last axis fastest): by hand the points are
+/// (1,10) (1,20) (2,10) (2,20) (3,10) (3,20), and f = 10·a + b gives 20, 30, 30, 40, 40, 50.
+/// `grid_sweep` over linear axes and `grid_sweep_values` over the same explicit lists give
+/// identical results.
+#[test]
+fn sweep_grid_3x2_row_major_order_and_values() {
+    let lists = vec![vec![1.0, 2.0, 3.0], vec![10.0, 20.0]];
+    let mut f = |x: &[f64]| Ok(Evaluation::objective(10.0 * x[0] + x[1]));
+    let r = grid_sweep_values(&lists, &mut f, &mut cont()).unwrap();
+    assert_eq!(r.axis_values, lists);
+    let xs: Vec<Vec<f64>> = r.points.iter().map(|p| p.x.clone()).collect();
+    assert_eq!(
+        xs,
+        vec![
+            vec![1.0, 10.0],
+            vec![1.0, 20.0],
+            vec![2.0, 10.0],
+            vec![2.0, 20.0],
+            vec![3.0, 10.0],
+            vec![3.0, 20.0],
+        ]
+    );
+    let ys: Vec<f64> = r
+        .points
+        .iter()
+        .map(|p| p.evaluation.as_ref().unwrap().objectives[0])
+        .collect();
+    assert_eq!(ys, vec![20.0, 30.0, 30.0, 40.0, 40.0, 50.0]);
+    let axes = [
+        SweepAxis::new("a", 1.0, 3.0, 3, Spacing::Linear),
+        SweepAxis::new("b", 10.0, 20.0, 2, Spacing::Linear),
+    ];
+    assert_eq!(grid_sweep(&axes, &mut f, &mut cont()).unwrap(), r);
+}
+
+/// An explicit-values axis runs in the given order, unsorted and with repeats; empty axes,
+/// non-finite values and more than 3 axes are rejected.
+#[test]
+fn sweep_explicit_values_axis() {
+    let mut seen = Vec::new();
+    let r = grid_sweep_values(
+        &[vec![5.0, -1.0, 5.0, 0.25]],
+        &mut |x| {
+            seen.push(x[0]);
+            Ok(Evaluation::objective(x[0] * x[0]))
+        },
+        &mut cont(),
+    )
+    .unwrap();
+    assert_eq!(seen, vec![5.0, -1.0, 5.0, 0.25]);
+    assert_eq!(
+        r.points[3].evaluation.as_ref().unwrap().objectives,
+        vec![0.0625]
+    );
+    let ok = |_: &[f64]| Ok(Evaluation::default());
+    assert!(grid_sweep_values(&[vec![]], &mut ok.clone(), &mut cont()).is_err());
+    assert!(grid_sweep_values(&[vec![f64::NAN]], &mut ok.clone(), &mut cont()).is_err());
+    assert!(grid_sweep_values(&[], &mut ok.clone(), &mut cont()).is_err());
+    assert!(grid_sweep_values(&vec![vec![1.0]; 4], &mut ok.clone(), &mut cont()).is_err());
+}
+
 /// Acceptance 4 at core level: P(n) = I²·R/n + n·P_sw is minimised over real n at
 /// n* = I·√(R/P_sw) (dP/dn = −I²R/n² + P_sw = 0). For I = 60 A, R = 5 mΩ, P_sw = 0.8 W:
 /// n* = 4.743, so the integer optimum is 4 or 5; P(4) = 7.7 W, P(5) = 7.6 W (by hand) → 5.

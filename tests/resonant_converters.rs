@@ -87,6 +87,8 @@ fn cll(v_bat: f64, f_sw: f64, direction: PowerDirection) -> BidirectionalCllOper
         l_p: 172e-6,
         f_sw,
         direction,
+        c_oss: 0.0,
+        t_dead: 0.0,
     }
 }
 
@@ -103,6 +105,8 @@ fn cllc(v_2: f64, f_sw: f64, direction: PowerDirection) -> CllcOperatingPoint {
         l_m: 150e-6,
         f_sw,
         direction,
+        c_oss: 0.0,
+        t_dead: 0.0,
     }
 }
 
@@ -466,17 +470,29 @@ fn cll_switched_current_against_the_exact_circuit() {
 /// M_rev = 1/√((Q·(k − 1/k))² + 1) ≤ 1), so V_1/(n·V_2) = 450/(12.5·30) = 1.2 has no solution
 /// at any frequency; the CLLC exceeds a gain of 1 only below its series resonance
 /// (f_r = 150.05 kHz), so 420 V/400 V at 162 kHz needs a lower f_sw.
+///
+/// Changed in v2.11.0 (issue #246, plan §1.3): the reverse CLL with M_rev ≥ 1 is an
+/// `Error::Unsupported` naming the clamped modulation (Hillers 2012 eq. 8–20) instead of the
+/// generic `InvalidParameter` ("cannot step up"), in mode 1 and in the template.
 #[test]
 fn unreachable_gains_name_the_topology_remedy() {
     let msg = |e: jouleon_core::Error| e.to_string();
     for f in [100e3, 150e3, 200e3] {
-        let e = msg(cll(30.0, f, PowerDirection::Reverse).fha().unwrap_err());
+        let err = cll(30.0, f, PowerDirection::Reverse).fha().unwrap_err();
+        assert!(matches!(err, jouleon_core::Error::Unsupported(_)), "{err}");
+        let e = msg(err);
         assert!(
-            e.contains("cannot step up") && e.contains("V_1/n = 36 V"),
+            e.contains("bidirectional CLL reverse with V_1 > n·V_2 needs the clamped modulation")
+                && e.contains("Hillers 2012 eq. 8–20"),
             "{e}"
         );
         assert!(!e.contains("mode 3"), "{e}");
+        let l = cll(30.0, f, PowerDirection::Reverse).losses(&switches(&gan(), &si()), &[25.0; 8]);
+        assert!(matches!(l, Err(jouleon_core::Error::Unsupported(_))));
     }
+    // V_1 = n·V_2 exactly (M_rev = 1) is the boundary: unsupported too.
+    let err = cll(36.0, 150e3, PowerDirection::Reverse).fha().unwrap_err();
+    assert!(matches!(err, jouleon_core::Error::Unsupported(_)), "{err}");
     let e = msg(cllc(420.0, 162e3, PowerDirection::Forward)
         .fha()
         .unwrap_err());
@@ -768,4 +784,226 @@ fn template_netlists() {
         ]
     );
     assert_eq!(c.period, 1.0 / 145e3);
+}
+
+// ---------------------------------------------------------------------------------------------
+// ZVS transition in the dead time (v2.11.0, issue #246)
+// ---------------------------------------------------------------------------------------------
+
+/// Residual voltage V_r (V) of the leg at the turn-on after the dead time `t_d` (s), written
+/// out from the ideal leg (module docs of `topology::resonant`, "ZVS transition"): the tank
+/// current Î·sin(φ − ωt) after the turn-off moves Q(t) = (Î/ω)·(cos(φ − ωt) − cos φ) into the
+/// two output capacitances 2·C_oss of the leg, the body diodes clamp the swing at V, and after
+/// the current zero t_0 = φ/ω the reversed current swings the node back.
+fn residual_voltage(i_hat: f64, phi: f64, f: f64, v: f64, c_oss: f64, t_d: f64) -> f64 {
+    let w = 2.0 * PI * f;
+    let t_0 = phi / w;
+    let q = |t: f64| (i_hat / w) * ((phi - w * t).cos() - phi.cos());
+    let swing = (q(t_d.min(t_0)) / (2.0 * c_oss)).min(v);
+    let back = if t_d > t_0 {
+        (i_hat / w) * (1.0 - (w * (t_d - t_0)).cos()) / (2.0 * c_oss)
+    } else {
+        0.0
+    };
+    v - (swing - back).max(0.0)
+}
+
+/// Mode 1 with dead time and C_oss: c_oss = 0 or t_dead = 0 gives the earlier result bit for
+/// bit; with both > 0 each driving switch adds f_sw·C_oss·V_r² (incomplete ZVS) with V_r from
+/// [`residual_voltage`] at the FHA current amplitude Î = −i_switched/sin φ (driving-side
+/// units) and the driving DC voltage; the receiving bridge is unchanged. Forward CLL of the
+/// case `bidirectional-cll-fha` (450 V → 30 V, 150 kHz, φ = 37.24°, Î = 9.97 A) with
+/// C_oss = 1 nF: t_d = 50 ns swings about 300 nC of Q_req = 900 nC (V_r ≈ 300 V), t_d = 300 ns
+/// completes the swing (V_r = 0, no added loss). Reverse CLLC (400 V ← 420 V, 162 kHz): the
+/// secondary bridge drives at V_2 with Î in secondary units.
+#[test]
+fn zvs_transition_in_mode1() {
+    let sw = switches(&gan(), &si());
+    let t_j = [25.0; 8];
+    let base_op = cll(30.0, 150e3, PowerDirection::Forward);
+    let base = base_op.losses(&sw, &t_j).unwrap();
+    assert!(base.zvs.is_none());
+    for (c_oss, t_dead) in [(1e-9, 0.0), (0.0, 50e-9)] {
+        let op = BidirectionalCllOperatingPoint {
+            c_oss,
+            t_dead,
+            ..base_op
+        };
+        assert_eq!(op.losses(&sw, &t_j).unwrap(), base);
+    }
+    let fha = base.fha;
+    assert!(fha.phi > 0.0);
+    let i_hat = -fha.i_switched / fha.phi.sin();
+    for (t_d, partial) in [(50e-9, true), (300e-9, false)] {
+        let op = BidirectionalCllOperatingPoint {
+            c_oss: 1e-9,
+            t_dead: t_d,
+            ..base_op
+        };
+        let l = op.losses(&sw, &t_j).unwrap();
+        let z = l.zvs.unwrap();
+        let v_r = residual_voltage(i_hat, fha.phi, 150e3, 450.0, 1e-9, t_d);
+        assert_eq!(v_r > 1.0, partial, "{v_r}");
+        assert!(
+            (z.v_residual - v_r).abs() <= 1e-9 * 450.0,
+            "{} {v_r}",
+            z.v_residual
+        );
+        assert!(rel(z.q_required, 2.0 * 1e-9 * 450.0) < 1e-12);
+        for (k, (s, b)) in l.switches.iter().zip(&base.switches).enumerate() {
+            let add = if k < 4 { 150e3 * 1e-9 * v_r * v_r } else { 0.0 };
+            assert!(
+                (s.losses.switching - b.losses.switching - add).abs() <= 1e-9 * (add + 1.0),
+                "{k}"
+            );
+            assert_eq!(s.losses.conduction, b.losses.conduction);
+        }
+    }
+
+    let rev = cllc(420.0, 162e3, PowerDirection::Reverse);
+    let base = rev.losses(&sw, &t_j).unwrap();
+    let fha = base.fha;
+    assert!(fha.phi > 0.0, "{}", fha.phi);
+    let i_hat = -fha.i_switched / fha.phi.sin();
+    let op = CllcOperatingPoint {
+        c_oss: 2e-9,
+        t_dead: 30e-9,
+        ..rev
+    };
+    let l = op.losses(&sw, &t_j).unwrap();
+    let v_r = residual_voltage(i_hat, fha.phi, 162e3, 420.0, 2e-9, 30e-9);
+    assert!(v_r > 1.0, "{v_r}");
+    let z = l.zvs.unwrap();
+    assert!((z.v_residual - v_r).abs() <= 1e-9 * 420.0);
+    for (k, (s, b)) in l.switches.iter().zip(&base.switches).enumerate() {
+        let add = if k >= 4 {
+            162e3 * 2e-9 * v_r * v_r
+        } else {
+            0.0
+        };
+        assert!(
+            (s.losses.switching - b.losses.switching - add).abs() <= 1e-9 * (add + 1.0),
+            "{k}"
+        );
+    }
+    // Invalid values are rejected by the operating point.
+    let bad = CllcOperatingPoint { c_oss: -1e-9, ..op };
+    assert!(matches!(
+        bad.losses(&sw, &t_j),
+        Err(jouleon_core::Error::InvalidParameter(_))
+    ));
+}
+
+/// The reverse CLL template with V_1 ≥ n·V_2 is `Unsupported` like mode 1 (plan v2.11.0
+/// §1.3: the 50 % square-wave drive cannot step up in reverse).
+#[test]
+fn reverse_cll_template_step_up_is_unsupported() {
+    let op = cll(30.0, 150e3, PowerDirection::Reverse);
+    let t = BidirectionalCllTemplate::from_operating_point(&op, devices(&switches(&gan(), &si())));
+    assert!(
+        matches!(t, Err(jouleon_core::Error::Unsupported(_))),
+        "{t:?}"
+    );
+    let op = cll(40.0, 150e3, PowerDirection::Reverse);
+    let t = BidirectionalCllTemplate::from_operating_point(&op, devices(&switches(&gan(), &si())));
+    assert!(t.is_ok(), "{t:?}");
+}
+
+/// Generic example body diode (not a real part).
+fn body_diode() -> jouleon_core::losses::DiodeParams {
+    jouleon_core::losses::DiodeParams {
+        t_j_ref: 25.0,
+        v_f0_ref: 0.0,
+        v_f0_tc: 0.0,
+        r_f_ref: 1e-3,
+        r_f_tc: 0.0,
+        e_rec_ref: 0.0,
+        e_scaling: jouleon_core::losses::EnergyScaling::linear(10.0, 400.0, 25.0),
+    }
+}
+
+/// Mode 3 with dead time and C_oss (v2.11.0, plan §1.2): CLL 450 V → 30 V at 150 kHz (case
+/// `bidirectional-cll-time-domain`, exact turn-on current −5.7235 A), t_dead = 100 ns,
+/// C_oss = 1 nF on the driving bridge. In the circuit (no capacitances) the tank current
+/// commutates at once to the body diode, which carries Q_d ≈ 5.7 A·100 ns ≈ 0.57 µC until
+/// the switch turns on, against Q_req = 2·C_oss·450 V = 0.9 µC: the leg would have swung only
+/// Q_d/(2·C_oss) ≈ 285 V, so each driving switch turns on at V_r = 450 V − Q_d/(2·C_oss) and
+/// dissipates C_oss·V_r² per period. Here Q_d is integrated from the waveform of the body
+/// diode of each driving switch by the test itself (trapezoid over the recorded points in the
+/// dead time before the turn-on, from the gate timing of the template docs: P_a+ and P_b- turn
+/// on at t_dead after the period start, P_a- and P_b+ at T/2 + t_dead), and the added
+/// switching loss of the device model must be f_sw·C_oss·V_r² within 1 % (plan tolerance; the
+/// remaining difference is the location of the diode turn-on in the recorded points). The
+/// receiving bridge and the conduction losses are unchanged.
+#[test]
+fn mode3_dead_time_c_oss_turn_on_loss() {
+    use jouleon_core::circuit::losses::circuit_losses;
+    let (f, t_d, c_oss) = (150e3, 100e-9, 1e-9);
+    let o = BidirectionalCllOperatingPoint {
+        c_oss,
+        ..cll(30.0, f, PowerDirection::Forward)
+    };
+    let sw = switches(&gan(), &si());
+    let devs: Vec<TemplateDevice> = sw
+        .iter()
+        .map(|p| TemplateDevice::Mosfet {
+            params: p.clone(),
+            body_diode: Some(body_diode()),
+        })
+        .collect();
+    let mut t = BidirectionalCllTemplate::from_operating_point(&o, devs).unwrap();
+    t.t_dead = t_d;
+    let r = mode3(PeriodicTemplate::BidirectionalCll(t), f, 400.0);
+    let c = &r.template.circuit;
+    let w = &r.solution.waveforms;
+    let period = 1.0 / f;
+    let specs0: Vec<_> = r
+        .template
+        .devices
+        .iter()
+        .map(|d| {
+            let mut d = d.clone();
+            d.c_oss = 0.0;
+            d
+        })
+        .collect();
+    assert!(r.template.devices[..4].iter().all(|d| d.c_oss == c_oss));
+    let l0 = circuit_losses(c, w, (0.0, period), &specs0, &r.t_j).unwrap();
+    // Trapezoidal ∫ i dt of a recorded current over the segments inside [a, b], widened by
+    // 0.1 ns against the round-off of the event times (T/2 + t_d is not exactly
+    // representable); the diode current is ~0 (off-state leakage) outside its conduction.
+    let charge = |name: &str, a: f64, b: f64| {
+        let i = w.current(c, name).unwrap();
+        let ts = &w.times;
+        let eps = 1e-3 * t_d;
+        (1..ts.len())
+            .filter(|&k| ts[k - 1] >= a - eps && ts[k] <= b + eps)
+            .map(|k| 0.5 * (i[k] + i[k - 1]) * (ts[k] - ts[k - 1]))
+            .sum::<f64>()
+    };
+    let starts = [0.0, 0.5 * period, 0.5 * period, 0.0];
+    for (k, &t0) in starts.iter().enumerate() {
+        let name = RESONANT_SWITCH_NAMES[k];
+        let q_d = charge(&format!("{name}.body"), t0, t0 + t_d);
+        let v_r = 450.0 - q_d / (2.0 * c_oss);
+        let want = f * c_oss * v_r * v_r;
+        let got = r.losses.devices[k].losses.switching - l0.devices[k].losses.switching;
+        assert!(
+            rel(got, want) < 1e-2,
+            "{name}: {got} W vs {want} W (V_r {v_r} V)"
+        );
+        assert_eq!(
+            r.losses.devices[k].losses.conduction,
+            l0.devices[k].losses.conduction
+        );
+    }
+    for k in 4..8 {
+        assert_eq!(r.losses.devices[k].losses, l0.devices[k].losses, "{k}");
+    }
+    let mut bad = specs0.clone();
+    bad[0].c_oss = -1e-9;
+    assert!(matches!(
+        circuit_losses(c, w, (0.0, period), &bad, &r.t_j),
+        Err(jouleon_core::Error::InvalidParameter(_))
+    ));
 }

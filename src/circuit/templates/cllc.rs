@@ -53,7 +53,11 @@ use crate::Result;
 ///
 /// Devices: one per switch position in [`super::resonant::RESONANT_SWITCH_NAMES`] order
 /// (MOSFET or resistive switch; a body diode in every position for t_dead > 0); the energies
-/// scale at V_1 (primary) and V_2 (secondary). States: C_r1, the two winding currents, C_r2,
+/// scale at V_1 (primary) and V_2 (secondary). The operating point's `c_oss` goes to the
+/// [`crate::circuit::losses::DeviceSpec::c_oss`] of the driving bridge: with dead time, a
+/// turn-on after an incomplete swing (body-diode charge Q_d < 2·C_oss·V) costs C_oss·V_r²
+/// (the operating point's `t_dead` is for mode 1; the circuit uses this template's
+/// `t_dead`). States: C_r1, the two winding currents, C_r2,
 /// C_sn; the initial guess is the FHA solution at t = 0 (zero where the FHA has none).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CllcTemplate {
@@ -116,6 +120,7 @@ impl CllcTemplate {
             f_sw: op.f_sw,
             direction: op.direction,
             t_dead: self.t_dead,
+            c_oss: op.c_oss,
             k_snubber: self.k_snubber,
             devices: &self.devices,
             start: op.tank()?.start_state().ok(),

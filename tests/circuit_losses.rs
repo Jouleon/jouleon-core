@@ -95,6 +95,7 @@ fn mosfet_spec(name: &str, m: &MosfetParams, diode: Option<DiodeParams>) -> Devi
         switch: Some((name.into(), SwitchModel::Mosfet(m.clone()))),
         diode: diode.map(|d| (format!("{name}.body"), d)),
         v_commutation: None,
+        c_oss: 0.0,
     }
 }
 
@@ -306,6 +307,7 @@ fn igbt_reverse_current_is_an_error() {
         switch: Some(("S".into(), SwitchModel::Igbt(igbt))),
         diode: None,
         v_commutation: None,
+        c_oss: 0.0,
     };
     let w = (0.0, *res.times.last().unwrap());
     let e = circuit_losses(&ck, &res, w, &[spec], &[25.0]).unwrap_err();

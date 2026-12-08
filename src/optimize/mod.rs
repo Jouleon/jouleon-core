@@ -34,7 +34,9 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 pub use crate::circuit::Control;
-pub use sweep::{grid_sweep, pareto_front, Spacing, SweepAxis, SweepResult, MAX_SWEEP_POINTS};
+pub use sweep::{
+    grid_sweep, grid_sweep_values, pareto_front, Spacing, SweepAxis, SweepResult, MAX_SWEEP_POINTS,
+};
 
 use crate::{Error, Result};
 

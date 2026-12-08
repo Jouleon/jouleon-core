@@ -259,12 +259,14 @@ fn element_loss_breakdown_matches_closed_form() {
             switch: Some(("S".into(), SwitchModel::Mosfet(m.clone()))),
             diode: None,
             v_commutation: Some(v_dc),
+            c_oss: 0.0,
         },
         DeviceSpec {
             name: "F".into(),
             switch: None,
             diode: Some(("D".into(), dm.clone())),
             v_commutation: Some(v_dc),
+            c_oss: 0.0,
         },
     ];
     let w = (t, 2.0 * t);

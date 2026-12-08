@@ -96,8 +96,31 @@
 //! ending at the switching instant the FHA gives the magnetizing fundamental, 8/π² of that
 //! peak (−19 %).
 //!
-//! Outside the model: dead time and the output-capacitance charge of the ZVS transition,
-//! harmonics (the exact waveforms are not sinusoidal), the clamped reverse modulation of
+//! # ZVS transition (dead time, output capacitance)
+//!
+//! With [`ZvsTransition`] (`c_oss` > 0 and `t_dead` > 0 on the operating point) the turn-on of
+//! the driving bridge is evaluated after the dead time (v2.11.0, issue #246; derived here
+//! from the ideal leg, no literature coefficients). After the turn-off at θ = π the FHA tank
+//! current i(t) = Î·sin(φ − ωt) (I_off = Î·sin φ, driving-side units) charges the output
+//! capacitances of each leg; a leg needs Q_req = 2·C_oss·V for the full swing (one C_oss
+//! charged, one discharged, C_oss charge-equivalent per switch). The charge delivered after
+//! the turn-off is Q(t) = (Î/ω)·(cos(φ − ωt) − cos φ); it peaks at the current zero t_0 = φ/ω.
+//! The swing within the dead time t_d is ΔV = min(V, Q(min(t_d, t_0))/(2·C_oss)); for
+//! t_d > t_0 the reversed current swings the node back by ΔV_b = (Î/ω)·(1 − cos(ω·(t_d −
+//! t_0)))/(2·C_oss), so the switch turns on at V_r = V − max(ΔV − ΔV_b, 0). Full ZVS iff
+//! V_r = 0; the swing completes at t_tr = (φ − acos(cos φ + ω·Q_req/Î))/ω. The turn-on loss
+//! per driving switch is E_on = C_oss·V_r² (the energy of the capacitances dissipated in the
+//! channel, as in [`super::full_bridge`]), P = f_sw·E_on. In capacitive operation (φ ≤ 0)
+//! the hard turn-on with E_on,ref stays. Without dead time or C_oss the results are those
+//! of the model above, bit for bit.
+//!
+//! **The verdict carries the FHA error**: the switched current is 5–20 % off (above), so
+//! [`ZvsResult::zvs_margin`] = Q_avail/Q_req between 0.75 and 1.25 sets
+//! [`ZvsResult::margin_within_fha_error`] (use the circuit template, mode 3, there). Not
+//! modelled: body-diode conduction during the rest of the dead time (no V_SD in
+//! [`MosfetParams`]) and the voltage dependence of C_oss.
+//!
+//! Outside the model: harmonics (the exact waveforms are not sinusoidal), the clamped reverse modulation of
 //! Hillers et al. (eqs. 8–20, for reverse gains M_rev > 1), winding and core losses.
 
 use std::f64::consts::PI;
@@ -196,6 +219,161 @@ pub struct ResonantLosses {
     pub fha: ResonantFha,
     /// The [`RESONANT_SWITCHES`] switches in position order.
     pub switches: Vec<ResonantSwitch>,
+    /// ZVS transition of the driving bridge in the dead time (module docs); `None` without
+    /// dead time or output capacitance (`t_dead` = 0 or `c_oss` = 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zvs: Option<ZvsResult>,
+}
+
+/// Dead time and output capacitance of the driving bridge for the ZVS transition (module
+/// docs, "ZVS transition").
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ZvsTransition {
+    /// Charge-equivalent output capacitance C_oss per switch in F (finite, ≥ 0): the
+    /// capacitance that stores the charge Q_oss(V) of the datasheet at the bridge voltage,
+    /// C_oss = Q_oss/V.
+    pub c_oss: f64,
+    /// Dead time t_d between the turn-off of one switch of a leg and the turn-on of the other
+    /// in s (finite, ≥ 0).
+    pub t_dead: f64,
+}
+
+impl ZvsTransition {
+    /// `Some` when both `c_oss` and `t_dead` are > 0 (the transition is modelled), `None`
+    /// when either is 0; [`Error::InvalidParameter`] for a negative or non-finite value.
+    pub(crate) fn from_parts(conv: &str, c_oss: f64, t_dead: f64) -> Result<Option<Self>> {
+        for (name, x, unit) in [("c_oss", c_oss, "F"), ("t_dead", t_dead, "s")] {
+            if !(x.is_finite() && x >= 0.0) {
+                return Err(Error::InvalidParameter(format!(
+                    "{conv}: {name} = {x} {unit} must be finite and >= 0"
+                )));
+            }
+        }
+        Ok((c_oss > 0.0 && t_dead > 0.0).then_some(Self { c_oss, t_dead }))
+    }
+}
+
+/// Lower bound of the [`ZvsResult::zvs_margin`] band in which the ZVS verdict is within the
+/// FHA error of the switched current (dimensionless).
+pub const ZVS_MARGIN_UNCERTAIN_LOW: f64 = 0.75;
+/// Upper bound of that band (dimensionless).
+pub const ZVS_MARGIN_UNCERTAIN_HIGH: f64 = 1.25;
+
+/// Result of [`zvs_transition`] (module docs, "ZVS transition"), per leg of the driving
+/// bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ZvsResult {
+    /// Charge for the full swing of one leg, Q_req = 2·C_oss·V, in C.
+    pub q_required: f64,
+    /// Charge the tank current delivers before the dead time ends or the current reverses,
+    /// Q(min(t_d, t_0)) = (Î/ω)·(cos(φ − ω·min(t_d, t_0)) − cos φ), in C (0 for φ ≤ 0).
+    pub q_available: f64,
+    /// Q_avail/Q_req (dimensionless, ≥ 0); ≥ 1 is needed for ZVS.
+    pub zvs_margin: f64,
+    /// Time from the turn-off to the end of the full swing,
+    /// t_tr = (φ − acos(cos φ + ω·Q_req/Î))/ω, in s; `None` if the swing is not complete
+    /// within the dead time (or the current reverses first).
+    pub t_transition: Option<f64>,
+    /// Voltage across the switch at its turn-on, V_r = V − max(ΔV − ΔV_b, 0), in V (0: ZVS).
+    pub v_residual: f64,
+    /// Turn-on energy per driving switch, E_on = C_oss·V_r², in J. In capacitive operation
+    /// (φ ≤ 0) the losses use the hard turn-on with E_on,ref instead (module docs).
+    pub e_on: f64,
+    /// True when [`ZVS_MARGIN_UNCERTAIN_LOW`] < `zvs_margin` < [`ZVS_MARGIN_UNCERTAIN_HIGH`]:
+    /// the ZVS verdict is within the FHA error of the switched current (5–20 %, module docs);
+    /// simulate the circuit (mode 3) for a reliable answer. See [`Self::warning`].
+    pub margin_within_fha_error: bool,
+}
+
+impl ZvsResult {
+    /// Warning text when [`Self::margin_within_fha_error`] is set, else `None`.
+    pub fn warning(&self) -> Option<String> {
+        self.margin_within_fha_error.then(|| {
+            format!(
+                "ZVS margin Q_avail/Q_req = {:.3} is within the error of the first-harmonic \
+                 approximation ({ZVS_MARGIN_UNCERTAIN_LOW}…{ZVS_MARGIN_UNCERTAIN_HIGH}): the \
+                 ZVS verdict is uncertain, simulate the circuit (mode 3)",
+                self.zvs_margin
+            )
+        })
+    }
+}
+
+/// ZVS transition of a bridge leg in the dead time (module docs, "ZVS transition"): tank
+/// current amplitude `i_hat` (A, finite, ≥ 0) of i(t) = Î·sin(φ − ωt) after the turn-off,
+/// phase `phi` (rad, finite; > 0 inductive), switching frequency `f_sw` (Hz, finite, > 0),
+/// bridge DC voltage `v` (V, finite, > 0) and the dead time and output capacitance `zvs`
+/// (both > 0).
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for a value outside these ranges; [`Error::NonFinite`] for an
+/// overflow.
+pub fn zvs_transition(
+    i_hat: f64,
+    phi: f64,
+    f_sw: f64,
+    v: f64,
+    zvs: &ZvsTransition,
+) -> Result<ZvsResult> {
+    let ok = i_hat.is_finite()
+        && i_hat >= 0.0
+        && phi.is_finite()
+        && f_sw.is_finite()
+        && f_sw > 0.0
+        && v.is_finite()
+        && v > 0.0
+        && zvs.c_oss.is_finite()
+        && zvs.c_oss > 0.0
+        && zvs.t_dead.is_finite()
+        && zvs.t_dead > 0.0;
+    if !ok {
+        return Err(Error::InvalidParameter(format!(
+            "zvs_transition: i_hat = {i_hat} A (>= 0), phi = {phi} rad, f_sw = {f_sw} Hz (> 0), \
+             v = {v} V (> 0), c_oss = {} F (> 0), t_dead = {} s (> 0) must be finite",
+            zvs.c_oss, zvs.t_dead
+        )));
+    }
+    let (c, t_d) = (zvs.c_oss, zvs.t_dead);
+    let w = 2.0 * PI * f_sw;
+    let q_required = 2.0 * c * v;
+    let q = |t: f64| (i_hat / w) * ((phi - w * t).cos() - phi.cos());
+    let (q_available, t_transition, v_residual) = if phi > 0.0 && i_hat > 0.0 {
+        let t_0 = phi / w;
+        let q_available = q(t_d.min(t_0)).max(0.0);
+        let swing = (q_available / (2.0 * c)).min(v);
+        let back = if t_d > t_0 {
+            (i_hat / w) * (1.0 - (w * (t_d - t_0)).cos()) / (2.0 * c)
+        } else {
+            0.0
+        };
+        let x = phi.cos() + w * q_required / i_hat;
+        let t_tr = (x <= 1.0)
+            .then(|| (phi - x.acos()) / w)
+            .filter(|&t| t <= t_d);
+        (q_available, t_tr, v - (swing - back).max(0.0))
+    } else {
+        (0.0, None, v)
+    };
+    let zvs_margin = q_available / q_required;
+    let r = ZvsResult {
+        q_required,
+        q_available,
+        zvs_margin,
+        t_transition,
+        v_residual,
+        e_on: c * v_residual * v_residual,
+        margin_within_fha_error: zvs_margin > ZVS_MARGIN_UNCERTAIN_LOW
+            && zvs_margin < ZVS_MARGIN_UNCERTAIN_HIGH,
+    };
+    if [r.q_available, r.zvs_margin, r.v_residual, r.e_on]
+        .iter()
+        .all(|x| x.is_finite())
+    {
+        Ok(r)
+    } else {
+        Err(Error::NonFinite(format!("zvs_transition: {r:?}")))
+    }
 }
 
 impl ResonantLosses {
@@ -254,6 +432,8 @@ pub(crate) struct Tank {
     pub f_sw: f64,
     /// Power direction.
     pub direction: PowerDirection,
+    /// Dead time and output capacitance of the driving bridge (`None`: ZVS turn-on loss-free).
+    pub zvs: Option<ZvsTransition>,
 }
 
 /// Start state of a mode-3 template from the FHA (see `Tank::start_state`), V and A.
@@ -380,22 +560,11 @@ impl Tank {
     }
 
     /// What to change when the gain `m` is outside the FHA range of the tank (no-load gain
-    /// `g_max`): the reverse CLL is a series-resonant tank behind the magnetizing inductance,
-    /// whose gain stays below 1 at every frequency (Hillers et al. 2012, eq. (6); their
-    /// clamped modulation, eqs. 8–20, is not modelled); otherwise a gain above the tank's
-    /// range needs a lower f_sw (above 1 only below the series resonance f_r of the driving
+    /// `g_max`) (the reverse CLL with M_rev ≥ 1 is [`Error::Unsupported`] before, in
+    /// [`Self::solve`]): a gain above the tank's range needs a lower f_sw (above 1 only below the series resonance f_r of the driving
     /// side), a gain below it a higher one.
     fn unreachable_hint(&self, m: f64, g_max: f64) -> String {
         let reverse = self.direction == PowerDirection::Reverse;
-        if self.tank_2.is_none() && reverse {
-            return format!(
-                "in reverse the CLL is a series-resonant tank seen from the secondary (L_p \
-                 across the driving winding) and cannot step up: its gain V_1/(n·V_2) stays \
-                 below 1 at every frequency, so V_2 must exceed V_1/n = {} V; the clamped \
-                 reverse modulation for higher gains (Hillers et al. 2012) is not modelled",
-                self.v_1 / self.n
-            );
-        }
         let f_r = match (reverse, self.tank_2) {
             (true, Some((l_2, c_2))) => resonant_frequency(l_2, c_2),
             _ => resonant_frequency(self.l_1, self.c_1),
@@ -421,6 +590,17 @@ impl Tank {
     /// FHA result and phasors.
     fn solve(&self) -> Result<(ResonantFha, Phasors)> {
         let m = self.gain();
+        // The reverse CLL cannot step up (gain < 1 at every frequency, Hillers et al. 2012,
+        // eq. (6)); a gain ≥ 1 needs their clamped modulation, which is not implemented.
+        if self.tank_2.is_none() && self.direction == PowerDirection::Reverse && m >= 1.0 {
+            return Err(Error::Unsupported(format!(
+                "bidirectional CLL reverse with V_1 > n·V_2 needs the clamped modulation \
+                 (Hillers 2012 eq. 8–20); here V_1/(n·V_2) = {m:.4} (V_1 = {} V, \
+                 n·V_2 = {} V)",
+                self.v_1,
+                self.n * self.v_2
+            )));
+        }
         let z0 = (self.l_1 / self.c_1).sqrt();
         // Bisection on u = ln R over 18 decades around Z_0 for |H(R)| = M; |H| rises with R.
         let g = |u: f64| self.transfer(u.exp()) - m;
@@ -514,8 +694,20 @@ impl Tank {
     /// Mode-1 losses of the switches at junction temperatures `t_j` (°C, one per switch).
     pub(crate) fn losses(&self, switches: &[MosfetParams], t_j: &[f64]) -> Result<ResonantLosses> {
         check_switches(self.name, switches, t_j)?;
-        let fha = self.fha()?;
+        let (fha, ph) = self.solve()?;
         let reverse = self.direction == PowerDirection::Reverse;
+        // ZVS transition of the driving bridge (module docs): amplitude in driving-side units.
+        let zvs = match self.zvs {
+            Some(z) => {
+                let (i_hat, v_drive) = if reverse {
+                    (self.n * ph.i_d.abs(), self.v_2)
+                } else {
+                    (ph.i_d.abs(), self.v_1)
+                };
+                Some(zvs_transition(i_hat, fha.phi, self.f_sw, v_drive, &z)?)
+            }
+            None => None,
+        };
         let i_rms_1 = fha.i_1_rms / 2f64.sqrt();
         let i_rms_2 = fha.i_2_rms / 2f64.sqrt();
         let mut out = Vec::with_capacity(RESONANT_SWITCHES);
@@ -532,7 +724,12 @@ impl Tank {
                 // Turn-off loss for a forward current, hard turn-on loss for a forward
                 // current at turn-on (capacitive operation, φ < 0); module docs.
                 let e = fet.e_off_ref * i_off.max(0.0) + fet.e_on_ref * i_on.max(0.0);
-                (i_on, i_off, self.f_sw * e / fet.i_ref * (v / fet.v_ref))
+                let mut sw = self.f_sw * e / fet.i_ref * (v / fet.v_ref);
+                // Capacitive turn-on after an incomplete ZVS transition (inductive only).
+                if let Some(z) = zvs.filter(|_| fha.phi > 0.0) {
+                    sw += self.f_sw * z.e_on;
+                }
+                (i_on, i_off, sw)
             } else {
                 (0.0, 0.0, 0.0)
             };
@@ -546,7 +743,11 @@ impl Tank {
                 },
             });
         }
-        let res = ResonantLosses { fha, switches: out };
+        let res = ResonantLosses {
+            fha,
+            switches: out,
+            zvs,
+        };
         if res
             .switches
             .iter()
@@ -659,7 +860,128 @@ pub(crate) fn check_positive(conv: &str, name: &str, x: f64, unit: &str) -> Resu
     }
 }
 
+/// Serde helper: a zero `c_oss` or `t_dead` (the default) is omitted, so that operating
+/// points without the ZVS transition serialize as before.
+pub(crate) fn is_zero(x: &f64) -> bool {
+    *x == 0.0
+}
+
 /// Series resonant frequency 1/(2π·√(L·C)) in Hz of L (H) and C (F).
 pub(crate) fn resonant_frequency(l: f64, c: f64) -> f64 {
     1.0 / (2.0 * PI * (l * c).sqrt())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(got: f64, want: f64, rel: f64) {
+        assert!(
+            (got - want).abs() <= rel * want.abs(),
+            "got {got:e}, want {want:e} (rel {rel:e})"
+        );
+    }
+
+    fn zvs(c_oss: f64, t_dead: f64) -> ZvsTransition {
+        ZvsTransition { c_oss, t_dead }
+    }
+
+    /// Reference case `zvs-transition` (v2.11.0 plan §2), f = 100 kHz, V = 400 V. Hand
+    /// numbers from the formulas of the module docs, evaluated by a separate script and
+    /// confirmed there by a direct time integration of the leg node voltage
+    /// du/dt = Î·sin(φ − ωt)/(2·C_oss), clamped to [0, V] by the body diodes (2e5 steps over
+    /// the dead time, agreement better than 1e-9 relative):
+    /// - Î 10 A, φ 30°, C 500 pF, t_d 200 ns: I_off = 5 A, Q_req = 400 nC,
+    ///   t_tr = 83.865043 ns, V_r = 0.
+    /// - same, t_d 50 ns: Q = 243.15769 nC, V_r = 156.84231 V, E_on = 12.299755 µJ, four
+    ///   driving switches 4.9199020 W.
+    /// - Î 2 A, φ 10°, C 500 pF, t_d 200 ns: Q = 44.558241 nC, V_r = 355.44176 V,
+    ///   E_on = 63.169422 µJ.
+    /// - Î 2 A, φ 10°, C 100 pF, t_d 350 ns (> t_0 = 277.78 ns): Q(t_0) = 48.358424 nC,
+    ///   ΔV_b = 16.383891 V, V_r = 174.59177 V, E_on = 3.0482286 µJ.
+    /// - C 50 pF, t_d 350 ns: full swing at t_tr = 162.41456 ns, then the back-swing
+    ///   V_r = 32.767781 V.
+    #[test]
+    fn zvs_transition_reference_values() {
+        let (f, v) = (100e3, 400.0);
+        let phi30 = 30f64.to_radians();
+        let phi10 = 10f64.to_radians();
+
+        let r = zvs_transition(10.0, phi30, f, v, &zvs(500e-12, 200e-9)).unwrap();
+        close(10.0 * phi30.sin(), 5.0, 1e-12);
+        close(r.q_required, 400e-9, 1e-12);
+        close(r.t_transition.unwrap(), 83.865_043_09e-9, 1e-9);
+        assert_eq!((r.v_residual, r.e_on), (0.0, 0.0));
+        assert!(r.zvs_margin > 1.25 && !r.margin_within_fha_error);
+        assert!(r.warning().is_none());
+
+        let r = zvs_transition(10.0, phi30, f, v, &zvs(500e-12, 50e-9)).unwrap();
+        close(r.q_available, 243.157_690_5e-9, 1e-9);
+        close(r.v_residual, 156.842_309_5, 1e-9);
+        close(r.e_on, 12.299_755_03e-6, 1e-9);
+        close(4.0 * f * r.e_on, 4.919_902_012, 1e-9);
+        assert!(r.t_transition.is_none());
+        close(r.zvs_margin, 243.157_690_5e-9 / 400e-9, 1e-9);
+        assert!(!r.margin_within_fha_error);
+
+        let r = zvs_transition(2.0, phi10, f, v, &zvs(500e-12, 200e-9)).unwrap();
+        close(r.q_available, 44.558_241_23e-9, 1e-9);
+        close(r.v_residual, 355.441_758_8, 1e-9);
+        close(r.e_on, 63.169_421_94e-6, 1e-9);
+
+        let r = zvs_transition(2.0, phi10, f, v, &zvs(100e-12, 350e-9)).unwrap();
+        close(r.q_available, 48.358_424_10e-9, 1e-9);
+        // Back-swing ΔV_b = ΔV − (V − V_r) with ΔV = Q(t_0)/(2·C_oss) (a difference of two
+        // values of order 10² V, hence rel 1e-8 on the 16 V result).
+        close(
+            r.q_available / 200e-12 - (400.0 - r.v_residual),
+            16.383_890_64,
+            1e-8,
+        );
+        close(r.v_residual, 174.591_770_2, 1e-9);
+        close(r.e_on, 3.048_228_621e-6, 1e-9);
+        assert!(r.t_transition.is_none());
+
+        let r = zvs_transition(2.0, phi10, f, v, &zvs(50e-12, 350e-9)).unwrap();
+        close(r.t_transition.unwrap(), 162.414_563_8e-9, 1e-9);
+        close(r.v_residual, 32.767_781_28, 1e-9);
+    }
+
+    /// The warning band 0.75 < Q_avail/Q_req < 1.25: Î 10 A, φ 30°, C 500 pF; the swing of
+    /// Q_req = 400 nC takes 83.87 ns, so t_d = 80 ns gives a margin just below 1 (warning),
+    /// 50 ns 0.61 and 200 ns 2.2 (no warning). Capacitive operation (φ ≤ 0): no charge
+    /// before the current reverses, V_r = V.
+    #[test]
+    fn zvs_margin_warning_and_capacitive_operation() {
+        let (f, v) = (100e3, 400.0);
+        let phi = 30f64.to_radians();
+        let r = zvs_transition(10.0, phi, f, v, &zvs(500e-12, 80e-9)).unwrap();
+        assert!(r.zvs_margin > 0.9 && r.zvs_margin < 1.0, "{}", r.zvs_margin);
+        assert!(r.margin_within_fha_error);
+        assert!(r.warning().unwrap().contains("mode 3"));
+        assert!(r.v_residual > 0.0);
+
+        let r = zvs_transition(10.0, -phi, f, v, &zvs(500e-12, 80e-9)).unwrap();
+        assert_eq!((r.q_available, r.zvs_margin, r.v_residual), (0.0, 0.0, v));
+        close(r.e_on, 500e-12 * v * v, 1e-15);
+        assert!(r.t_transition.is_none());
+
+        for bad in [
+            zvs_transition(-1.0, phi, f, v, &zvs(500e-12, 80e-9)),
+            zvs_transition(1.0, f64::NAN, f, v, &zvs(500e-12, 80e-9)),
+            zvs_transition(1.0, phi, 0.0, v, &zvs(500e-12, 80e-9)),
+            zvs_transition(1.0, phi, f, 0.0, &zvs(500e-12, 80e-9)),
+            zvs_transition(1.0, phi, f, v, &zvs(0.0, 80e-9)),
+            zvs_transition(1.0, phi, f, v, &zvs(500e-12, 0.0)),
+        ] {
+            assert!(matches!(bad, Err(Error::InvalidParameter(_))), "{bad:?}");
+        }
+        assert!(ZvsTransition::from_parts("x", 0.0, 1e-7).unwrap().is_none());
+        assert!(ZvsTransition::from_parts("x", 1e-9, 0.0).unwrap().is_none());
+        assert!(ZvsTransition::from_parts("x", 1e-9, 1e-7)
+            .unwrap()
+            .is_some());
+        assert!(ZvsTransition::from_parts("x", -1e-9, 1e-7).is_err());
+        assert!(ZvsTransition::from_parts("x", 1e-9, f64::INFINITY).is_err());
+    }
 }

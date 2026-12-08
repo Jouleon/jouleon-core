@@ -56,9 +56,11 @@ pub use half_bridge::{
     HalfBridgeThermalResult,
 };
 pub use push_pull::{push_pull_losses, PushPullLosses, PushPullOperatingPoint, PushPullWaveforms};
+pub use resonant::zvs_transition;
 pub use resonant::{
     PowerDirection, ResonantFha, ResonantLosses, ResonantSharedHeatsinkResult, ResonantSwitch,
-    ResonantThermalResult, RESONANT_SWITCHES,
+    ResonantThermalResult, ZvsResult, ZvsTransition, RESONANT_SWITCHES, ZVS_MARGIN_UNCERTAIN_HIGH,
+    ZVS_MARGIN_UNCERTAIN_LOW,
 };
 
 use crate::thermal::SharedHeatsink;

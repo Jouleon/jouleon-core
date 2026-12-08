@@ -159,13 +159,47 @@ pub fn grid_sweep(
     objective: &mut dyn FnMut(&[f64]) -> Result<Evaluation>,
     observer: &mut dyn FnMut(OptimizeProgress) -> Control,
 ) -> Result<SweepResult> {
-    if axes.is_empty() || axes.len() > MAX_AXES {
+    check_axis_count(axes.len())?;
+    let axis_values: Vec<Vec<f64>> = axes.iter().map(SweepAxis::values).collect::<Result<_>>()?;
+    grid_sweep_values(&axis_values, objective, observer)
+}
+
+fn check_axis_count(n: usize) -> Result<()> {
+    if n == 0 || n > MAX_AXES {
         return Err(Error::InvalidParameter(format!(
-            "grid_sweep: {} axes, needs 1 to {MAX_AXES}",
-            axes.len()
+            "grid_sweep: {n} axes, needs 1 to {MAX_AXES}"
         )));
     }
-    let axis_values: Vec<Vec<f64>> = axes.iter().map(SweepAxis::values).collect::<Result<_>>()?;
+    Ok(())
+}
+
+/// [`grid_sweep`] over explicit axis values: evaluates `objective` on the full grid of the 1 to
+/// 3 value lists `axis_values` (each in its axis' unit, run in the given order, row-major with
+/// the last axis fastest) and records every point, including failed ones.
+/// [`SweepResult::axis_values`] is a copy of `axis_values`.
+///
+/// Errors: [`Error::InvalidParameter`] for no or more than 3 axes, an empty axis, a non-finite
+/// value or more than [`MAX_SWEEP_POINTS`] points; [`Error::Cancelled`] when `observer` returns
+/// [`Control::Stop`].
+pub fn grid_sweep_values(
+    axis_values: &[Vec<f64>],
+    objective: &mut dyn FnMut(&[f64]) -> Result<Evaluation>,
+    observer: &mut dyn FnMut(OptimizeProgress) -> Control,
+) -> Result<SweepResult> {
+    check_axis_count(axis_values.len())?;
+    for (k, values) in axis_values.iter().enumerate() {
+        if values.is_empty() {
+            return Err(Error::InvalidParameter(format!(
+                "grid_sweep: axis {k} has no values"
+            )));
+        }
+        if let Some(v) = values.iter().find(|v| !v.is_finite()) {
+            return Err(Error::InvalidParameter(format!(
+                "grid_sweep: axis {k} has the non-finite value {v}"
+            )));
+        }
+    }
+    let axes = axis_values.len();
     let total = axis_values
         .iter()
         .try_fold(1usize, |acc, v| acc.checked_mul(v.len()))
@@ -177,8 +211,8 @@ pub fn grid_sweep(
         })?;
     let mut points = Vec::with_capacity(total);
     let mut failed = 0;
-    let mut digit = vec![0usize; axes.len()];
-    let mut x = vec![0.0; axes.len()];
+    let mut digit = vec![0usize; axes];
+    let mut x = vec![0.0; axes];
     for _ in 0..total {
         for (k, values) in axis_values.iter().enumerate() {
             x[k] = values[digit[k]];
@@ -227,7 +261,7 @@ pub fn grid_sweep(
         }
     }
     Ok(SweepResult {
-        axis_values,
+        axis_values: axis_values.to_vec(),
         points,
     })
 }

@@ -21,6 +21,19 @@
 //!   E = E_ref·(I/I_ref)·(V/V_ref) like [`MosfetParams::switching_loss`]; IGBT and diode
 //!   energies use their [`crate::losses::EnergyScaling`].
 //!
+//! - **Output capacitance at a ZVS turn-on** ([`DeviceSpec::c_oss`] > 0, v2.11.0): the circuit
+//!   has no C_oss, so in the dead time the current commutates at once to the antiparallel
+//!   diode, whose conducted charge Q_d = ∫ i_diode dt (from the diode's turn-on to the
+//!   switch turn-on) is the charge that would have swung the two output capacitances of the
+//!   leg in the real circuit. The swing is complete when Q_d ≥ 2·C_oss·V; otherwise the switch
+//!   turns on at V_r = max(0, V − Q_d/(2·C_oss)) and dissipates E = C_oss·V_r² (the stored
+//!   energy of the capacitances, as in mode 1, [`crate::topology::resonant`] "ZVS
+//!   transition"). V is [`DeviceSpec::v_commutation`], else the largest blocking voltage
+//!   of the diode in the window. A diode that conducts since the start of the record is
+//!   followed back periodically from the end of the window (the window is one period of a
+//!   periodic steady state). The current is taken unchanged by the missing capacitances
+//!   (valid while the swing is short against the period).
+//!
 //! The energy balance ([`PowerBalance`]) is computed from the circuit elements themselves:
 //! sources deliver = resistors, switches and diodes dissipate + stored energy change / T.
 
@@ -63,6 +76,16 @@ pub struct DeviceSpec {
     /// differ by about V_drop/V_dc (e.g. 1.9e-3 for 0.09 V of channel drop at 48 V).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v_commutation: Option<f64>,
+    /// Charge-equivalent output capacitance C_oss of the switch in F (finite, ≥ 0; C_oss =
+    /// Q_oss/V at the commutation voltage). With a diode element, a zero-voltage turn-on after
+    /// a diode charge Q_d < 2·C_oss·V costs C_oss·V_r² with V_r = V − Q_d/(2·C_oss) (module
+    /// docs); 0 (default, omitted in files): a ZVS turn-on is loss-free.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub c_oss: f64,
+}
+
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
 }
 
 /// Losses of one device, period averages in W.
@@ -132,8 +155,16 @@ struct Part {
 /// Hard-switched (current A, voltage V) pairs of one element: (turn-on, turn-off).
 type HardEvents = (Vec<(f64, f64)>, Vec<(f64, f64)>);
 
-/// Per device: spec, switch part, switch hard events, diode part, diode hard turn-offs.
-type PreparedDevice = (DeviceSpec, Part, HardEvents, Part, Vec<(f64, f64)>);
+/// Per device: spec, switch part, switch hard events, diode part, diode hard turn-offs,
+/// C_oss energies (J) of the incomplete ZVS turn-ons of the switch.
+type PreparedDevice = (
+    DeviceSpec,
+    Part,
+    HardEvents,
+    Part,
+    Vec<(f64, f64)>,
+    Vec<f64>,
+);
 
 struct Prepared {
     period: f64,
@@ -213,22 +244,34 @@ fn prepare(
                 )));
             }
         }
-        let (sp, se) = match &d.switch {
+        if !(d.c_oss.is_finite() && d.c_oss >= 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "{}.c_oss = {} F must be finite and >= 0",
+                d.name, d.c_oss
+            )));
+        }
+        let (sp, se, js) = match &d.switch {
             Some((n, _)) => {
                 let j = element(c, n, false)?;
-                (part(j), events(j, 1.0, d.v_commutation))
+                (part(j), events(j, 1.0, d.v_commutation), Some(j))
             }
-            None => Default::default(),
+            None => (Part::default(), HardEvents::default(), None),
         };
-        let (dp, de) = match &d.diode {
+        let (dp, de, jd) = match &d.diode {
             Some((n, _)) => {
                 let j = element(c, n, true)?;
                 // Reverse recovery at turn-off: blocking voltage is −v_ak.
-                (part(j), events(j, -1.0, d.v_commutation).1)
+                (part(j), events(j, -1.0, d.v_commutation).1, Some(j))
             }
-            None => Default::default(),
+            None => (Part::default(), Vec::new(), None),
         };
-        out.push((d.clone(), sp, se, dp, de));
+        let e_oss = match (js, jd) {
+            (Some(js), Some(jd)) if d.c_oss > 0.0 => {
+                zvs_oss_energies(c, res, (t_a, t_b), js, jd, d.c_oss, d.v_commutation)
+            }
+            _ => Vec::new(),
+        };
+        out.push((d.clone(), sp, se, dp, de, e_oss));
     }
 
     // Power balance.
@@ -236,7 +279,7 @@ fn prepare(
     for (j, e) in c.elements.iter().enumerate() {
         let v = res.element_voltage(c, j);
         let i = &res.element_currents[j];
-        let p = res.integrate(&v, Some(i), t_a, t_b) / period;
+        let p = res.average_power(c, j, t_a, t_b)?;
         match e.kind {
             ElementKind::VoltageSource(_) | ElementKind::CurrentSource(_) => p_src -= p,
             ElementKind::Resistor { .. }
@@ -283,6 +326,74 @@ fn prepare(
     })
 }
 
+/// C_oss energies (J) of the zero-voltage turn-ons of switch element `js` in the window whose
+/// antiparallel diode `jd` conducted before (module docs, "Output capacitance at a ZVS
+/// turn-on"): E = c_oss·V_r², V_r = max(0, V − Q_d/(2·c_oss)), V = `v_com` or the largest
+/// blocking voltage of the diode in the window. Turn-ons with V_r = 0 give no entry.
+fn zvs_oss_energies(
+    c: &Circuit,
+    res: &SwitchingResult,
+    (t_a, t_b): (f64, f64),
+    js: usize,
+    jd: usize,
+    c_oss: f64,
+    v_com: Option<f64>,
+) -> Vec<f64> {
+    let tol = res.abs_tol;
+    let i_d = &res.element_currents[jd];
+    let on_d = &res.on_states[jd];
+    let q = |a: f64, b: f64| {
+        if b > a {
+            res.integrate_where(i_d, None, a, b, |k| on_d[k])
+        } else {
+            0.0
+        }
+    };
+    let diode_on: Vec<_> = res
+        .events
+        .iter()
+        .filter(|e| e.element == jd && e.on)
+        .collect();
+    // Blocking voltage of the diode: the largest −v_ak in the window (the leg voltage).
+    let v = v_com.unwrap_or_else(|| {
+        let (a, b) = (res.voltage(c.elements[jd].a), res.voltage(c.elements[jd].b));
+        (0..res.times.len())
+            .filter(|&k| res.times[k] >= t_a && res.times[k] <= t_b)
+            .map(|k| b[k] - a[k])
+            .fold(0.0, f64::max)
+    });
+    let mut out = Vec::new();
+    for e in res.events.iter().filter(|e| e.element == js && e.on) {
+        // A zero-voltage turn-on (not a hard event of `events` above) into the conducting
+        // diode: the diode is on on the segment that ends at the event.
+        if !(e.t >= t_a && e.t < t_b) || e.voltage > tol {
+            continue;
+        }
+        let k = res.times.partition_point(|&s| s < e.t);
+        if k == 0 || !on_d[k] {
+            continue;
+        }
+        let q_d = match diode_on.iter().rev().find(|d| d.t <= e.t) {
+            Some(d) => q(d.t, e.t),
+            // Conducting since the start of the record: the charge since the window start
+            // plus, periodically, that after the last diode turn-on of the window.
+            None => {
+                q(t_a, e.t)
+                    + diode_on
+                        .iter()
+                        .rev()
+                        .find(|d| d.t > e.t && d.t <= t_b)
+                        .map_or(0.0, |d| q(d.t, t_b))
+            }
+        };
+        let v_r = (v - q_d / (2.0 * c_oss)).max(0.0);
+        if v_r > 0.0 {
+            out.push(c_oss * v_r * v_r);
+        }
+    }
+    out
+}
+
 impl Prepared {
     fn evaluate(&self, t_j: &[f64]) -> Result<CircuitLosses> {
         Ok(self.evaluate_elements(t_j)?.0)
@@ -300,7 +411,7 @@ impl Prepared {
         let tp = self.period;
         let mut devices = Vec::new();
         let mut elements = Vec::new();
-        for ((spec, sp, se, dp, de), &t) in self.devices.iter().zip(t_j) {
+        for ((spec, sp, se, dp, de, e_oss), &t) in self.devices.iter().zip(t_j) {
             let mut l = Losses::default();
             if let Some((n, model)) = &spec.switch {
                 let (conduction, switching) = match model {
@@ -333,6 +444,8 @@ impl Prepared {
                         ((g.v_ce0(t)? * sp.q + g.r_ce(t)? * sp.i2t) / tp, e / tp)
                     }
                 };
+                // Capacitive turn-on after an incomplete ZVS transition (C_oss).
+                let switching = switching + e_oss.iter().sum::<f64>() / tp;
                 l.conduction += conduction;
                 l.switching += switching;
                 elements.push(ElementLosses {
