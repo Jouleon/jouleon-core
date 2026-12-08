@@ -532,3 +532,142 @@ fn errors_cancel_and_runaway() {
     );
     assert!(matches!(r, Err(Error::ThermalRunaway { device: 0, .. })));
 }
+
+// ---------------------------------------------------------------------------------------------
+// v2.10.0: attached one-node models (buck inductor) and the rainflow hysteresis option
+// ---------------------------------------------------------------------------------------------
+
+/// An attached RC node with constant loss P from ambient: T(t) = T_a + R·P·(1 − e^(−t/(RC)))
+/// at every sample (the per-step update is the exact solution, so only rounding remains). The
+/// main model is unaffected (one-way coupling): its source follows its own closed form.
+#[test]
+fn attached_node_rc_step_is_exact() {
+    let (r, c, p, t_a) = (3.0, 4.0, 5.0, 30.0);
+    let mut f =
+        ThermalTransient::foster(&Foster::new(vec![FosterElement { r: 2.0, tau: 0.5 }]).unwrap())
+            .unwrap();
+    let att = [AttachedThermal {
+        r_th: r,
+        c_th: c,
+        reference: AttachedReference::Ambient,
+    }];
+    let res = simulate_mission_attached(
+        &flat(40.0),
+        &mut f,
+        &att,
+        |_, _, t| {
+            assert_eq!(t.len(), 2);
+            Ok(vec![10.0, p])
+        },
+        &opts(0.07, t_a),
+        &mut |_| Control::Continue,
+    )
+    .unwrap();
+    assert_eq!(res.t_j.len(), 2);
+    for (&t, &tl) in res.time.iter().zip(&res.t_j[1]) {
+        let want = t_a + r * p * (1.0 - (-t / (r * c)).exp());
+        assert!((tl - want).abs() < 1e-9 * r * p, "t = {t}: {tl} vs {want}");
+    }
+    for (&t, &tj) in res.time.iter().zip(&res.t_j[0]) {
+        let want = t_a + 10.0 * 2.0 * (1.0 - (-t / 0.5).exp());
+        assert!((tj - want).abs() < 1e-9 * 20.0);
+    }
+    assert!((res.energy[1] - p * 40.0).abs() < 1e-9 * p * 40.0);
+    assert_eq!(res.cycles.len(), 2);
+}
+
+/// Massless attached node on the heat-sink node of a shared heat sink: T_L = T_s + R·P at every
+/// step; at the steady state T_s = T_a + R_sa·(P_1 + P_2) (the inductor loss does not heat the
+/// sink).
+#[test]
+fn attached_node_on_heatsink_reference() {
+    let sink = SharedHeatsink {
+        devices: vec![
+            HeatsinkDevice {
+                junction_case: Foster::new(vec![FosterElement { r: 0.5, tau: 0.01 }]).unwrap(),
+                r_case_sink: 0.2,
+            },
+            HeatsinkDevice {
+                junction_case: Foster::new(vec![FosterElement { r: 0.5, tau: 0.01 }]).unwrap(),
+                r_case_sink: 0.2,
+            },
+        ],
+        r_sink_ambient: 0.4,
+    };
+    let mut th = ThermalTransient::shared_heatsink(&sink, 0.0, ThermalScheme::Exponential).unwrap();
+    // Node numbering of `SharedHeatsink::transient_network`: the sink is node 2n (n = 2).
+    let sink_node = 4;
+    let att = [AttachedThermal {
+        r_th: 8.0,
+        c_th: 0.0,
+        reference: AttachedReference::Node(sink_node),
+    }];
+    let res = simulate_mission_attached(
+        &flat(2.0),
+        &mut th,
+        &att,
+        |_, _, _| Ok(vec![10.0, 20.0, 3.0]),
+        &opts(0.01, 25.0),
+        &mut |_| Control::Continue,
+    )
+    .unwrap();
+    let t_s = 25.0 + 0.4 * 30.0;
+    let last = *res.t_j[2].last().unwrap();
+    assert!((last - (t_s + 8.0 * 3.0)).abs() < 1e-6, "{last}");
+    // Out-of-range node and negative R are rejected.
+    let bad = [AttachedThermal {
+        r_th: 1.0,
+        c_th: 0.0,
+        reference: AttachedReference::Node(99),
+    }];
+    assert!(simulate_mission_attached(
+        &flat(1.0),
+        &mut th,
+        &bad,
+        |_, _, _| Ok(vec![0.0, 0.0, 0.0]),
+        &opts(0.1, 25.0),
+        &mut |_| Control::Continue
+    )
+    .is_err());
+}
+
+/// The hysteresis option removes swings below the threshold before counting: a square load
+/// with a small ripple on top counts the ripple cycles only without the filter.
+#[test]
+fn rainflow_hysteresis_option() {
+    let mut f =
+        ThermalTransient::foster(&Foster::new(vec![FosterElement { r: 1.0, tau: 0.05 }]).unwrap())
+            .unwrap();
+    // Loss: 100 W / 0 W square with period 2 s, plus ±2 W at 10 Hz → ΔT ≈ 100 K cycles with
+    // ≈ 1 K ripple cycles on top.
+    let loss = |t: f64, _: &[f64], _: &[f64]| {
+        let base: f64 = if (t % 2.0) < 1.0 { 100.0 } else { 0.0 };
+        let ripple = if ((t * 10.0) % 1.0) < 0.5 { 2.0 } else { -2.0 };
+        Ok(vec![(base + ripple).max(0.0)])
+    };
+    let plain = simulate_mission(&flat(10.0), &mut f, loss, &opts(0.01, 25.0)).unwrap();
+    let o = MissionOptions {
+        rainflow_hysteresis: 10.0,
+        ..opts(0.01, 25.0)
+    };
+    let filtered = simulate_mission(&flat(10.0), &mut f, loss, &o).unwrap();
+    let count = |c: &[RainflowCycle]| c.iter().map(|c| c.count).sum::<f64>();
+    assert!(count(&plain.cycles[0]) > 40.0);
+    // Five load periods: 4.5 big cycles in full + start/end half cycles.
+    assert!(
+        count(&filtered.cycles[0]) <= 6.0,
+        "{}",
+        count(&filtered.cycles[0])
+    );
+    assert!(filtered.cycles[0].iter().all(|c| c.range >= 10.0));
+    assert!(simulate_mission(
+        &flat(1.0),
+        &mut f,
+        loss,
+        &MissionOptions {
+            rainflow_hysteresis: -1.0,
+            ..opts(0.1, 25.0)
+        }
+    )
+    .is_err());
+}

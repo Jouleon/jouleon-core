@@ -48,6 +48,7 @@ fn inductor(core: SteinmetzParams, ac: AcResistanceFactor) -> InductorParams {
             alpha_t: 0.0,
             ac_factor: ac,
         },
+        steinmetz_t: None,
     }
 }
 

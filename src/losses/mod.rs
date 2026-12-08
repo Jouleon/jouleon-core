@@ -22,29 +22,36 @@ pub mod igbt;
 pub mod magnetics;
 pub mod magnetics_design;
 pub mod table;
+pub mod transformer_design;
 pub mod validity;
 pub mod waveform;
 
 pub use igbt::{DiodeParams, EnergyScaling, IgbtParams, SwitchOperatingPoint};
 pub use magnetics::{
-    closed_period_equivalent_frequencies, dowell_factor, dowell_factor_real,
-    piecewise_linear_equivalent_frequencies, resistivity, triangle_current_spectrum,
+    closed_period_equivalent_frequencies, dowell_factor, dowell_factor_real, dowell_layer_factor,
+    dowell_layer_loss, piecewise_linear_equivalent_frequencies, resistivity,
+    triangle_current_spectrum, triangle_dcm_equivalent_frequencies,
     triangle_equivalent_frequencies, triangle_remainder_bound, AcFactorTable, AcResistanceFactor,
     CoreLoss, CurrentSpectrum, DowellWinding, HarmonicLoss, InductorLosses, InductorParams,
-    SteinmetzParams, WindingLoss, WindingLossBreakdown, WindingResistance, COPPER_RHO_20,
-    COPPER_TC,
+    SteinmetzParams, SteinmetzTemperature, WindingLoss, WindingLossBreakdown, WindingResistance,
+    COPPER_RHO_20, COPPER_TC,
 };
 pub use magnetics_design::{
     b_sat_at, fringing_factor, mclyman_surface_coefficient, propose_design,
-    propose_design_with_limits, AirGap, BsatPoint, Conductor, CoreGeometry, DesignCandidate,
-    DesignLimits, DesignMaterial, DesignProposal, DesignTarget, DesignWarning, Excitation,
-    FieldSolverOverrides, MagneticDesign, MagneticDesignResult, Reluctance, WindingDesign,
-    WindingLayout, DESIGN_HARMONICS, MCLYMAN_DELTA_T_MAX, MCLYMAN_EXPONENT,
+    propose_design_with_limits, AirGap, BsatPoint, Conductor, CoreGeometry, DcBiasLossFactor,
+    DesignCandidate, DesignLimits, DesignMaterial, DesignProposal, DesignTarget, DesignWarning,
+    Excitation, FieldSolverOverrides, MagneticDesign, MagneticDesignResult, PermeabilityBias,
+    Reluctance, WindingDesign, WindingLayout, DESIGN_HARMONICS, MCLYMAN_DELTA_T_MAX,
+    MCLYMAN_EXPONENT, PERMEABILITY_DROP_WARNING,
 };
 
 use crate::Result;
 use igbt::{check_finite, check_non_negative, check_positive, slope_resistance};
 pub use table::{Extrapolation, SwitchingEnergyTable, TableValue};
+pub use transformer_design::{
+    LayerMmf, TransformerDesign, TransformerDesignResult, TransformerExcitation,
+    TransformerOverrides, TransformerWinding, TransformerWindingResult, WindingSection,
+};
 pub use validity::{
     dc_bias_warnings, junction_temperature_warning, saturation_warning, FitQuantity, LossTotal,
     LossWarning, SteinmetzFitRange, DC_BIAS_RATIO_THRESHOLD,

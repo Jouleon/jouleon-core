@@ -36,6 +36,7 @@ fn example_inductor() -> InductorParams {
             alpha_t: 0.0,
             ac_factor: AcResistanceFactor::None,
         },
+        steinmetz_t: None,
     }
 }
 

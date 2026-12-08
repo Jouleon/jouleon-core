@@ -26,14 +26,19 @@ use crate::circuit::Control;
 use crate::thermal::ThermalTransient;
 use crate::{Error, Result};
 
+pub mod lifetime;
 pub mod profile;
 pub mod rainflow;
 
 #[cfg(test)]
 mod verification;
 
+pub use lifetime::{mission_lifetime, LifetimeModel, LifetimeResult};
 pub use profile::{Interpolation, LoadProfile};
-pub use rainflow::{rainflow, reversals, RainflowCycle};
+pub use rainflow::{
+    rainflow, rainflow_hysteresis, rainflow_repeating, reversals, reversals_hysteresis,
+    RainflowCycle,
+};
 
 /// Where the ambient temperature of a mission comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -75,6 +80,50 @@ pub struct MissionOptions {
     /// Largest number of steps (`≥ 1`); a longer mission is rejected before it starts.
     /// Default 5·10⁷.
     pub max_steps: usize,
+    /// Range threshold of the rainflow hysteresis filter in K (finite, `≥ 0`;
+    /// [`rainflow::reversals_hysteresis`]): swings below it are removed before counting.
+    /// Default 0 (no filter).
+    #[serde(default)]
+    pub rainflow_hysteresis: f64,
+}
+
+/// A lumped one-node thermal model attached to a mission (e.g. an inductor): heat capacity
+/// `c_th` and resistance `r_th` to a reference node. The coupling is one-way, as in mode 1:
+/// the attached loss does not heat the reference node.
+///
+/// Per step h with the loss P held constant and the reference temperature T_ref taken at the
+/// end of the step, the exact solution of `C·dT/dt = P − (T − T_ref)/R` is
+/// `T₁ = T_ref + (T₀ − T_ref)·e^(−h/τ) + R·P·(1 − e^(−h/τ))`, τ = R·C; with `c_th = 0` (or
+/// `r_th = 0`) the node follows `T = T_ref + R·P`. It starts at the ambient temperature of the
+/// first step.
+///
+/// Accuracy: the update is exact for a loss and reference that are constant over the step.
+/// The loss is evaluated at the start-of-step temperatures and the reference is taken at the
+/// step end, so with a temperature-dependent loss or a moving reference the scheme is first
+/// order in h (as the electro-thermal coupling of the main network). With `c_th = 0` this is
+/// one fixed-point (Picard) step per time step: the node lags the converged
+/// `T = T_ref + R·P(T)` by one step. One-way coupling: with
+/// [`AttachedReference::Node`] on a heat sink, the sink (and the junctions on it) are cooler
+/// by `R_sa·P_attached` than with the attached loss included.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AttachedThermal {
+    /// Thermal resistance to the reference node in K/W (finite, ≥ 0).
+    pub r_th: f64,
+    /// Heat capacity in J/K (finite, ≥ 0).
+    pub c_th: f64,
+    /// The reference node.
+    pub reference: AttachedReference,
+}
+
+/// Reference node of an [`AttachedThermal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachedReference {
+    /// The ambient temperature of the step.
+    Ambient,
+    /// Node `i` of the main model ([`ThermalTransient::node_temperatures`], e.g. the heat-sink
+    /// node of a shared heat sink).
+    Node(usize),
 }
 
 impl Default for MissionOptions {
@@ -87,6 +136,7 @@ impl Default for MissionOptions {
             record_nodes: false,
             t_j_max: 1000.0,
             max_steps: 50_000_000,
+            rainflow_hysteresis: 0.0,
         }
     }
 }
@@ -132,6 +182,11 @@ pub struct MissionResult {
     pub energy: Vec<f64>,
     /// Rainflow cycles of `T_j(t)` per source over all steps (range ΔT_j in K, mean in °C).
     pub cycles: Vec<Vec<RainflowCycle>>,
+    /// Rainflow cycles per source of one pass of the mission repeated without end
+    /// ([`rainflow::rainflow_repeating`]: the residue of `cycles` closed into full cycles);
+    /// the basis of [`lifetime::mission_lifetime`].
+    #[serde(default)]
+    pub cycles_repeating: Vec<Vec<RainflowCycle>>,
     /// Number of time steps.
     pub steps: usize,
 }
@@ -167,6 +222,30 @@ where
 pub fn simulate_mission_observed<F>(
     profile: &LoadProfile,
     thermal: &mut ThermalTransient,
+    loss_fn: F,
+    options: &MissionOptions,
+    observer: &mut dyn FnMut(MissionProgress) -> Control,
+) -> Result<MissionResult>
+where
+    F: FnMut(f64, &[f64], &[f64]) -> Result<Vec<f64>>,
+{
+    simulate_mission_attached(profile, thermal, &[], loss_fn, options, observer)
+}
+
+/// [`simulate_mission_observed`] with further one-node heat sources `attached`
+/// ([`AttachedThermal`]) after the sources of `thermal`: `loss_fn` gets and returns one
+/// temperature / loss per source of `thermal` followed by one per attached node, and every
+/// result series (junction temperatures, losses, extremes, energies, rainflow cycles) has
+/// these extra entries at the end.
+///
+/// # Errors
+///
+/// As [`simulate_mission_observed`], plus [`Error::InvalidParameter`] for an attached node
+/// with a negative or non-finite R or C or a reference node outside the main model.
+pub fn simulate_mission_attached<F>(
+    profile: &LoadProfile,
+    thermal: &mut ThermalTransient,
+    attached: &[AttachedThermal],
     mut loss_fn: F,
     options: &MissionOptions,
     observer: &mut dyn FnMut(MissionProgress) -> Control,
@@ -175,6 +254,28 @@ where
     F: FnMut(f64, &[f64], &[f64]) -> Result<Vec<f64>>,
 {
     profile.validate()?;
+    for (k, a) in attached.iter().enumerate() {
+        if !(a.r_th.is_finite() && a.r_th >= 0.0 && a.c_th.is_finite() && a.c_th >= 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "attached node {k}: r_th = {} K/W and c_th = {} J/K must be finite and >= 0",
+                a.r_th, a.c_th
+            )));
+        }
+        if let AttachedReference::Node(i) = a.reference {
+            if i >= thermal.node_count() {
+                return Err(Error::InvalidParameter(format!(
+                    "attached node {k}: reference node {i} out of range ({} nodes)",
+                    thermal.node_count()
+                )));
+            }
+        }
+    }
+    if !(options.rainflow_hysteresis.is_finite() && options.rainflow_hysteresis >= 0.0) {
+        return Err(Error::InvalidParameter(format!(
+            "rainflow_hysteresis = {} K must be finite and >= 0",
+            options.rainflow_hysteresis
+        )));
+    }
     let o = options;
     if !(o.h_max.is_finite() && o.h_max > 0.0) {
         return Err(Error::InvalidParameter(format!(
@@ -219,7 +320,8 @@ where
     let period = profile.period();
     let t_end = profile.duration();
 
-    let ns = thermal.source_count();
+    let n_main = thermal.source_count();
+    let ns = n_main + attached.len();
     let nn = if o.record_nodes {
         thermal.node_count()
     } else {
@@ -250,10 +352,13 @@ where
         t_j_min: vec![f64::INFINITY; ns],
         energy: vec![0.0; ns],
         cycles: Vec::new(),
+        cycles_repeating: Vec::new(),
         steps: 0,
     };
     let mut revs = vec![rainflow::Reversals::default(); ns];
+    let mut t_att = vec![t_a0; attached.len()];
     let mut t_j = thermal.t_j();
+    t_j.extend_from_slice(&t_att);
     let track = |t_j: &[f64], res: &mut MissionResult, revs: &mut [rainflow::Reversals]| {
         for k in 0..ns {
             res.t_j_max[k] = res.t_j_max[k].max(t_j[k]);
@@ -301,9 +406,29 @@ where
                         "loss function returned a non-finite loss {x} W at t = {t0} s"
                     )));
                 }
-                thermal.step(h, &p, t_a)?;
+                thermal.step(h, &p[..n_main], t_a)?;
                 steps += 1;
+                for (k, a) in attached.iter().enumerate() {
+                    let t_ref = match a.reference {
+                        AttachedReference::Ambient => t_a,
+                        AttachedReference::Node(i) => thermal.node_temperatures()[i],
+                    };
+                    let rp = a.r_th * p[n_main + k];
+                    let tau = a.r_th * a.c_th;
+                    t_att[k] = if tau > 0.0 {
+                        let e = (-h / tau).exp();
+                        t_ref + (t_att[k] - t_ref) * e + rp * (1.0 - e)
+                    } else {
+                        t_ref + rp
+                    };
+                    if !t_att[k].is_finite() {
+                        return Err(Error::NonFinite(format!(
+                            "attached node {k} temperature at t = {t1} s"
+                        )));
+                    }
+                }
                 t_j = thermal.t_j();
+                t_j.extend_from_slice(&t_att);
                 for k in 0..ns {
                     if t_j[k] > o.t_j_max {
                         return Err(Error::ThermalRunaway {
@@ -345,9 +470,17 @@ where
         }
     }
     res.steps = steps;
-    res.cycles = revs
+    let revs = revs
         .into_iter()
-        .map(|r| rainflow::rainflow_reversals(&r.into_vec()))
+        .map(|r| rainflow::reversals_hysteresis(&r.into_vec(), o.rainflow_hysteresis))
+        .collect::<Result<Vec<_>>>()?;
+    res.cycles = revs
+        .iter()
+        .map(|r| rainflow::rainflow_reversals(r))
+        .collect();
+    res.cycles_repeating = revs
+        .iter()
+        .map(|r| rainflow::rainflow_repeating(r))
         .collect();
     Ok(res)
 }

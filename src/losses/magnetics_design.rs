@@ -21,6 +21,38 @@
 //! B(t)   = L · i(t) / (N · A_e)                  (flux linkage λ = L·i = N·A_e·B)
 //! ```
 //!
+//! # Permeability roll-off (DC bias)
+//!
+//! With [`DesignMaterial::mu_bias`] the core is non-linear: the incremental permeability falls
+//! with the core field strength, μ_Δ(H) = μ_r·ratio(|H|) ([`PermeabilityBias`]), and the
+//! single-valued curve B(H) = μ0·μ_r·∫₀^H ratio dh replaces B = μ0·μ_r·H. The core field at a
+//! winding current i follows from the magnetic circuit (Ampère's law with the gap)
+//!
+//! ```text
+//! N·i = H·(l_e − l_g) + B(H)·l_g/(μ0·F)
+//! ```
+//!
+//! solved for H by bisection (monotone). The flux densities of the result (B_dc, ΔB = B(i_max)
+//! − B(i_min), B̂) come from this curve and the core loss uses ΔB. The excitation imposes the
+//! current, so a lower L lowers ΔB and the core loss of that current; in a converter the
+//! voltage is imposed and the ripple grows by L_0/L_secant instead, so a design whose
+//! [`MagneticDesignResult::l_secant`] is below the inductance its operating point assumes
+//! underestimates the core loss by about (L_secant/L)^β; the designer warns when μ at the
+//! peak current falls below half of μ_r ([`DesignWarning::PermeabilityDrop`]). The proposal requires
+//! `l_dc ≥ L_target` (gapped cores: the gap is re-solved). [`MagneticDesignResult::l_dc`] is the incremental
+//! inductance N·A_e·dB/di at I_dc (small-signal), [`MagneticDesignResult::l_secant`] the secant
+//! N·A_e·ΔB/ΔI over the swing; [`Reluctance::l`] stays the initial inductance. Limitation: the
+//! curve is the anhysteretic, reversible one of the catalogue (DC bias curves are measured with
+//! a small AC signal), minor loops are not modelled. An inductance override
+//! ([`FieldSolverOverrides::inductance`]) keeps the design linear.
+//!
+//! # Core-loss temperature and bias factors
+//!
+//! The loss density is `P_v = P_v,iGSE · k_bias(H_dc) · c_T(T)` with the optional measured bias
+//! factor [`DcBiasLossFactor`] (Mühlethaler et al., IEEE TPEL 27(2), 2012) and the temperature
+//! polynomial [`SteinmetzTemperature`] evaluated at the component temperature inside the
+//! temperature fixed point.
+//!
 //! # Fringing factor
 //!
 //! McLyman, *Transformer and Inductor Design Handbook*, 3rd ed. (Marcel Dekker 2004), chapter 8
@@ -76,7 +108,8 @@
 //! [`MagneticDesignResult::warnings`] where a model is used outside its validity
 //! ([`DesignWarning`]): DC bias above half the AC swing and B̂ above B_sat(T)
 //! ([`dc_bias_warnings`]: Steinmetz / iGSE parameters are fitted to unbiased excitation,
-//! Mühlethaler et al., IEEE TPEL 27(2), 2012), the operating point outside the material's
+//! Mühlethaler et al., IEEE TPEL 27(2), 2012; not raised when the material has a measured
+//! [`DcBiasLossFactor`]), a permeability drop below [`PERMEABILITY_DROP_WARNING`] at the peak, the operating point outside the material's
 //! Steinmetz fit range when one is given ([`MagneticDesign::evaluate_with_fit_range`],
 //! [`DesignLimits::fit_range`]), a temperature outside the B_sat(T)
 //! table (the end value is held, which is not conservative for ferrite whose B_sat keeps
@@ -88,10 +121,12 @@ use super::igbt::{check_finite, check_non_negative, check_positive, check_t_j};
 #[cfg(doc)]
 use super::magnetics::dowell_factor_real;
 use super::magnetics::{
-    triangle_current_spectrum, AcFactorTable, AcResistanceFactor, CurrentSpectrum, DowellWinding,
-    SteinmetzParams, WindingResistance, MU_0,
+    check_dcm_fractions, steinmetz_t_factor, triangle_current_spectrum, AcFactorTable,
+    AcResistanceFactor, CurrentSpectrum, DowellWinding, SteinmetzParams, SteinmetzTemperature,
+    WindingResistance, MU_0,
 };
-use super::validity::{dc_bias_warnings, LossWarning, SteinmetzFitRange};
+use super::validity::{dc_bias_warnings, saturation_warning, LossWarning, SteinmetzFitRange};
+use super::waveform::periodic_current_spectrum;
 use crate::{Error, Result};
 
 /// Number of harmonics of a triangular current in the winding-loss sum of
@@ -107,6 +142,11 @@ pub fn mclyman_surface_coefficient() -> f64 {
 
 /// Exponent of McLyman's surface temperature-rise model ΔT ∝ ψ^0.826 (dimensionless).
 pub const MCLYMAN_EXPONENT: f64 = 0.826;
+
+/// Ratio μ_Δ/μ_r at the peak current below which [`DesignWarning::PermeabilityDrop`] is raised
+/// (dimensionless). 0.5 is an engineering rule of thumb (powder-core makers design for
+/// 50…80 % of the initial permeability at full load), not a literature limit.
+pub const PERMEABILITY_DROP_WARNING: f64 = 0.5;
 
 /// Temperature above which the fixed point of [`MagneticDesign::evaluate`] is reported as
 /// thermal runaway, in °C.
@@ -147,6 +187,13 @@ pub enum DesignWarning {
         t_min: f64,
         /// Highest temperature of the table in °C.
         t_max: f64,
+    },
+    /// The incremental permeability at the peak current has dropped to `ratio`·μ_r (below
+    /// [`PERMEABILITY_DROP_WARNING`]): the inductance at the peak is far below its initial value
+    /// and the ripple grows; check the design against saturation.
+    PermeabilityDrop {
+        /// μ_Δ/μ_r at the peak current (dimensionless).
+        ratio: f64,
     },
     /// The temperature rise `delta_t` in K exceeds `delta_t_max` in K
     /// ([`MCLYMAN_DELTA_T_MAX`]): McLyman's surface model is extrapolated.
@@ -266,17 +313,41 @@ pub struct BsatPoint {
 /// Magnetic properties of a core material for the designer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesignMaterial {
-    /// Initial relative permeability μ_r (dimensionless; linear core, no DC-bias roll-off).
-    /// Range: finite, ≥ 1.
+    /// Initial relative permeability μ_r (dimensionless; the roll-off with DC bias is
+    /// [`Self::mu_bias`]). Range: finite, ≥ 1.
     pub mu_r: f64,
     /// Saturation flux density over core temperature: at least one point, temperatures
     /// strictly increasing. Linear interpolation, constant beyond the end points.
     pub b_sat: Vec<BsatPoint>,
     /// Steinmetz parameters (k in W/m³ with f in Hz and B̂ in T).
     pub steinmetz: SteinmetzParams,
+    /// Drop of the incremental permeability with the core field strength (DC bias), μ_Δ(H) =
+    /// μ_r · ratio(H); `None`: linear core (μ_r at every field strength). Module
+    /// documentation, "Permeability roll-off".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mu_bias: Option<PermeabilityBias>,
+    /// Temperature factor of the core loss, `P_v(T) = P_v · c_T(T)`; `None`: c_T = 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steinmetz_t: Option<SteinmetzTemperature>,
+    /// Measured factor of the core loss over the DC field strength (k_i·k_bias(H_dc));
+    /// `None`: DC bias does not change the loss density (warned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bias_loss: Option<DcBiasLossFactor>,
 }
 
 impl DesignMaterial {
+    /// A linear material without roll-off, temperature or bias loss factor.
+    pub fn linear(mu_r: f64, b_sat: Vec<BsatPoint>, steinmetz: SteinmetzParams) -> Self {
+        Self {
+            mu_r,
+            b_sat,
+            steinmetz,
+            mu_bias: None,
+            steinmetz_t: None,
+            bias_loss: None,
+        }
+    }
+
     /// Checks the ranges stated on the fields.
     pub fn validate(&self) -> Result<()> {
         check_finite("material mu_r", self.mu_r)?;
@@ -287,6 +358,15 @@ impl DesignMaterial {
             )));
         }
         check_bsat_table(&self.b_sat)?;
+        if let Some(b) = &self.mu_bias {
+            b.validate()?;
+        }
+        if let Some(st) = &self.steinmetz_t {
+            st.validate()?;
+        }
+        if let Some(k) = &self.bias_loss {
+            k.validate()?;
+        }
         self.steinmetz.validate()
     }
 
@@ -310,6 +390,190 @@ impl DesignMaterial {
     pub fn b_sat_at(&self, t: f64) -> Result<f64> {
         self.validate()?;
         b_sat_at(&self.b_sat, t)
+    }
+}
+
+/// Number of Simpson panels of [`PermeabilityBias::b`] for a roll-off exponent other than 2.
+const ROLLOFF_SIMPSON_PANELS: usize = 512;
+
+/// Roll-off of the incremental permeability with the core field strength H (DC bias):
+/// `μ_Δ(H) = μ_r · ratio(|H|)`, `ratio(0) = 1`, non-increasing. Module documentation,
+/// "Permeability roll-off".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PermeabilityBias {
+    /// `ratio(H) = 1 / (1 + (|H|/h_half)^exponent)`: the catalogue fit
+    /// `%μ = 1/(a + b·H^c)` of powder-core manufacturers (e.g. Magnetics Inc., powder core
+    /// catalogue, "DC bias" curve fits, H in Oe) normalised to `a = 0.01`, so
+    /// `h_half = (a/b)^(1/c)` in Oe × 1000/(4π) A/m per Oe and `exponent = c`.
+    Rolloff {
+        /// Field strength where μ has dropped to half, in A/m. Range: finite, > 0.
+        h_half: f64,
+        /// Exponent c (dimensionless). Range: finite, > 0.
+        exponent: f64,
+    },
+    /// Tabulated `ratio(H)`: field strengths `h` in A/m (finite, ≥ 0, strictly increasing,
+    /// starting at 0) and ratios (finite, in (0, 1], non-increasing, `ratio[0] = 1`); linear
+    /// between the points, the last ratio held above the table.
+    Table {
+        /// Field strengths in A/m.
+        h: Vec<f64>,
+        /// μ_Δ/μ_r at `h` (dimensionless).
+        ratio: Vec<f64>,
+    },
+}
+
+impl PermeabilityBias {
+    /// Checks the ranges stated on the variants.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            PermeabilityBias::Rolloff { h_half, exponent } => {
+                check_positive("permeability roll-off h_half (A/m)", *h_half)?;
+                check_positive("permeability roll-off exponent", *exponent)
+            }
+            PermeabilityBias::Table { h, ratio } => {
+                if h.is_empty() || h.len() != ratio.len() {
+                    return Err(Error::InvalidParameter(format!(
+                        "permeability table needs equal, non-zero lengths, got {} and {}",
+                        h.len(),
+                        ratio.len()
+                    )));
+                }
+                if h[0] != 0.0 || ratio[0] != 1.0 {
+                    return Err(Error::InvalidParameter(
+                        "permeability table must start at H = 0 A/m with ratio 1".into(),
+                    ));
+                }
+                for (&x, &r) in h.iter().zip(ratio) {
+                    check_non_negative("permeability table H (A/m)", x)?;
+                    if !(r.is_finite() && r > 0.0 && r <= 1.0) {
+                        return Err(Error::InvalidParameter(format!(
+                            "permeability table ratio must be in (0, 1], got {r}"
+                        )));
+                    }
+                }
+                if h.windows(2).any(|w| w[1] <= w[0]) || ratio.windows(2).any(|w| w[1] > w[0]) {
+                    return Err(Error::InvalidParameter(
+                        "permeability table: H strictly increasing, ratio non-increasing".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// `μ_Δ/μ_r` at the field strength `h` in A/m (finite; the sign is ignored).
+    pub fn ratio(&self, h: f64) -> f64 {
+        let h = h.abs();
+        match self {
+            PermeabilityBias::Rolloff { h_half, exponent } => {
+                1.0 / (1.0 + (h / h_half).powf(*exponent))
+            }
+            PermeabilityBias::Table { h: hs, ratio } => {
+                let n = hs.len();
+                if h >= hs[n - 1] {
+                    return ratio[n - 1];
+                }
+                let k = hs.partition_point(|&x| x <= h) - 1;
+                let w = (h - hs[k]) / (hs[k + 1] - hs[k]);
+                ratio[k] * (1.0 - w) + ratio[k + 1] * w
+            }
+        }
+    }
+
+    /// Flux density in T of the single-valued curve `B(H) = μ0·μ_r·∫₀^H ratio(h) dh` for the
+    /// initial relative permeability `mu_r` and the field strength `h` in A/m (odd in H).
+    /// Closed form `μ0·μ_r·h_half·atan(H/h_half)` for the roll-off with exponent 2, exact
+    /// trapezoids for the table, composite Simpson (512 panels) otherwise.
+    pub fn b(&self, mu_r: f64, h: f64) -> f64 {
+        let sign = h.signum();
+        let x = h.abs();
+        let integral = match self {
+            PermeabilityBias::Rolloff { h_half, exponent } if *exponent == 2.0 => {
+                h_half * (x / h_half).atan()
+            }
+            PermeabilityBias::Rolloff { .. } => {
+                let n = ROLLOFF_SIMPSON_PANELS;
+                let dx = x / n as f64;
+                let mut sum = self.ratio(0.0) + self.ratio(x);
+                for k in 1..n {
+                    let w = if k % 2 == 1 { 4.0 } else { 2.0 };
+                    sum += w * self.ratio(k as f64 * dx);
+                }
+                sum * dx / 3.0
+            }
+            PermeabilityBias::Table { h: hs, ratio } => {
+                let mut acc = 0.0;
+                let mut prev = (0.0, 1.0);
+                for (&hk, &rk) in hs.iter().zip(ratio).skip(1) {
+                    if hk >= x {
+                        let r = self.ratio(x);
+                        acc += 0.5 * (prev.1 + r) * (x - prev.0);
+                        prev = (x, r);
+                        break;
+                    }
+                    acc += 0.5 * (prev.1 + rk) * (hk - prev.0);
+                    prev = (hk, rk);
+                }
+                if x > prev.0 {
+                    acc += prev.1 * (x - prev.0);
+                }
+                acc
+            }
+        };
+        sign * MU_0 * mu_r * integral
+    }
+}
+
+/// Measured multiplier of the core-loss density over the DC field strength of the core
+/// (Mühlethaler, Biela, Kolar, Ecklebe, "Core losses under the DC bias condition based on
+/// Steinmetz parameters", IEEE TPEL 27(2), 2012: the Steinmetz premagnetisation graph). Only
+/// the coefficient changes, `k_i → k_i·k_bias(H_dc)`; α and β are kept (a simplification of
+/// the SPG, where β also changes). Linear between the points, end values held.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DcBiasLossFactor {
+    /// DC field strengths in A/m (finite, ≥ 0, strictly increasing, at least one).
+    pub h_dc: Vec<f64>,
+    /// Loss factors at `h_dc` (dimensionless, finite, > 0; 1 at H_dc = 0).
+    pub factor: Vec<f64>,
+}
+
+impl DcBiasLossFactor {
+    /// Checks the ranges stated on the fields.
+    pub fn validate(&self) -> Result<()> {
+        if self.h_dc.is_empty() || self.h_dc.len() != self.factor.len() {
+            return Err(Error::InvalidParameter(format!(
+                "bias loss table needs equal, non-zero lengths, got {} and {}",
+                self.h_dc.len(),
+                self.factor.len()
+            )));
+        }
+        for (&h, &k) in self.h_dc.iter().zip(&self.factor) {
+            check_non_negative("bias loss H_dc (A/m)", h)?;
+            check_positive("bias loss factor", k)?;
+        }
+        if self.h_dc.windows(2).any(|w| w[1] <= w[0]) {
+            return Err(Error::InvalidParameter(
+                "bias loss H_dc must be strictly increasing".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The factor at the DC field strength `h_dc` in A/m (sign ignored).
+    pub fn at(&self, h_dc: f64) -> f64 {
+        let h = h_dc.abs();
+        let (x, y) = (&self.h_dc, &self.factor);
+        let n = x.len();
+        if h <= x[0] {
+            return y[0];
+        }
+        if h >= x[n - 1] {
+            return y[n - 1];
+        }
+        let k = x.partition_point(|&v| v <= h) - 1;
+        let w = (h - x[k]) / (x[k + 1] - x[k]);
+        y[k] * (1.0 - w) + y[k + 1] * w
     }
 }
 
@@ -706,6 +970,19 @@ pub enum Excitation {
         /// Rise fraction D (dimensionless). Range: (0, 1).
         duty: f64,
     },
+    /// Discontinuous conduction: the current rises from 0 to `i_peak` during D_rise·T, falls
+    /// back to 0 during D_fall·T and stays 0 for the rest of the period (e.g. the inductor of
+    /// a non-synchronous buck or boost in DCM, or a flyback in DCM).
+    TriangleDcm {
+        /// Switching frequency f in Hz. Range: finite, > 0.
+        f: f64,
+        /// Peak current in A. Range: finite, ≥ 0.
+        i_peak: f64,
+        /// Rise fraction D_rise (dimensionless). Range: > 0.
+        d_rise: f64,
+        /// Fall fraction D_fall (dimensionless). Range: > 0, D_rise + D_fall ≤ 1.
+        d_fall: f64,
+    },
 }
 
 impl Excitation {
@@ -733,6 +1010,38 @@ impl Excitation {
                 }
                 Ok(())
             }
+            Excitation::TriangleDcm {
+                f,
+                i_peak,
+                d_rise,
+                d_fall,
+            } => {
+                check_positive("excitation f (Hz)", f)?;
+                check_non_negative("excitation i_peak (A)", i_peak)?;
+                check_dcm_fractions(d_rise, d_fall)
+            }
+        }
+    }
+
+    /// Lowest and highest current of the period in A.
+    fn current_range(&self) -> (f64, f64) {
+        match *self {
+            Excitation::Sine {
+                i_dc, i_peak_ac, ..
+            } => (i_dc - i_peak_ac, i_dc + i_peak_ac),
+            Excitation::Triangle { i_dc, delta_i, .. } => {
+                (i_dc - 0.5 * delta_i, i_dc + 0.5 * delta_i)
+            }
+            Excitation::TriangleDcm { i_peak, .. } => (0.0, i_peak),
+        }
+    }
+
+    /// Frequency f in Hz.
+    pub fn f(&self) -> f64 {
+        match *self {
+            Excitation::Sine { f, .. }
+            | Excitation::Triangle { f, .. }
+            | Excitation::TriangleDcm { f, .. } => f,
         }
     }
 
@@ -743,13 +1052,20 @@ impl Excitation {
                 i_dc, i_peak_ac, ..
             } => i_dc.abs() + i_peak_ac,
             Excitation::Triangle { i_dc, delta_i, .. } => i_dc.abs() + 0.5 * delta_i,
+            Excitation::TriangleDcm { i_peak, .. } => i_peak,
         }
     }
 
-    /// Mean current I_dc in A.
+    /// Mean current I_dc in A (`i_peak·(D_rise + D_fall)/2` in DCM).
     pub fn i_dc(&self) -> f64 {
         match *self {
             Excitation::Sine { i_dc, .. } | Excitation::Triangle { i_dc, .. } => i_dc,
+            Excitation::TriangleDcm {
+                i_peak,
+                d_rise,
+                d_fall,
+                ..
+            } => 0.5 * i_peak * (d_rise + d_fall),
         }
     }
 
@@ -769,6 +1085,29 @@ impl Excitation {
                 delta_i,
                 duty,
             } => triangle_current_spectrum(f, i_dc, delta_i, duty, DESIGN_HARMONICS),
+            Excitation::TriangleDcm {
+                f,
+                i_peak,
+                d_rise,
+                d_fall,
+            } => {
+                let period = 1.0 / f;
+                let t1 = d_rise * period;
+                let t2 = ((d_rise + d_fall) * period).min(period);
+                if t2 < period {
+                    periodic_current_spectrum(
+                        &[0.0, t1, t2, period],
+                        &[0.0, i_peak, 0.0, 0.0],
+                        DESIGN_HARMONICS,
+                    )
+                } else {
+                    periodic_current_spectrum(
+                        &[0.0, t1, period],
+                        &[0.0, i_peak, 0.0],
+                        DESIGN_HARMONICS,
+                    )
+                }
+            }
         }
     }
 }
@@ -851,6 +1190,27 @@ pub struct MagneticDesignResult {
     /// is used inside its range.
     #[serde(default)]
     pub warnings: Vec<DesignWarning>,
+    /// Incremental inductance at the mean current, `N·A_e·dB/dI` at I_dc, in H (equals
+    /// `reluctance.l` for a linear core).
+    #[serde(default)]
+    pub l_dc: f64,
+    /// Secant inductance over the current swing, `N·A_e·ΔB/ΔI`, in H (the inductance that sets
+    /// the ripple; `l_dc` without swing).
+    #[serde(default)]
+    pub l_secant: f64,
+    /// Core field strength at the mean current in A/m.
+    #[serde(default)]
+    pub h_dc: f64,
+    /// μ_Δ/μ_r at the peak current (dimensionless; 1 for a linear core).
+    #[serde(default)]
+    pub mu_ratio_peak: f64,
+    /// Core-loss factor of the DC bias, k_bias(H_dc) (dimensionless; 1 without a table).
+    #[serde(default)]
+    pub k_bias: f64,
+    /// Core-loss temperature factor c_T at the component temperature (dimensionless; 1
+    /// without [`DesignMaterial::steinmetz_t`]).
+    #[serde(default)]
+    pub c_t: f64,
 }
 
 impl MagneticDesign {
@@ -1001,28 +1361,54 @@ impl MagneticDesign {
         let layout = self.winding.layout(&self.core)?;
         let winding = self.winding_resistance_of(&layout)?;
         let n_ae = f64::from(self.winding.turns) * self.core.a_e;
-        let b_per_a = rel.l / n_ae;
-        let steinmetz = &self.material.steinmetz;
-        let (f, b_ac, p_v_core) = match *excitation {
-            Excitation::Sine { f, i_peak_ac, .. } => {
-                let b_ac = b_per_a * i_peak_ac;
-                (f, b_ac, steinmetz.p_v_sine(f, b_ac)?)
-            }
-            Excitation::Triangle {
-                f, delta_i, duty, ..
-            } => {
-                let delta_b = b_per_a * delta_i;
-                (f, 0.5 * delta_b, steinmetz.p_v_triangle(f, delta_b, duty)?)
-            }
+        let curve = self.flux_curve(&rel);
+        let (i_lo, i_hi) = excitation.current_range();
+        let (b_lo, _) = curve.at(i_lo)?;
+        let (b_hi, _) = curve.at(i_hi)?;
+        let i_dc = excitation.i_dc();
+        let (b_dc, h_dc) = curve.at(i_dc)?;
+        let b_dc = finite("DC flux density (T)", b_dc)?;
+        let delta_b = finite("flux swing (T)", b_hi - b_lo)?;
+        let b_peak = finite("peak flux density (T)", b_hi.abs().max(b_lo.abs()))?;
+        let i_peak = excitation.i_peak();
+        let l_dc = finite("incremental inductance (H)", curve.l_incremental(i_dc)?)?;
+        let l_secant = if i_hi > i_lo {
+            finite("secant inductance (H)", n_ae * delta_b / (i_hi - i_lo))?
+        } else {
+            l_dc
         };
-        let p_core = finite("core loss (W)", p_v_core * self.core.v_e)?;
+        let mu_ratio_peak = curve.mu_ratio(if i_hi.abs() >= i_lo.abs() { i_hi } else { i_lo })?;
+        let steinmetz = &self.material.steinmetz;
+        let (b_ac, p_v_ref) = match *excitation {
+            Excitation::Sine { f, .. } => {
+                let b_ac = 0.5 * delta_b;
+                (b_ac, steinmetz.p_v_sine(f, b_ac)?)
+            }
+            Excitation::Triangle { f, duty, .. } => {
+                (0.5 * delta_b, steinmetz.p_v_triangle(f, delta_b, duty)?)
+            }
+            Excitation::TriangleDcm {
+                f, d_rise, d_fall, ..
+            } => (
+                0.5 * delta_b,
+                steinmetz.p_v_triangle_dcm(f, delta_b, d_rise, d_fall)?,
+            ),
+        };
+        let k_bias = self.material.bias_loss.as_ref().map_or(1.0, |k| k.at(h_dc));
+        let p_v_ref = finite("core-loss density (W/m³)", p_v_ref * k_bias)?;
+        let st = self.material.steinmetz_t.as_ref();
+        let p_core_at = |t: f64| -> Result<(f64, f64)> {
+            let c_t = steinmetz_t_factor(st, t)?;
+            Ok((finite("core loss (W)", p_v_ref * c_t * self.core.v_e)?, c_t))
+        };
         let spectrum = excitation.spectrum()?;
         let coef = mclyman_surface_coefficient();
         let mut t = t_ambient;
         let mut iterations = 0;
-        let (p_winding, extrapolated) = loop {
+        let (p_core, c_t, p_winding, extrapolated) = loop {
             iterations += 1;
             let wl = winding.loss(&spectrum, t)?;
+            let (p_core, _) = p_core_at(t)?;
             let p = p_core + wl.p;
             let t_new = t_ambient + coef * (p / self.core.a_surface).powf(MCLYMAN_EXPONENT);
             if !t_new.is_finite() || t_new > T_RUNAWAY {
@@ -1032,20 +1418,24 @@ impl MagneticDesign {
             t = t_new;
             if done {
                 let wl = winding.loss(&spectrum, t)?;
-                break (wl.p, wl.extrapolated);
+                let (p_core, c_t) = p_core_at(t)?;
+                break (p_core, c_t, wl.p, wl.extrapolated);
             }
             if iterations >= 200 {
                 return Err(Error::NoConvergence { iterations });
             }
         };
-        let i_peak = excitation.i_peak();
-        let b_peak = b_per_a * i_peak;
+        let p_v_core = p_v_ref * c_t;
         let b_sat = self.material.b_sat_at(t)?;
         let i_rms = spectrum.i_rms_total();
-        let (f_r_fundamental, _) = winding.f_r(f, t)?;
-        let b_dc = finite("DC flux density (T)", b_per_a * excitation.i_dc())?;
+        let (f_r_fundamental, _) = winding.f_r(excitation.f(), t)?;
         let b_ac = finite("AC flux density (T)", b_ac)?;
-        let mut warnings: Vec<DesignWarning> = dc_bias_warnings(b_dc, 2.0 * b_ac, Some(b_sat))?
+        let mut loss_warnings = dc_bias_warnings(b_dc, delta_b, None)?;
+        if self.material.bias_loss.is_some() {
+            loss_warnings.retain(|w| !matches!(w, LossWarning::DcBiasNotModelled { .. }));
+        }
+        loss_warnings.extend(saturation_warning(b_peak, b_sat)?);
+        let mut warnings: Vec<DesignWarning> = loss_warnings
             .into_iter()
             .map(|warning| DesignWarning::Loss { warning })
             .collect();
@@ -1053,13 +1443,21 @@ impl MagneticDesign {
             let fit = match *excitation {
                 Excitation::Sine { f, .. } => range.check(f, b_ac, t)?,
                 Excitation::Triangle { f, duty, .. } => {
-                    range.check_triangle(f, 2.0 * b_ac, duty, t)?
+                    range.check_triangle(f, delta_b, duty, t)?
                 }
+                Excitation::TriangleDcm {
+                    f, d_rise, d_fall, ..
+                } => range.check_triangle_dcm(f, delta_b, d_rise, d_fall, t)?,
             };
             warnings.extend(
                 fit.into_iter()
                     .map(|warning| DesignWarning::Loss { warning }),
             );
+        }
+        if mu_ratio_peak < PERMEABILITY_DROP_WARNING {
+            warnings.push(DesignWarning::PermeabilityDrop {
+                ratio: mu_ratio_peak,
+            });
         }
         if self.material.b_sat_outside_table(t) {
             let p = &self.material.b_sat;
@@ -1080,7 +1478,7 @@ impl MagneticDesign {
             layout,
             i_peak,
             i_rms,
-            b_peak: finite("peak flux density (T)", b_peak)?,
+            b_peak,
             b_dc,
             b_ac,
             b_sat,
@@ -1097,7 +1495,97 @@ impl MagneticDesign {
             t,
             iterations,
             warnings,
+            l_dc,
+            l_secant,
+            h_dc,
+            mu_ratio_peak,
+            k_bias,
+            c_t,
         }))
+    }
+
+    /// The B(i) relation of the design: linear (`B = L·i/(N·A_e)`) without roll-off or with
+    /// an inductance override, otherwise the magnetic circuit with μ_Δ(H).
+    fn flux_curve<'a>(&'a self, rel: &Reluctance) -> FluxCurve<'a> {
+        FluxCurve {
+            design: self,
+            l_linear: rel.l,
+            fringing: rel.fringing_factor,
+            nonlinear: if self.overrides.inductance.is_none() {
+                self.material.mu_bias.as_ref()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// B(i) of a [`MagneticDesign`] (module documentation, "Permeability roll-off").
+struct FluxCurve<'a> {
+    design: &'a MagneticDesign,
+    l_linear: f64,
+    fringing: f64,
+    nonlinear: Option<&'a PermeabilityBias>,
+}
+
+impl FluxCurve<'_> {
+    fn n_ae(&self) -> f64 {
+        f64::from(self.design.winding.turns) * self.design.core.a_e
+    }
+
+    /// Core flux density in T and core field strength in A/m at the winding current `i` in A.
+    fn at(&self, i: f64) -> Result<(f64, f64)> {
+        let d = self.design;
+        let mu_r = d.material.mu_r;
+        let Some(bias) = self.nonlinear else {
+            let b = self.l_linear * i / self.n_ae();
+            return Ok((b, b / (MU_0 * mu_r)));
+        };
+        let l_core = d.core.l_e - d.gap.l_g;
+        let gap = d.gap.l_g / (MU_0 * self.fringing);
+        let nis = f64::from(d.winding.turns) * i.abs();
+        let mmf = |h: f64| h * l_core + bias.b(mu_r, h) * gap;
+        // mmf is strictly increasing in h ≥ 0 and mmf(h) ≥ h·l_core, so h ∈ [0, NI/l_core].
+        let (mut lo, mut hi) = (0.0, nis / l_core);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if mid <= lo || mid >= hi {
+                break;
+            }
+            if mmf(mid) > nis {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let h = 0.5 * (lo + hi) * i.signum();
+        Ok((
+            finite("flux density (T)", bias.b(mu_r, h))?,
+            finite("core field strength (A/m)", h)?,
+        ))
+    }
+
+    /// μ_Δ/μ_r at the current `i` in A (1 for a linear curve).
+    fn mu_ratio(&self, i: f64) -> Result<f64> {
+        match self.nonlinear {
+            None => Ok(1.0),
+            Some(bias) => Ok(bias.ratio(self.at(i)?.1)),
+        }
+    }
+
+    /// Incremental inductance `N·A_e·dB/di` in H at the current `i` in A: from
+    /// `N·di = l_core·dH + l_g/(μ0·F)·dB` and `dB = μ0·μ_r·ratio(H)·dH`.
+    fn l_incremental(&self, i: f64) -> Result<f64> {
+        let Some(bias) = self.nonlinear else {
+            return Ok(self.l_linear);
+        };
+        let d = self.design;
+        let (_, h) = self.at(i)?;
+        let mu = MU_0 * d.material.mu_r * bias.ratio(h);
+        let n = f64::from(d.winding.turns);
+        let l_core = d.core.l_e - d.gap.l_g;
+        let dh_di = n / (l_core + d.gap.l_g * mu / (MU_0 * self.fringing));
+        Ok(self.n_ae() * mu * dh_di)
     }
 }
 
@@ -1300,7 +1788,7 @@ pub fn propose_design_with_limits(
                 None => continue,
             }
         }
-        let result = match design.evaluate_or_runaway(
+        let mut result = match design.evaluate_or_runaway(
             excitation,
             target.t_ambient,
             limits.fit_range.as_ref(),
@@ -1309,6 +1797,36 @@ pub fn propose_design_with_limits(
             Ok(Err(_)) | Err(Error::NoConvergence { .. }) => continue,
             Err(e) => return Err(e),
         };
+        // With a permeability roll-off a gapped design is re-solved until its incremental
+        // inductance at I_dc reaches L_target (the gap was solved for L(0) = L_target):
+        // fixed point on the zero-current target L_t ← L_t·L_target/L_dc.
+        if target.gapped && material.mu_bias.is_some() && design.gap.l_g > 0.0 {
+            let mut l_t = target.l_target;
+            for _ in 0..20 {
+                if result.l_dc >= target.l_target * (1.0 - 1e-4) || l_t >= l0 {
+                    break;
+                }
+                l_t = (l_t * target.l_target / result.l_dc).min(l0);
+                match solve_gap(&mut design, l_t)? {
+                    Some(l_g) => design.gap.l_g = l_g,
+                    None => break,
+                }
+                result = match design.evaluate_or_runaway(
+                    excitation,
+                    target.t_ambient,
+                    limits.fit_range.as_ref(),
+                ) {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(_)) | Err(Error::NoConvergence { .. }) => break,
+                    Err(e) => return Err(e),
+                };
+            }
+        }
+        // With a permeability roll-off the design must reach L_target at its operating point
+        // (incremental inductance at I_dc), not only at zero current.
+        if material.mu_bias.is_some() && result.l_dc < target.l_target * (1.0 - 1e-4) {
+            continue;
+        }
         if result.b_peak >= target.k_sat * result.b_sat {
             continue;
         }
@@ -1394,6 +1912,9 @@ mod tests {
                 alpha: 1.4,
                 beta: 2.5,
             },
+            mu_bias: None,
+            steinmetz_t: None,
+            bias_loss: None,
         }
     }
 

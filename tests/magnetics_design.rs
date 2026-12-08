@@ -22,11 +22,11 @@ fn rel(a: f64, b: f64) -> f64 {
 }
 
 fn material(mu_r: f64, k: f64, alpha: f64, beta: f64, b_sat: f64) -> DesignMaterial {
-    DesignMaterial {
+    DesignMaterial::linear(
         mu_r,
-        b_sat: vec![BsatPoint { t: 25.0, b_sat }],
-        steinmetz: SteinmetzParams { k, alpha, beta },
-    }
+        vec![BsatPoint { t: 25.0, b_sat }],
+        SteinmetzParams { k, alpha, beta },
+    )
 }
 
 fn round_winding(turns: u32, alpha_t: f64) -> WindingDesign {

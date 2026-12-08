@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::igbt::{check_finite, check_non_negative};
 use super::magnetics::{
-    check_closed_period, piecewise_linear_equivalent_frequencies, triangle_equivalent_frequencies,
+    check_closed_period, piecewise_linear_equivalent_frequencies,
+    triangle_dcm_equivalent_frequencies, triangle_equivalent_frequencies,
 };
 use super::InductorLosses;
 #[cfg(doc)]
@@ -292,6 +293,30 @@ impl SteinmetzFitRange {
     ) -> Result<Vec<LossWarning>> {
         check_non_negative("flux swing delta_b (T)", delta_b)?;
         let f_eq = triangle_equivalent_frequencies(f, duty)?;
+        let f_eq: &[f64] = if delta_b == 0.0 { &[] } else { &f_eq };
+        self.check_segments(f_eq, 0.5 * delta_b, t)
+    }
+
+    /// Warnings for a DCM triangle ([`SteinmetzParams::p_v_triangle_dcm`]: frequency `f` in Hz,
+    /// swing `delta_b` in T, ramp fractions `d_rise`, `d_fall`) at core temperature `t` in °C:
+    /// the frequency bounds are compared with the equivalent frequencies `f/(2·D_rise)` and
+    /// `f/(2·D_fall)` of the two ramps (the idle interval has no dB/dt), the peak flux bounds
+    /// with ΔB/2, the temperature bounds with `t`. Result as [`Self::check_triangle`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid range or inputs, [`Error::NonFinite`] on
+    /// overflow.
+    pub fn check_triangle_dcm(
+        &self,
+        f: f64,
+        delta_b: f64,
+        d_rise: f64,
+        d_fall: f64,
+        t: f64,
+    ) -> Result<Vec<LossWarning>> {
+        check_non_negative("flux swing delta_b (T)", delta_b)?;
+        let f_eq = triangle_dcm_equivalent_frequencies(f, d_rise, d_fall)?;
         let f_eq: &[f64] = if delta_b == 0.0 { &[] } else { &f_eq };
         self.check_segments(f_eq, 0.5 * delta_b, t)
     }

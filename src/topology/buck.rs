@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use super::commutation::HardSwitchedCurrents;
 use crate::coupling::FixedPointOptions;
-use crate::losses::magnetics::{triangle_current_spectrum, triangle_remainder_bound};
+use crate::losses::magnetics::{
+    steinmetz_t_factor, triangle_current_spectrum, triangle_remainder_bound,
+};
 use crate::losses::{
     dc_bias_warnings, CurrentSpectrum, InductorLosses, InductorParams, LossTotal, LossWarning,
     Losses, MosfetParams, SteinmetzFitRange,
@@ -627,8 +629,9 @@ impl BuckOperatingPoint {
     /// Inductor core and winding losses in W at winding temperature `t_winding` in °C.
     ///
     /// - Core: iGSE for the triangular flux of [`Self::inductor_flux_swing`] (rise time D/f_sw,
-    ///   [`crate::losses::SteinmetzParams::p_v_piecewise_linear`]) times V_e. DC bias is not
-    ///   modelled.
+    ///   [`crate::losses::SteinmetzParams::p_v_piecewise_linear`]) times V_e times the
+    ///   temperature factor c_T(t_winding) of [`InductorParams::steinmetz_t`] (1 without it).
+    ///   DC bias is not modelled.
     /// - Winding: [`crate::losses::WindingResistance::loss`] of
     ///   [`Self::inductor_current_spectrum`] with N chosen so that the remainder bound is at
     ///   most 1e-6 of the ripple mean square (N ≤ 10 000); the remainder itself is charged at
@@ -647,7 +650,8 @@ impl BuckOperatingPoint {
     ) -> Result<InductorLosses> {
         inductor.validate()?;
         let p_core = self.inductor_core_loss(inductor)?;
-        self.inductor_losses_with_core(inductor, p_core, t_winding)
+        let c_t = steinmetz_t_factor(inductor.steinmetz_t.as_ref(), t_winding)?;
+        self.inductor_losses_with_core(inductor, p_core * c_t, t_winding)
     }
 
     fn inductor_core_loss(&self, inductor: &InductorParams) -> Result<f64> {
@@ -679,9 +683,9 @@ impl BuckOperatingPoint {
     /// temperature of a [`SharedHeatsink`] result (one-way coupling: the inductor loss does
     /// not heat that node).
     ///
-    /// Fixed point (lumped inductor, core loss independent of temperature):
-    /// `T_L = T_ref + R_th · (P_core + P_winding(T_L))` with the copper temperature
-    /// coefficient in P_winding, solved by [`crate::coupling::solve_junction_temperature`]
+    /// Fixed point (lumped inductor): `T_L = T_ref + R_th · (P_core·c_T(T_L) + P_winding(T_L))`
+    /// with the copper temperature coefficient in P_winding and the optional core-loss
+    /// temperature factor c_T ([`InductorParams::steinmetz_t`], 1 without it), solved by [`crate::coupling::solve_junction_temperature`]
     /// (tolerance 1e-6 K, at most 500 iterations).
     ///
     /// # Errors
@@ -698,20 +702,21 @@ impl BuckOperatingPoint {
         inductor.validate()?;
         check_thermal_inputs(r_th, t_ref)?;
         let p_core = self.inductor_core_loss(inductor)?;
+        let st = inductor.steinmetz_t.as_ref();
+        let at = |t: f64| -> Result<InductorLosses> {
+            let c_t = steinmetz_t_factor(st, t)?;
+            self.inductor_losses_with_core(inductor, p_core * c_t, t)
+        };
         // Validate once at the start temperature so that the closure only fails on runaway.
-        self.inductor_losses_with_core(inductor, p_core, t_ref)?;
+        at(t_ref)?;
         let res = solve_junction_temperature(
-            |t| {
-                self.inductor_losses_with_core(inductor, p_core, t)
-                    .map(|l| l.total())
-                    .unwrap_or(f64::NAN)
-            },
+            |t| at(t).map(|l| l.total()).unwrap_or(f64::NAN),
             r_th,
             t_ref,
             1e-6,
             500,
         )?;
-        let losses = self.inductor_losses_with_core(inductor, p_core, res.t_j)?;
+        let losses = at(res.t_j)?;
         Ok(BuckInductorThermalResult {
             losses,
             t_winding: res.t_j,
@@ -752,6 +757,7 @@ mod inductor_tests {
                 alpha_t: COPPER_TC,
                 ac_factor,
             },
+            steinmetz_t: None,
         }
     }
 

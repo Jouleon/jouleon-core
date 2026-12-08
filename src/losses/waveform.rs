@@ -433,6 +433,7 @@ mod tests {
                 alpha_t: COPPER_TC,
                 ac_factor: AcResistanceFactor::None,
             },
+            steinmetz_t: None,
         }
     }
 

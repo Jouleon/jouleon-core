@@ -26,8 +26,9 @@
 //! ∫₀^{2π} = 4·∫₀^{π/2}): `∫₀^{2π} |cos θ|^α dθ = 2·√π · Γ((α+1)/2) / Γ(α/2 + 1)`.
 //!
 //! Limitations: the whole period is treated as one major loop (no minor-loop splitting,
-//! Venkatachalam 2002 sec. IV), DC bias and temperature dependence of the Steinmetz
-//! parameters are not modelled (use parameters fitted at the operating temperature and bias).
+//! Venkatachalam 2002 sec. IV) and DC bias is not modelled here (use parameters fitted at the
+//! operating bias, or the bias factor of the magnetics designer). The temperature dependence
+//! is the optional factor [`SteinmetzTemperature`] (`P_v(T) = P_v · c_T(T)`).
 //! The core loss is P = P_v · V_e with the effective core volume V_e in m³.
 //!
 //! # Winding loss
@@ -193,6 +194,39 @@ impl SteinmetzParams {
             period,
             &[0.0, duty * period],
             &[-0.5 * delta_b, 0.5 * delta_b],
+        )
+    }
+
+    /// Core-loss density in W/m³ with the iGSE for a discontinuous-conduction (DCM) triangle:
+    /// B rises by `delta_b` in T (finite, ≥ 0) during `d_rise`·T, falls back during
+    /// `d_fall`·T and stays constant for the rest of the period T = 1/f (`f` in Hz, finite and
+    /// above 0; `d_rise`, `d_fall` dimensionless, above 0, `d_rise + d_fall ≤ 1`). The idle interval
+    /// has dB/dt = 0 and adds no loss (iGSE, Venkatachalam 2002 eq. (11)), so
+    ///
+    /// ```text
+    /// P_v = k_i · ΔB^β · f^α · (D_rise^(1−α) + D_fall^(1−α))
+    /// ```
+    ///
+    /// (eq. (13) per ramp). With `d_rise + d_fall = 1` it is [`Self::p_v_triangle`]. Relaxation
+    /// losses after the ramps (i²GSE, Mühlethaler et al., IEEE TPEL 27(2) 2012) are not
+    /// modelled.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for invalid parameters or inputs, [`Error::NonFinite`] on
+    /// overflow.
+    pub fn p_v_triangle_dcm(&self, f: f64, delta_b: f64, d_rise: f64, d_fall: f64) -> Result<f64> {
+        check_positive("frequency f (Hz)", f)?;
+        check_non_negative("flux swing delta_b (T)", delta_b)?;
+        check_dcm_fractions(d_rise, d_fall)?;
+        if d_rise + d_fall >= 1.0 {
+            return self.p_v_triangle(f, delta_b, d_rise);
+        }
+        let period = 1.0 / f;
+        self.p_v_piecewise_linear(
+            period,
+            &[0.0, d_rise * period, (d_rise + d_fall) * period],
+            &[-0.5 * delta_b, 0.5 * delta_b, -0.5 * delta_b],
         )
     }
 
@@ -491,6 +525,99 @@ fn check_duty(duty: f64) -> Result<()> {
     }
 }
 
+/// Checks the ramp fractions of a DCM triangle: both finite and > 0, sum ≤ 1 (+1e-12).
+pub(crate) fn check_dcm_fractions(d_rise: f64, d_fall: f64) -> Result<()> {
+    if d_rise.is_finite()
+        && d_fall.is_finite()
+        && d_rise > 0.0
+        && d_fall > 0.0
+        && d_rise + d_fall <= 1.0 + 1e-12
+    {
+        Ok(())
+    } else {
+        Err(Error::InvalidParameter(format!(
+            "DCM ramp fractions need d_rise > 0, d_fall > 0 and d_rise + d_fall ≤ 1, got \
+             {d_rise} and {d_fall}"
+        )))
+    }
+}
+
+/// iGSE equivalent frequencies in Hz of the two ramps of a DCM triangle
+/// ([`SteinmetzParams::p_v_triangle_dcm`]): `f/(2·D_rise)` and `f/(2·D_fall)` (each ramp spans
+/// the full swing; Sullivan 2010, Mühlethaler 2012), `f` in Hz.
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for an invalid `f` or ramp fractions, [`Error::NonFinite`] on
+/// overflow.
+pub fn triangle_dcm_equivalent_frequencies(f: f64, d_rise: f64, d_fall: f64) -> Result<[f64; 2]> {
+    check_positive("frequency f (Hz)", f)?;
+    check_dcm_fractions(d_rise, d_fall)?;
+    Ok([
+        finite("rise equivalent frequency (Hz)", f / (2.0 * d_rise))?,
+        finite("fall equivalent frequency (Hz)", f / (2.0 * d_fall))?,
+    ])
+}
+
+/// Temperature dependence of the core-loss density, `P_v(T) = P_v,fit · c_T(T)` with the
+/// polynomial of the Ferroxcube / TDK loss fits
+///
+/// ```text
+/// c_T(T) = ct0 − ct1·T + ct2·T²        (T in °C, dimensionless)
+/// ```
+///
+/// (Ferroxcube, "Soft Ferrites and Accessories" data handbook, loss formula
+/// `P_v = C_m·f^x·B̂^y·(ct0 − ct1·T + ct2·T²)`; the coefficients are normalised so that
+/// c_T = 1 at the temperature the Steinmetz `k` was fitted at). Ferrites have a loss minimum
+/// near their design temperature (typically 80…100 °C), which the parabola describes; powder
+/// cores have a weak dependence (ct1 = ct2 = 0, ct0 = 1).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SteinmetzTemperature {
+    /// Constant term ct0 (dimensionless). Range: finite.
+    pub ct0: f64,
+    /// Linear coefficient ct1 in 1/°C (subtracted). Range: finite.
+    pub ct1: f64,
+    /// Quadratic coefficient ct2 in 1/°C². Range: finite.
+    pub ct2: f64,
+}
+
+impl SteinmetzTemperature {
+    /// Checks that the coefficients are finite.
+    pub fn validate(&self) -> Result<()> {
+        check_finite("steinmetz ct0", self.ct0)?;
+        check_finite("steinmetz ct1 (1/°C)", self.ct1)?;
+        check_finite("steinmetz ct2 (1/°C²)", self.ct2)
+    }
+
+    /// `c_T(t)` at the core temperature `t` in °C (finite, > −273.15).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for invalid coefficients or temperature, or `c_T ≤ 0` (the
+    /// parabola is used outside the range it was fitted to).
+    pub fn factor(&self, t: f64) -> Result<f64> {
+        self.validate()?;
+        check_t_j(t)?;
+        let c = self.ct0 - self.ct1 * t + self.ct2 * t * t;
+        if c.is_finite() && c > 0.0 {
+            Ok(c)
+        } else {
+            Err(Error::InvalidParameter(format!(
+                "core-loss temperature factor c_T({t} °C) = {c} must be > 0: the \
+                 ct0/ct1/ct2 fit is used far outside its temperature range"
+            )))
+        }
+    }
+}
+
+/// `c_T(t)` of an optional [`SteinmetzTemperature`] (1 without one).
+pub(crate) fn steinmetz_t_factor(st: Option<&SteinmetzTemperature>, t: f64) -> Result<f64> {
+    match st {
+        Some(st) => st.factor(t),
+        None => Ok(1.0),
+    }
+}
+
 /// `∫₀^{2π} |cos θ|^α dθ = 2·√π·Γ((α+1)/2)/Γ(α/2 + 1)` for α > 0 (Gradshteyn & Ryzhik 3.621.5).
 fn cos_abs_pow_integral(alpha: f64) -> f64 {
     2.0 * std::f64::consts::PI.sqrt() * gamma((alpha + 1.0) / 2.0) / gamma(alpha / 2.0 + 1.0)
@@ -668,6 +795,60 @@ pub fn dowell_factor_real(m: f64, delta: f64) -> Result<f64> {
     check_non_negative("Dowell Δ", delta)?;
     let (phi1, phi2) = dowell_phi(delta);
     finite("Dowell F_R", phi1 + 2.0 / 3.0 * (m * m - 1.0) * phi2)
+}
+
+/// Dowell's loss factor of one layer with the magnetomotive forces `f_a` and `f_b` (ampere
+/// turns, real, same unit; in phase) on its inner and outer face at the normalised thickness
+/// `delta` = Δ (finite, ≥ 0):
+///
+/// ```text
+/// P_layer / (R_dc,layer · I_layer²) = φ1(Δ) + 2·F_a·F_b/(F_b − F_a)² · φ2(Δ)
+/// ```
+///
+/// with I_layer·N_layer = F_b − F_a. This is the layer form of Dowell 1966 (eq. (13)–(16))
+/// written for arbitrary boundary MMFs (Vandelac & Ziogas, "A novel approach for minimizing
+/// high-frequency transformer copper losses", IEEE TPEL 3(3), 1988; Ferreira, IEEE TPEL 9(1),
+/// 1994): with the MMF ratio m = F_b/(F_b − F_a) it is φ1 + 2m(m − 1)·φ2, whose mean over the
+/// layers p = 1…M of a non-interleaved winding is Dowell's φ1 + (2/3)(M² − 1)·φ2
+/// ([`dowell_factor`]). A layer at a zero crossing of an interleaved build has m = ½ and
+/// φ1 − φ2/2.
+///
+/// A layer without current (`f_a = f_b`) has no such factor; its proximity loss in the field
+/// of the other layers is [`dowell_layer_loss`].
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for non-finite MMFs, `f_a = f_b` (no layer current; use
+/// [`dowell_layer_loss`]) or an invalid Δ.
+pub fn dowell_layer_factor(f_a: f64, f_b: f64, delta: f64) -> Result<f64> {
+    check_finite("layer MMF f_a (A)", f_a)?;
+    check_finite("layer MMF f_b (A)", f_b)?;
+    if f_a == f_b {
+        return Err(Error::InvalidParameter(
+            "layer without current (f_a = f_b): use dowell_layer_loss".into(),
+        ));
+    }
+    let df = f_b - f_a;
+    Ok(dowell_layer_loss(f_a, f_b, delta)? / (df * df))
+}
+
+/// `[(F_b − F_a)²·φ1(Δ) + 2·F_a·F_b·φ2(Δ)]` in A²: the loss of one layer in W per
+/// `R_dc,layer / N_layer²` (Ω) for the boundary MMFs `f_a`, `f_b` in A (ampere turns, real,
+/// in phase) at Δ = `delta` (finite, ≥ 0). See [`dowell_layer_factor`]; also valid for a layer
+/// without current (`f_a = f_b`), whose loss `2·F²·φ2` is the proximity loss in the field of
+/// the other layers.
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for non-finite MMFs or an invalid Δ, [`Error::NonFinite`] on
+/// overflow.
+pub fn dowell_layer_loss(f_a: f64, f_b: f64, delta: f64) -> Result<f64> {
+    check_finite("layer MMF f_a (A)", f_a)?;
+    check_finite("layer MMF f_b (A)", f_b)?;
+    check_non_negative("Dowell Δ", delta)?;
+    let (phi1, phi2) = dowell_phi(delta);
+    let df = f_b - f_a;
+    finite("Dowell layer loss", df * df * phi1 + 2.0 * f_a * f_b * phi2)
 }
 
 /// (φ1(Δ), φ2(Δ)) of Dowell 1966 for Δ ≥ 0.
@@ -1177,12 +1358,19 @@ pub struct InductorParams {
     pub turns: u32,
     /// Winding resistance model.
     pub winding: WindingResistance,
+    /// Temperature dependence of the core loss, evaluated at the winding temperature of the
+    /// lumped inductor node; `None`: the Steinmetz parameters hold at every temperature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steinmetz_t: Option<SteinmetzTemperature>,
 }
 
 impl InductorParams {
     /// Checks the ranges stated on the fields.
     pub fn validate(&self) -> Result<()> {
         self.core.validate()?;
+        if let Some(st) = &self.steinmetz_t {
+            st.validate()?;
+        }
         check_non_negative("core volume v_e (m³)", self.v_e)?;
         check_positive("core cross-section a_e (m²)", self.a_e)?;
         if self.turns == 0 {

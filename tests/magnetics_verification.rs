@@ -195,6 +195,7 @@ fn inductor(ac_factor: AcResistanceFactor, alpha: f64) -> InductorParams {
             alpha_t: COPPER_TC,
             ac_factor,
         },
+        steinmetz_t: None,
     }
 }
 
