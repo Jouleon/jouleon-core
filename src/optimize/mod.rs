@@ -12,6 +12,8 @@
 //! - [`minimize`]: bounded minimisation of one objective over up to 4 continuous parameters
 //!   (golden section or Brent for one, Nelder–Mead with box bounds for 2–4) plus any number of
 //!   integer parameters (part count, turns), which are enumerated.
+//! - [`latin_hypercube`]: deterministic space-filling sample of the unit cube (start design of
+//!   the surrogate models in `jouleon-surrogate`).
 //!
 //! Constraints are values g_i with g_i ≤ 0 meaning feasible (e.g. g = T_j − T_j,max in K,
 //! g = B̂ − B_sat in T). [`ConstraintMode`] treats violations as hard rejects or as a
@@ -26,6 +28,7 @@
 //! earliest point).
 
 mod nelder_mead;
+mod sampling;
 mod scalar;
 mod sweep;
 #[cfg(test)]
@@ -34,6 +37,7 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 pub use crate::circuit::Control;
+pub use sampling::latin_hypercube;
 pub use sweep::{
     grid_sweep, grid_sweep_values, pareto_front, Spacing, SweepAxis, SweepResult, MAX_SWEEP_POINTS,
 };
