@@ -266,6 +266,26 @@ pub struct OptimizeProgress {
     pub best_merit: Option<f64>,
 }
 
+impl OptimizeProgress {
+    /// Progress after `evaluations` evaluations (count) of `total` (count, `None` when not
+    /// known), `failed` of them failed (count), with the best merit so far `best_merit` (the
+    /// objective's unit). For callers outside the core that evaluate points themselves (the
+    /// parallel sweeps of `jouleon-io`).
+    pub fn new(
+        evaluations: usize,
+        total: Option<usize>,
+        failed: usize,
+        best_merit: Option<f64>,
+    ) -> Self {
+        OptimizeProgress {
+            evaluations,
+            total,
+            failed,
+            best_merit,
+        }
+    }
+}
+
 /// Result of [`minimize`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OptimizeResult {
