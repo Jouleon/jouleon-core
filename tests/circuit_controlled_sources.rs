@@ -367,10 +367,12 @@ fn invalid_controlled_elements_are_rejected() {
 ///
 /// 10 V, R = 1 kΩ, L = 1 mH, g_m = 1 mS (1 kΩ): i_L(t) = 5 mA·(1 − e^(−t/τ)),
 /// τ = L/(R + 1/g_m) = 0.5 µs (first-order RL step response). The same holds when a unity
-/// VCVS senses the node voltage and the VCCS is controlled by its output. rel_tol 1e-7; limit
-/// 1e-5 of the final value (the same circuit with a 1 kΩ resistor in place of the VCCS is
-/// within 1e-5; before the cut test for controlled sources the VCCS variants returned a flat
-/// 5 mA, error 1).
+/// VCVS senses the node voltage and the VCCS is controlled by its output.
+///
+/// Limit 1e-5 of the final value at rel_tol 1e-8. The limit is not a derived bound: the
+/// adaptive engine reaches 6e-6 for this RL step with a plain 1 kΩ resistor in place of the
+/// VCCS (first variant, the reference for the two others). A relaxed loop returns a flat
+/// 5 mA, error 1.
 #[test]
 fn vccs_across_its_own_terminals_is_a_conductance_for_the_stiff_loop_test() {
     let build = |variant: &str| {
@@ -400,7 +402,7 @@ fn vccs_across_its_own_terminals_is_a_conductance_for_the_stiff_loop_test() {
     for variant in ["resistor", "vccs", "vccs behind a vcvs"] {
         let c = build(variant);
         let opts = SwitchingOptions {
-            rel_tol: 1e-7,
+            rel_tol: 1e-8,
             ..SwitchingOptions::new(10.0 * tau, tau / 5.0)
         };
         let r = c.switching_transient(&opts, None).unwrap();
@@ -418,7 +420,8 @@ fn vccs_across_its_own_terminals_is_a_conductance_for_the_stiff_loop_test() {
 /// A VCCS with an independent control voltage is a current source for the stiff-loop
 /// detection, exactly like [`ElementKind::CurrentSource`]: behind an off-state diode
 /// (r_off = 1 GΩ) the inductor carries the forced current g_m·v_c(t) minus the leakage
-/// v/r_off < 2 V/1 GΩ = 2 nA. i(t) = 1 mA·(2 + sin(2π·1 kHz·t)), limit 1e-5 of 1 mA.
+/// v_a/r_off. v_a = R·i + L·di/dt peaks at 2 V + √(1 + 0.628²) V = 3.18 V, so the leakage is
+/// at most 3.2 nA. i(t) = 1 mA·(2 + sin(2π·1 kHz·t)), limit 10 nA (1e-5 of 1 mA).
 #[test]
 fn vccs_with_an_independent_control_is_a_current_source_for_the_stiff_loop_test() {
     for as_current_source in [true, false] {
@@ -570,7 +573,8 @@ fn trapezoidal_rule_keeps_its_second_order_with_an_amplifier() {
 /// - v_in > 0: D2 blocks 0.6 V, the leakage 0.6 nA flows out of the output node through
 ///   R2 ∥ RL = 6.667 kΩ, v_out = −4 µV.
 ///
-/// Limit 1e-3 V per sample (without the leakage terms). The average includes them:
+/// Limit 1e-4 V per sample against the ideal max(0, −2·v_in): the leakage terms are at most
+/// 2e-5·(2 V + 0.6 V) = 52 µV. The average includes them:
 /// (2 V/π)·(1 − 2e-5) − 6 µV − 2 µV. It is taken from the recorded samples by the trapezoidal
 /// rule, whose error for a half sine on N intervals is (π/N)²/12 relative: 3.3e-6 at N = 500
 /// (h = T/1000); limit 1e-5 relative.
@@ -596,7 +600,7 @@ fn precision_rectifier_removes_the_diode_drop() {
     let v = r.voltage(out);
     for (t, v) in r.times.iter().zip(&v) {
         let v_in = (2.0 * PI * f * t).sin();
-        assert_close(*v, (-2.0 * v_in).max(0.0), 0.0, 1e-3);
+        assert_close(*v, (-2.0 * v_in).max(0.0), 0.0, 1e-4);
     }
     let mean = r.integrate(&v, None, 0.0, 2.0 / f) / (2.0 / f);
     assert_close(mean, 2.0 / PI * (1.0 - 2e-5) - 8e-6, 1e-5, 0.0);
@@ -615,7 +619,9 @@ fn precision_rectifier_removes_the_diode_drop() {
 /// 0.5 mW; the VCCS delivers (g_m·V̂)²/2·Re Z with Re Z = R/(1 + (ω·R·C)²) = 500 Ω: 1 mW,
 /// all of it dissipated in R. No net stored energy over a period.
 ///
-/// rel_tol 1e-7 and h ≤ T/200; limit 1e-5 relative.
+/// Integrated with rel_tol 1e-7 and h ≤ T/200 (fourth-order steps: the circuit has no
+/// switches). Limit 1e-6 relative, ten times the integration tolerance; a wrong bookkeeping of
+/// the VCCS would be off by two thirds.
 ///
 /// [`PowerBalance`]: jouleon_core::circuit::losses::PowerBalance
 #[test]
@@ -635,12 +641,12 @@ fn power_balance_counts_a_vccs_as_a_source() {
     let p = circuit_losses(&c, &s.waveforms, (0.0, 1.0 / f), &[], &[])
         .unwrap()
         .power;
-    assert_close(p.p_sources, 1.5e-3, 1e-5, 0.0);
-    assert_close(p.p_dissipated, 1.5e-3, 1e-5, 0.0);
-    assert_close(p.p_stored, 0.0, 0.0, 1.5e-8);
-    assert_close(p.residual, 0.0, 0.0, 1.5e-8);
+    assert_close(p.p_sources, 1.5e-3, 1e-6, 0.0);
+    assert_close(p.p_dissipated, 1.5e-3, 1e-6, 0.0);
+    assert_close(p.p_stored, 0.0, 0.0, 1.5e-9);
+    assert_close(p.residual, 0.0, 0.0, 1.5e-9);
     // Periodic state: v_C(0) of v = g_m·V̂·|Z|·sin(ωt − 45°) with |Z| = R/√2: −1 V.
-    assert_close(s.x0[0], -1.0, 1e-5, 0.0);
+    assert_close(s.x0[0], -1.0, 1e-6, 0.0);
 }
 
 /// Power balance with an ideal amplifier and a VCVS: inverting amplifier (R1 = 1 kΩ,

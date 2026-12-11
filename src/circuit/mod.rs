@@ -228,9 +228,11 @@ pub enum ElementKind {
     /// [`ElementKind::VoltageSource`]: the source delivers power when (v_a − v_b)·i < 0).
     ///
     /// Like an independent voltage source it must not close a loop of only voltage sources,
-    /// VCVS and amplifier outputs ([`Error::SingularMatrix`]). The transient analyses also
-    /// reject a loop of only those and capacitors, e.g. a VCVS directly across a capacitor
-    /// (issue #303); a resistor in the loop removes it.
+    /// VCVS and amplifier outputs ([`Error::SingularMatrix`]). [`Circuit::switching_transient`]
+    /// and [`Circuit::transient`] from [`InitialCondition::Elements`] also reject a loop of
+    /// only those and capacitors, e.g. a VCVS directly across a capacitor (issue #303);
+    /// a resistor in the loop removes it. [`Circuit::transient`] from
+    /// [`InitialCondition::OperatingPoint`] solves such a loop.
     Vcvs {
         /// Voltage gain (dimensionless, V/V; finite).
         gain: f64,
@@ -258,14 +260,16 @@ pub enum ElementKind {
     /// cannot tell negative from positive feedback: it returns the solution with
     /// v_p = v_n, which a real amplifier reaches only with negative feedback. So
     /// - swapping the two inputs does not change the result;
-    /// - a comparator, a Schmitt trigger or an oscillator comes out at its unstable
-    ///   equilibrium instead of switching;
+    /// - a Schmitt trigger or an oscillator comes out at its unstable equilibrium instead of
+    ///   switching (a comparator without feedback is singular);
     /// - a rectifier with a single diode in the loop does not rectify: with the diode off the
     ///   amplifier still enforces v_p = v_n through the off-state resistance, with an output
     ///   voltage of v·r_off/R that no supply rail limits. The two-diode form, whose loop is
     ///   closed in both states, works.
     ///
-    /// Loop rules of the transient analyses (issue #303): the output is a voltage source and
+    /// Loop rules of [`Circuit::switching_transient`] and of [`Circuit::transient`] from
+    /// [`InitialCondition::Elements`] (issue #303; [`Circuit::transient`] from the operating
+    /// point solves these circuits): the output is a voltage source and
     /// the two inputs are a short between them (virtual short). A loop of only capacitors
     /// and such branches is rejected as singular: a differentiator (source – C – virtual
     /// short), a charge amplifier (source – C – virtual short, and C_f across output and
@@ -650,10 +654,11 @@ impl Circuit {
     /// offset, no output limit, no slew-rate limit.
     ///
     /// With positive feedback the internal state grows without bound (no output limit): a
-    /// transient ends with [`Error::NonFinite`] or [`Error::StepTooSmall`], while the DC
-    /// operating point returns the unstable equilibrium. With `r_out` = 0 the output is a
-    /// VCVS, so the loop rules of [`ElementKind::Vcvs`] apply (not directly across a
-    /// capacitor).
+    /// transient returns the exponentially growing values and ends with
+    /// [`Error::NonFinite`] or [`Error::StepTooSmall`] only when they overflow or the step
+    /// control gives up, while the DC operating point returns the unstable equilibrium.
+    /// With `r_out` = 0 the output is a VCVS, so the loop rules of [`ElementKind::Vcvs`]
+    /// apply (not directly across a capacitor).
     ///
     /// `model`: open-loop gain, gain-bandwidth product and output resistance
     /// ([`OpAmpModel`]). `inputs` = [non-inverting, inverting].

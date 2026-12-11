@@ -86,9 +86,14 @@
 //! (τ resolvable by the steps) stays trapezoidal and error-controlled. So does a loop whose
 //! cut is crossed by a VCCS while a controlled element senses the voltage across the cut (its
 //! control nodes lie on both sides): that VCCS is a conductance g_m, not a leakage, e.g. a
-//! VCCS controlled by its own terminal voltage. Not detected: a VCVS in series with the loop
-//! whose gain multiplies the off-state voltage (the loop resistance is then (1 + gain)·r_off;
-//! a gain near −1 would make the loop resolvable).
+//! VCCS controlled by its own terminal voltage. The test errs on that side: any controlled
+//! element that senses the cut voltage disables the relaxation once a VCCS crosses the cut,
+//! at the price of the undamped mode in the node voltage (the currents stay right). Not
+//! detected, both knife-edge cases: a VCVS in series with the loop whose gain multiplies the
+//! off-state voltage (the loop resistance is then (1 + gain)·r_off; a gain of −1 makes the
+//! loop resolvable), and a VCCS across the cut that is controlled by the voltage of a
+//! current-sense resistor R_s in the loop with g_m·R_s = 1 (it then carries the whole loop
+//! current past the off-state elements).
 //!
 //! **Step control.** The local truncation error (LTE) of each state x (capacitor voltage,
 //! inductor current; not the stiff off-state loops) is estimated from divided differences of

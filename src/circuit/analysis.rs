@@ -93,7 +93,7 @@ impl OperatingPoint {
 
     /// Branch current (A) of the element with a branch current called `name` (voltage
     /// source, inductor, transformer winding, VCVS, amplifier output;
-    /// [`Element::has_branch_current`]).
+    /// [`super::Element::has_branch_current`]).
     pub fn current(&self, name: &str) -> Option<f64> {
         let k = self.branch_names.iter().position(|n| n == name)?;
         Some(self.branch_currents[k])
@@ -126,7 +126,7 @@ impl TransientResult {
 
     /// Current waveform (A) of the element with a branch current called `name` (voltage
     /// source, inductor, transformer winding, VCVS, amplifier output;
-    /// [`Element::has_branch_current`]).
+    /// [`super::Element::has_branch_current`]).
     pub fn current(&self, name: &str) -> Option<&[f64]> {
         let k = self.branch_names.iter().position(|n| n == name)?;
         Some(&self.branch_currents[k])
