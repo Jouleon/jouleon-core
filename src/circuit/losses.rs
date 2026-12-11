@@ -100,7 +100,9 @@ pub struct DeviceLosses {
 /// Power balance of the circuit over the window, averages in W.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PowerBalance {
-    /// Power delivered by the independent sources in W: −(1/T)∫ v·i dt summed over sources.
+    /// Net power delivered by the sources in W: −(1/T)∫ v·i dt summed over the independent
+    /// sources, the controlled sources (VCVS, VCCS) and the amplifier outputs. The controlled
+    /// elements are active: their power comes from a supply that is not part of the circuit.
     pub p_sources: f64,
     /// Power dissipated in resistors, switches, diodes and transformer winding resistances
     /// of the circuit in W (not the core loss of [`super::transformer_losses`]).
@@ -281,7 +283,13 @@ fn prepare(
         let i = &res.element_currents[j];
         let p = res.average_power(c, j, t_a, t_b)?;
         match e.kind {
-            ElementKind::VoltageSource(_) | ElementKind::CurrentSource(_) => p_src -= p,
+            // Controlled sources and ideal amplifiers are active: their power comes from a
+            // supply outside the circuit, so they count as sources in the balance.
+            ElementKind::VoltageSource(_)
+            | ElementKind::CurrentSource(_)
+            | ElementKind::Vcvs { .. }
+            | ElementKind::Vccs { .. }
+            | ElementKind::OpAmp { .. } => p_src -= p,
             ElementKind::Resistor { .. }
             | ElementKind::Switch { .. }
             | ElementKind::Igbt { .. }

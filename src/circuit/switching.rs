@@ -43,7 +43,10 @@
 //! does a cut set of only inductors, windings and current sources (e.g. the centre tap and
 //! output of a centre-tapped rectifier with an output inductor), whose node potentials the
 //! consistent solve, with the inductors as current sources, cannot fix (the converter
-//! templates close it with an RC snubber).
+//! templates close it with an RC snubber). For these rules a VCVS and the output of an ideal
+//! amplifier are voltage sources, the two inputs of an ideal amplifier are a short between
+//! them, and a VCCS is a current source; a loop of only capacitors and such voltage branches
+//! is singular in the consistent solve even without a switch (issue #303).
 //!
 //! **Stiff off-state loops.** An inductor or transformer winding whose current can only flow
 //! through off-state switches and diodes (a primary half winding of a push-pull while its
@@ -71,7 +74,8 @@
 //!   (physically in the off-state resistance within a few τ).
 //!
 //! Detection: in the graph of the conducting non-inductive elements (resistors, capacitors,
-//! voltage sources, switches and diodes in the on state), an inductor or winding is stiff
+//! voltage sources, VCVS and amplifier outputs, switches and diodes in the on state; not the
+//! current sources and VCCS), an inductor or winding is stiff
 //! when its terminals lie in different components, it is the only inductive element between
 //! them (a bridge of the graph of those components and the inductive elements; an inductive
 //! element that shares a cut set with others, e.g. a secondary winding in series with an
@@ -79,7 +83,17 @@
 //! [`STIFF_TIME_CONSTANT_FRACTION`]·h_max holds, with G_cut the summed off-state conductance
 //! across its cut and L̂ its inductance (for a winding the trace of its transformer's
 //! inductance matrix, an upper bound of every eigenvalue). A loop through a moderate r_off
-//! (τ resolvable by the steps) stays trapezoidal and error-controlled.
+//! (τ resolvable by the steps) stays trapezoidal and error-controlled. So does a loop whose
+//! cut is crossed by a VCCS while a controlled element senses the voltage across the cut (its
+//! control nodes lie on both sides): that VCCS is a conductance g_m, not a leakage, e.g. a
+//! VCCS controlled by its own terminal voltage. The test errs on that side: any controlled
+//! element that senses the cut voltage disables the relaxation once a VCCS crosses the cut,
+//! at the price of the undamped mode in the node voltage (the currents stay right). Not
+//! detected, both knife-edge cases: a VCVS in series with the loop whose gain multiplies the
+//! off-state voltage (the loop resistance is then (1 + gain)·r_off; a gain of −1 makes the
+//! loop resolvable), and a VCCS across the cut that is controlled by the voltage of a
+//! current-sense resistor R_s in the loop with g_m·R_s = 1 (it then carries the whole loop
+//! current past the off-state elements).
 //!
 //! **Step control.** The local truncation error (LTE) of each state x (capacitor voltage,
 //! inductor current; not the stiff off-state loops) is estimated from divided differences of
@@ -1039,6 +1053,9 @@ impl Engine<'_> {
             sol.i[j] = match (&e.kind, self.map_c[j]) {
                 (ElementKind::Resistor { r }, _) => self.ev(&sol, j) / r,
                 (ElementKind::CurrentSource(w), _) => w.value(t),
+                (ElementKind::Vccs { gm, control }, _) => {
+                    gm * (sol.volt(control[0]) - sol.volt(control[1]))
+                }
                 (_, Some(br)) => x_sol[sys.branch_row(br)],
                 _ => 0.0,
             };
@@ -1125,9 +1142,14 @@ impl Engine<'_> {
         let mut comp: Vec<usize> = (0..=self.n_nodes).collect();
         for (j, e) in c.elements.iter().enumerate() {
             let conducts = match e.kind {
+                // A VCVS and an amplifier output fix the voltage between their terminals. A
+                // VCCS is a current source here; the cut test below handles the case in
+                // which it acts as a conductance.
                 ElementKind::Resistor { .. }
                 | ElementKind::Capacitor { .. }
-                | ElementKind::VoltageSource(_) => true,
+                | ElementKind::VoltageSource(_)
+                | ElementKind::Vcvs { .. }
+                | ElementKind::OpAmp { .. } => true,
                 _ => e.is_switched() && on[j],
             };
             if conducts {
@@ -1148,6 +1170,24 @@ impl Engine<'_> {
             }
             let ra = find(&mut side, e.a.0);
             if ra == find(&mut side, e.b.0) {
+                continue;
+            }
+            // A VCCS across the cut is a conductance (of either sign) when the cut voltage
+            // reaches its control voltage: directly (control nodes on both sides, e.g. the
+            // VCCS controlled by its own terminal voltage) or through another controlled
+            // element that senses the cut voltage. Its g_m is not an off-state leakage: the
+            // loop is an ordinary RL loop and keeps the trapezoidal rule.
+            let mut across =
+                |x: NodeId, y: NodeId| (find(&mut side, x.0) == ra) != (find(&mut side, y.0) == ra);
+            let vccs_across = c
+                .elements
+                .iter()
+                .any(|o| matches!(o.kind, ElementKind::Vccs { .. }) && across(o.a, o.b));
+            if vccs_across
+                && c.elements
+                    .iter()
+                    .any(|o| o.control_nodes().is_some_and(|[p, n]| across(p, n)))
+            {
                 continue;
             }
             // Conductance of the off-state elements across the cut.
@@ -2142,6 +2182,9 @@ impl Engine<'_> {
             new.i[j] = match (&e.kind, self.map[j]) {
                 (ElementKind::Resistor { r }, _) => v / r,
                 (ElementKind::CurrentSource(w), _) => w.value(t1),
+                (ElementKind::Vccs { gm, control }, _) => {
+                    gm * (new.volt(control[0]) - new.volt(control[1]))
+                }
                 (ElementKind::Capacitor { c, .. }, _) => {
                     let k = self.state_of[j].expect("state");
                     x1[k] = v;
