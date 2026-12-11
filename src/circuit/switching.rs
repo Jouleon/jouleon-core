@@ -86,7 +86,9 @@
 //!   h = [`JUMP_STEP_FRACTION`]·h_max and h/2 from the same state, extrapolated to h = 0
 //!   (2·x(h/2) − x(h)): the capacitor conductances C/h carry the loop charge, the other
 //!   elements shift the result by a term linear in h (h/τ for a time constant τ at the
-//!   loop), and the extrapolation leaves (h/τ)². Only the capacitor voltages are taken from
+//!   loop, R·C or √(L·C)), and the extrapolation leaves about (h/τ)²/2 for h ≪ τ (for
+//!   h ≳ τ, a loop time constant below 1e-9·h_max, the start value is off by up to the
+//!   whole jump, an error that decays within τ). Only the capacitor voltages are taken from
 //!   it, inductor currents and switch states stay. A run that starts this way records only
 //!   the state after it ([`SwitchingResult::start_redistributed`]). A source jump in a loop
 //!   is a breakpoint: the step ends on it with the sources at their left limit, the charges
@@ -94,11 +96,21 @@
 //!   points with the same time, like an event; it is not listed in the events). A jump
 //!   within [`JUMP_SNAP_FRACTION`]·h_max of a gate edge, a period start or the end of the
 //!   run is taken at that breakpoint (edges that are meant to coincide differ by rounding),
-//!   and a gate edge that follows a jump within the resolution of the gate times is taken
-//!   with the jump. A run that ends on a jump ends on its left limit. The current impulse
-//!   is not part of the recorded currents, so integrals of the recorded waveforms miss its
-//!   charge and energy: the power balance of a window with a redistribution
-//!   ([`super::losses::PowerBalance`]) has a residual of the impulse energy over the window.
+//!   and a gate edge up to 1e-7·T after a jump (the look-ahead of the gate states) is
+//!   switched at the jump. The window is max([`JUMP_SNAP_FRACTION`]·h_max, 4·ε·|t|), the
+//!   second for long runs where the rounding of t is larger. Jumps of several sources
+//!   within the window are taken together. A run that ends on a jump ends on its left
+//!   limit.
+//! - *Energy.* The current impulse is not part of the recorded currents, so integrals of
+//!   the recorded waveforms miss its charge and energy. At an edge of height ΔV of a source
+//!   in series with the capacitance C_s of the loop (C1·C2/(C1 + C2) for two capacitors) the
+//!   source delivers V_new·C_s·ΔV, the stored energy jumps by C_s·ΔV·(V_old + V_new)/2, and
+//!   ½·C_s·ΔV² is lost in the impulse. The power balance of a window
+//!   ([`super::losses::PowerBalance`]) holds the stored-energy jump but neither the impulse
+//!   energy of the source nor its loss: its residual is minus the stored-energy jumps over
+//!   the window, and the impulse loss is in neither `p_dissipated` nor the residual (over a
+//!   whole pulse period the jumps cancel and the residual is about 0, although C_s·ΔV² was
+//!   lost).
 //!
 //! Limits:
 //! - The loop search sees the voltage laws of the voltage rows only. A capacitor whose
@@ -1239,8 +1251,10 @@ impl Engine<'_> {
     /// module docs, "Capacitor loops"). A backward-Euler step of the short length
     /// h = [`JUMP_STEP_FRACTION`]·`h_max` moves the charges: its capacitor conductances C/h
     /// carry the loop charge, and everything else moves the result by a term linear in h
-    /// (h/τ for a time constant τ at the loop). Two steps from `x`, of the lengths h and h/2,
-    /// are extrapolated to h = 0 (2·x(h/2) − x(h), Richardson), which leaves (h/τ)².
+    /// (h/τ for a time constant τ at the loop, R·C or √(L·C)). Two steps from `x`, of the
+    /// lengths h and h/2, are extrapolated to h = 0 (2·x(h/2) − x(h), Richardson), which
+    /// leaves about (h/τ)²/2 for h ≪ τ. For h of the order of τ or above the result is off by
+    /// up to the whole jump; that error decays within τ.
     /// Inductor and winding currents stay.
     fn redistribute(&self, t: f64, x: &[f64], on: &[bool], h_max: f64) -> Result<Vec<f64>> {
         let hist: Vec<History> = x
@@ -1987,9 +2001,10 @@ impl Circuit {
         let jump0 = eng.next_loop_source_jump(t - snap(t));
         if jump0 <= t + snap(t) {
             // A jump at the start: the run starts from the right limit of the sources.
-            eng.source_shift
-                .set(Engine::jump_side(t, opts.h_max).max(2.0 * (jump0 - t).abs()));
-            last_jump = jump0.max(t);
+            let shift = Engine::jump_side(t, opts.h_max).max(2.0 * (jump0 - t).abs());
+            eng.source_shift.set(shift);
+            // Every jump up to the right limit is taken with it.
+            last_jump = t + shift;
             (sol, x) = eng.settle(t, &x, &mut on, true)?;
         }
         let start_redistributed = eng.loop_residual.get() > LOOP_LAW_TOL;
@@ -2443,7 +2458,8 @@ impl Circuit {
                 // Right limit of the sources from here on; the charges of the capacitor
                 // loops redistribute at the jump.
                 eng.source_shift.set(side);
-                last_jump = jump_at.max(t);
+                // Every jump up to the right limit (another source's too) is taken with it.
+                last_jump = t + side;
                 x = eng.redistribute(t, &x, &on, opts.h_max)?;
             }
             // A gate edge within the resolution of the gate times after a source jump is not

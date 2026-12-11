@@ -112,8 +112,8 @@ pub struct PowerBalance {
     pub p_stored: f64,
     /// `p_sources − p_dissipated − p_stored` in W (0 for an exact integration). A charge
     /// redistribution of a capacitor loop inside the window (`switching` module docs,
-    /// "Capacitor loops") adds the energy of its current impulse over the window, which the
-    /// recorded waveforms do not hold.
+    /// "Capacitor loops", *Energy*) adds minus its stored-energy jump over the window; its
+    /// impulse loss ½·C_s·ΔV² is in neither `p_dissipated` nor the residual.
     pub residual: f64,
 }
 

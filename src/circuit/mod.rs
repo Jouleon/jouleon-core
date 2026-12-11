@@ -116,9 +116,10 @@ pub struct OpAmpModel {
     /// Gain-bandwidth product GBW in Hz (finite, > 0): the open-loop gain is
     /// A_OL/(1 + j·f·A_OL/GBW), with unity gain at f = GBW for A_OL ≫ 1.
     pub gbw: f64,
-    /// Output resistance in Ω (finite, ≥ 0). With 0 Ω the output is an ideal voltage source,
-    /// which must not be loaded by a capacitor directly (loop of a voltage source and a
-    /// capacitor).
+    /// Output resistance in Ω (finite, ≥ 0). With 0 Ω the output is an ideal voltage source;
+    /// a capacitor directly at it forms a capacitor loop, which
+    /// [`Circuit::switching_transient`] solves and [`Circuit::transient`] from
+    /// [`InitialCondition::Elements`] rejects as singular.
     pub r_out: f64,
 }
 

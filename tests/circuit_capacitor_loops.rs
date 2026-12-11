@@ -1017,3 +1017,96 @@ fn run_that_starts_on_a_source_edge_starts_after_it() {
         assert_close(vb[k], -0.5 * (-(t - t0) / tau).exp(), 1e-6, 0.0);
     }
 }
+
+/// The power balance of a window with a redistribution (module docs, "Capacitor loops",
+/// *Energy*). Pulse 0 … 10 V on the divider C1 = 1 µF, C2 = 3 µF, R = 1 kΩ: C_s = C1·C2/(C1 + C2)
+/// = 0.75 µF, ΔV = ±10 V. The waveforms hold the stored-energy jump C_s·ΔV·(V_old + V_new)/2
+/// = ±37.5 µJ but not the impulse, so the residual over a window around one edge is minus
+/// that jump; around both edges of a period the jumps cancel (the impulse loss
+/// 2·½·C_s·ΔV² = 75 µJ is in no term).
+///
+/// Limit 1e-6 relative of 37.5 µJ (rel_tol 1e-8, h_max 1 µs = τ/4000), and 1e-9 of it for
+/// the cancelling sum.
+#[test]
+fn power_balance_holds_the_stored_energy_jump_of_a_redistribution() {
+    use jouleon_core::circuit::losses::circuit_losses;
+    let (c1, c2, r) = (1e-6, 3e-6, 1e3);
+    let mut c = Circuit::new();
+    let (a, b) = (c.add_node("a"), c.add_node("b"));
+    let pulse = Waveform::Pulse {
+        v_low: 0.0,
+        v_high: 10.0,
+        delay: 1e-3,
+        width: 1e-3,
+        period: 2e-3,
+    };
+    c.voltage_source("V", a, GND, pulse)
+        .capacitor("C1", a, b, c1, 0.0)
+        .capacitor("C2", b, GND, c2, 0.0)
+        .resistor("R", b, GND, r);
+    let opts = SwitchingOptions {
+        rel_tol: 1e-8,
+        ..SwitchingOptions::new(3e-3, 1e-6)
+    };
+    let res = c.switching_transient(&opts, None).unwrap();
+    let c_s = c1 * c2 / (c1 + c2);
+    let jump = 0.5 * c_s * 100.0;
+    let energy = |ta: f64, tb: f64| {
+        circuit_losses(&c, &res, (ta, tb), &[], &[])
+            .unwrap()
+            .power
+            .residual
+            * (tb - ta)
+    };
+    assert_close(energy(0.5e-3, 1.5e-3), -jump, 1e-6, 0.0);
+    assert_close(energy(1.5e-3, 2.5e-3), jump, 1e-6, 0.0);
+    assert_close(energy(0.5e-3, 2.5e-3), 0.0, 0.0, 1e-9 * jump);
+}
+
+/// Two loop sources whose edges lie a few femtoseconds apart, next to a gate edge: both are
+/// taken at the gate edge, together. V1 and V2 (pulses 0 … 10 V, 0.25 ms high, period 1 ms,
+/// delays 0.5 ms − 5 fs and 0.5 ms + 4 fs) feed node b through C1 = C3 = 1 µF; C2 = 3 µF and
+/// R = 1 kΩ to ground, a switch with 1 kHz, 50 % connects R2 = 500 Ω. Each rising edge shifts
+/// v_b by 10 V·1 µF/5 µF = 2 V; together 4 V from 0 V (the sources start low and the
+/// capacitors empty). No point at 0.5 ms may lie between 0 V and 4 V, nor return below 4 V.
+#[test]
+fn two_loop_sources_jumping_together_are_taken_once() {
+    let mut c = Circuit::new();
+    let (a1, a2, b, x) = (
+        c.add_node("a1"),
+        c.add_node("a2"),
+        c.add_node("b"),
+        c.add_node("x"),
+    );
+    let pulse = |delay: f64| Waveform::Pulse {
+        v_low: 0.0,
+        v_high: 10.0,
+        delay,
+        width: 0.25e-3,
+        period: 1e-3,
+    };
+    c.voltage_source("V1", a1, GND, pulse(0.5e-3 - 5e-15))
+        .voltage_source("V2", a2, GND, pulse(0.5e-3 + 4e-15))
+        .capacitor("C1", a1, b, 1e-6, 0.0)
+        .capacitor("C3", a2, b, 1e-6, 0.0)
+        .capacitor("C2", b, GND, 3e-6, 0.0)
+        .resistor("R", b, GND, 1e3)
+        .switch("S", b, x, 1.0, 1e9, Pwm::new(1e3, 0.5))
+        .resistor("R2", x, GND, 500.0);
+    let res = c
+        .switching_transient(&SwitchingOptions::new(0.6e-3, 1e-5), None)
+        .unwrap();
+    let vb = res.voltage(b);
+    let around: Vec<f64> = res
+        .times
+        .iter()
+        .zip(&vb)
+        .filter(|(t, _)| (**t - 0.5e-3).abs() < 1e-12)
+        .map(|(_, v)| *v)
+        .collect();
+    assert!(!around.is_empty());
+    for v in &around {
+        assert!(v.abs() < 1e-9 || (v - 4.0).abs() < 1e-9, "{around:?}");
+    }
+    assert_close(*around.last().unwrap(), 4.0, 1e-9, 0.0);
+}
