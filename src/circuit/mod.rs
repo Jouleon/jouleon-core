@@ -49,6 +49,9 @@
 //!   a VCVS has a branch current and the row v_a − v_b − gain·(v_cp − v_cn) = 0; a VCCS
 //!   adds ±g_m to the KCL rows of its terminals in the columns of its control nodes; the
 //!   ideal amplifier has its output current as branch unknown and the row v_p − v_n = 0.
+//!   Limits: no supply rails (no output limit, no slew rate); a VCVS and an amplifier output
+//!   are voltage sources and the two inputs of an ideal amplifier a short for the loop rules
+//!   of the transient analyses (see [`ElementKind::Vcvs`] and [`ElementKind::OpAmp`]).
 //!
 //! **Extending the element set.** [`ElementKind`] is a `#[non_exhaustive]` enum: a new element
 //! kind (ideal switch, diode with state changes) is a new variant plus its arms in the three
@@ -221,9 +224,13 @@ pub enum ElementKind {
     },
     /// Voltage-controlled voltage source (VCVS, SPICE `E`): v_a − v_b = `gain`·(v_cp − v_cn)
     /// with the control nodes `control` = [cp, cn]. No current flows into the control nodes.
-    /// It has a branch current (a → b through the source, negative when it delivers power,
-    /// as for [`ElementKind::VoltageSource`]). Like an independent voltage source it must
-    /// not close a loop of voltage sources (and, at the start of a transient, of capacitors).
+    /// It has a branch current (a → b through the source, as for
+    /// [`ElementKind::VoltageSource`]: the source delivers power when (v_a − v_b)·i < 0).
+    ///
+    /// Like an independent voltage source it must not close a loop of only voltage sources,
+    /// VCVS and amplifier outputs ([`Error::SingularMatrix`]). The transient analyses also
+    /// reject a loop of only those and capacitors, e.g. a VCVS directly across a capacitor
+    /// (issue #303); a resistor in the loop removes it.
     Vcvs {
         /// Voltage gain (dimensionless, V/V; finite).
         gain: f64,
@@ -243,13 +250,31 @@ pub enum ElementKind {
     /// output reference `b` (usually ground), inputs `inputs` = [non-inverting, inverting].
     /// No current flows into the inputs, and the output supplies whatever current makes
     /// v_p − v_n = 0 (infinite gain, no bandwidth limit, no output limit). It has a branch
-    /// current (a → b through the amplifier, negative when the output sources current).
+    /// current (a → b through the amplifier: positive when the output sinks current from the
+    /// circuit, negative when it sources current into it).
     ///
-    /// The circuit must give the output an influence on the input difference (negative
-    /// feedback); without it the system is singular ([`Error::SingularMatrix`]). The model
+    /// The circuit must give the output an influence on the input difference (a feedback
+    /// path); without it the system is singular ([`Error::SingularMatrix`]). The model
     /// cannot tell negative from positive feedback: it returns the solution with
-    /// v_p = v_n, which a real amplifier reaches only with negative feedback. For a finite
-    /// gain and bandwidth use [`Circuit::op_amp_single_pole`].
+    /// v_p = v_n, which a real amplifier reaches only with negative feedback. So
+    /// - swapping the two inputs does not change the result;
+    /// - a comparator, a Schmitt trigger or an oscillator comes out at its unstable
+    ///   equilibrium instead of switching;
+    /// - a rectifier with a single diode in the loop does not rectify: with the diode off the
+    ///   amplifier still enforces v_p = v_n through the off-state resistance, with an output
+    ///   voltage of v·r_off/R that no supply rail limits. The two-diode form, whose loop is
+    ///   closed in both states, works.
+    ///
+    /// Loop rules of the transient analyses (issue #303): the output is a voltage source and
+    /// the two inputs are a short between them (virtual short). A loop of only capacitors
+    /// and such branches is rejected as singular: a differentiator (source – C – virtual
+    /// short), a charge amplifier (source – C – virtual short, and C_f across output and
+    /// virtual short), a follower with a capacitor at its output. An integrator (R at the
+    /// input) is solved. An inductor as the only feedback element is rejected too (its
+    /// current is forced like by a current source). A resistor in the loop, or
+    /// [`Circuit::op_amp_single_pole`] with `r_out` > 0, removes the loop.
+    ///
+    /// For a finite gain and bandwidth use [`Circuit::op_amp_single_pole`].
     OpAmp {
         /// Input nodes [non-inverting, inverting] (different nodes).
         inputs: [NodeId; 2],
@@ -293,13 +318,6 @@ impl Element {
             ElementKind::OpAmp { inputs } => Some(*inputs),
             _ => None,
         }
-    }
-
-    /// True for the controlled sources and the ideal operational amplifier
-    /// ([`ElementKind::Vcvs`], [`ElementKind::Vccs`], [`ElementKind::OpAmp`]): active
-    /// elements whose power comes from a supply that is not part of the circuit.
-    pub fn is_controlled(&self) -> bool {
-        self.control_nodes().is_some()
     }
 
     /// True for the windings of a transformer ([`ElementKind::Transformer`] and
@@ -625,8 +643,17 @@ impl Circuit {
     /// The open-loop gain is A(s) = A_OL/(1 + s/ω_p) with the pole ω_p = 2π·GBW/A_OL; a
     /// non-inverting amplifier with the feedback factor β has the closed-loop gain
     /// A_OL/(1 + β·A_OL) and the bandwidth f_c = GBW·(β + 1/A_OL) (Sedra & Smith,
-    /// *Microelectronic Circuits*, 7th ed., sec. 2.7 and 11.1). No input current, no
+    /// *Microelectronic Circuits*, 7th ed., sec. 2.7 and 11.1). With `r_out` > 0 the
+    /// feedback network loads the output: with the divider k = R_L/(R_L + r_out) of the
+    /// output resistance and the load R_L seen by the output, the gain is
+    /// k·A_OL/(1 + β·k·A_OL) and the bandwidth GBW·(β·k + 1/A_OL). No input current, no
     /// offset, no output limit, no slew-rate limit.
+    ///
+    /// With positive feedback the internal state grows without bound (no output limit): a
+    /// transient ends with [`Error::NonFinite`] or [`Error::StepTooSmall`], while the DC
+    /// operating point returns the unstable equilibrium. With `r_out` = 0 the output is a
+    /// VCVS, so the loop rules of [`ElementKind::Vcvs`] apply (not directly across a
+    /// capacitor).
     ///
     /// `model`: open-loop gain, gain-bandwidth product and output resistance
     /// ([`OpAmpModel`]). `inputs` = [non-inverting, inverting].

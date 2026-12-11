@@ -13,9 +13,10 @@ mod common;
 use std::f64::consts::PI;
 
 use common::assert_close;
+use jouleon_core::circuit::losses::circuit_losses;
 use jouleon_core::circuit::{
-    Circuit, ElementKind, InitialCondition, IntegrationMethod, NodeId, OpAmpModel,
-    SwitchingOptions, TransientOptions, Waveform,
+    periodic_steady_state, Circuit, ElementKind, InitialCondition, IntegrationMethod, NodeId,
+    OpAmpModel, PeriodicMode, PeriodicOptions, SwitchingOptions, TransientOptions, Waveform,
 };
 use jouleon_core::Error;
 
@@ -23,6 +24,15 @@ const GND: NodeId = NodeId::GROUND;
 
 fn dc(value: f64) -> Waveform {
     Waveform::Dc { value }
+}
+
+fn sine(amplitude: f64, f: f64) -> Waveform {
+    Waveform::Sine {
+        offset: 0.0,
+        amplitude,
+        f,
+        phase: 0.0,
+    }
 }
 
 fn step(v1: f64) -> Waveform {
@@ -234,7 +244,9 @@ fn follower_drives_an_rc_low_pass() {
 /// With an output resistance r_o the feedback network loads the output: v_out = k·v_x with
 /// k = (R1 + R2)/(R1 + R2 + r_o), so β·A_OL becomes β·k·A_OL and the gain k·A_OL/(1 + β·k·A_OL).
 ///
-/// Adaptive engine with rel_tol 1e-6; limit 1e-4 of the final value at every recorded time.
+/// Adaptive engine with h ≤ τ/50 and rel_tol 1e-6. Trapezoidal rule on the exponential: the
+/// global error is at most (t/τ)·e^(−t/τ)·(h/τ)²/12 ≤ 0.368·(1/50)²/12 = 1.2e-5 of the final
+/// value (largest at t = τ); limit 3e-5 at every recorded time.
 #[test]
 fn single_pole_amplifier_gain_and_bandwidth() {
     let (a_ol, gbw, r1, r2, v) = (1e5, 1e6, 1e3, 10e3, 0.1);
@@ -271,7 +283,7 @@ fn single_pole_amplifier_gain_and_bandwidth() {
             .zip(&w)
             .map(|(t, w)| (w - gain * v * (1.0 - (-t / tau).exp())).abs() / (gain * v))
             .fold(0.0, f64::max);
-        assert!(worst < 1e-4, "r_out = {r_out}: worst error {worst}");
+        assert!(worst < 3e-5, "r_out = {r_out}: worst error {worst}");
     }
 }
 
@@ -346,4 +358,334 @@ fn invalid_controlled_elements_are_rejected() {
     let (mut c, vin, out) = base();
     c.op_amp("U1", out, GND, [vin, GND]);
     assert!(matches!(c.dc_operating_point(), Err(Error::SingularMatrix)));
+}
+
+/// A VCCS controlled by the voltage across its own terminals is a conductance g_m. The
+/// stiff-loop detection of the adaptive engine must see that path: here it is the only
+/// conducting one behind the inductor (the diode stays off), so the loop V – R – L – VCCS is an
+/// ordinary RL circuit and must not be relaxed to a short.
+///
+/// 10 V, R = 1 kΩ, L = 1 mH, g_m = 1 mS (1 kΩ): i_L(t) = 5 mA·(1 − e^(−t/τ)),
+/// τ = L/(R + 1/g_m) = 0.5 µs (first-order RL step response). The same holds when a unity
+/// VCVS senses the node voltage and the VCCS is controlled by its output. rel_tol 1e-7; limit
+/// 1e-5 of the final value (the same circuit with a 1 kΩ resistor in place of the VCCS is
+/// within 1e-5; before the cut test for controlled sources the VCCS variants returned a flat
+/// 5 mA, error 1).
+#[test]
+fn vccs_across_its_own_terminals_is_a_conductance_for_the_stiff_loop_test() {
+    let build = |variant: &str| {
+        let mut c = Circuit::new();
+        let (vin, a, b) = (c.add_node("in"), c.add_node("a"), c.add_node("b"));
+        c.voltage_source("V1", vin, GND, dc(10.0))
+            .resistor("R1", vin, a, 1e3)
+            .inductor("L1", a, b, 1e-3, 0.0)
+            .diode("D1", GND, b, 1e-3, 1e9, 0.0);
+        match variant {
+            "resistor" => {
+                c.resistor("G1", b, GND, 1e3);
+            }
+            "vccs" => {
+                c.vccs("G1", b, GND, [b, GND], 1e-3);
+            }
+            _ => {
+                let x = c.add_node("x");
+                c.vcvs("E1", x, GND, [b, GND], 1.0)
+                    .resistor("RX", x, GND, 1e3)
+                    .vccs("G1", b, GND, [x, GND], 1e-3);
+            }
+        }
+        c
+    };
+    let tau = 1e-3 / 2e3;
+    for variant in ["resistor", "vccs", "vccs behind a vcvs"] {
+        let c = build(variant);
+        let opts = SwitchingOptions {
+            rel_tol: 1e-7,
+            ..SwitchingOptions::new(10.0 * tau, tau / 5.0)
+        };
+        let r = c.switching_transient(&opts, None).unwrap();
+        let i = r.current(&c, "L1").unwrap();
+        let worst = r
+            .times
+            .iter()
+            .zip(i)
+            .map(|(t, i)| (i - 5e-3 * (1.0 - (-t / tau).exp())).abs() / 5e-3)
+            .fold(0.0, f64::max);
+        assert!(worst < 1e-5, "{variant}: worst error {worst}");
+    }
+}
+
+/// A VCCS with an independent control voltage is a current source for the stiff-loop
+/// detection, exactly like [`ElementKind::CurrentSource`]: behind an off-state diode
+/// (r_off = 1 GΩ) the inductor carries the forced current g_m·v_c(t) minus the leakage
+/// v/r_off < 2 V/1 GΩ = 2 nA. i(t) = 1 mA·(2 + sin(2π·1 kHz·t)), limit 1e-5 of 1 mA.
+#[test]
+fn vccs_with_an_independent_control_is_a_current_source_for_the_stiff_loop_test() {
+    for as_current_source in [true, false] {
+        let mut c = Circuit::new();
+        let (vc, a, b) = (c.add_node("c"), c.add_node("a"), c.add_node("b"));
+        let w = |amplitude: f64| Waveform::Sine {
+            offset: 2.0 * amplitude,
+            amplitude,
+            f: 1e3,
+            phase: 0.0,
+        };
+        c.voltage_source("V1", vc, GND, w(1.0))
+            .resistor("RC", vc, GND, 1e3);
+        if as_current_source {
+            c.current_source("G1", GND, a, w(1e-3));
+        } else {
+            c.vccs("G1", GND, a, [vc, GND], 1e-3);
+        }
+        c.diode("D1", GND, a, 1e-3, 1e9, 0.0)
+            .inductor("L1", a, b, 0.1, 2e-3)
+            .resistor("R1", b, GND, 1e3);
+        let r = c
+            .switching_transient(&SwitchingOptions::new(2e-3, 1e-5), None)
+            .unwrap();
+        let i = r.current(&c, "L1").unwrap();
+        for (t, i) in r.times.iter().zip(i) {
+            assert_close(*i, 1e-3 * (2.0 + (2.0 * PI * 1e3 * t).sin()), 0.0, 1e-8);
+        }
+    }
+}
+
+/// Controlled sources with floating terminals and floating control nodes.
+///
+/// Divider 6 V – 1 kΩ – m – 3 kΩ – 2 V: 1 V across the upper resistor (control voltage, neither
+/// control node grounded).
+/// - VCVS (gain 2.5) in series on top of a 3 V source: v_out = 3 V + 2.5 V = 5.5 V; the load
+///   1.1 kΩ draws 5 mA through both sources.
+/// - VCCS (2 mS) between x and y with 1.5 kΩ across it: 2 mA from x through the source into y
+///   return through the resistor, v_y − v_x = 3 V; x is tied to ground by a resistor that
+///   carries no current.
+#[test]
+fn floating_controlled_sources_and_control_nodes() {
+    let mut c = Circuit::new();
+    let (p, m, q) = (c.add_node("p"), c.add_node("m"), c.add_node("q"));
+    let (a, out) = (c.add_node("a"), c.add_node("out"));
+    let (x, y) = (c.add_node("x"), c.add_node("y"));
+    c.voltage_source("VP", p, GND, dc(6.0))
+        .voltage_source("VQ", q, GND, dc(2.0))
+        .resistor("RA", p, m, 1e3)
+        .resistor("RB", m, q, 3e3)
+        .voltage_source("V1", a, GND, dc(3.0))
+        .vcvs("E1", out, a, [p, m], 2.5)
+        .resistor("RL", out, GND, 1.1e3)
+        .vccs("G1", x, y, [p, m], 2e-3)
+        .resistor("RXY", x, y, 1.5e3)
+        .resistor("RX", x, GND, 1e3);
+    let op = c.dc_operating_point().unwrap();
+    assert_close(op.voltage(p) - op.voltage(m), 1.0, 1e-12, 0.0);
+    assert_close(op.voltage(out), 5.5, 1e-12, 0.0);
+    assert_close(op.current("E1").unwrap(), -5e-3, 1e-12, 0.0);
+    assert_close(op.current("V1").unwrap(), -5e-3, 1e-12, 0.0);
+    assert_close(op.voltage(x), 0.0, 0.0, 1e-12);
+    assert_close(op.voltage(y), 3.0, 1e-12, 0.0);
+    // The control nodes draw nothing: the divider current is (6 V − 2 V)/4 kΩ from VP into VQ.
+    assert_close(op.current("VP").unwrap(), -1e-3, 1e-12, 0.0);
+    assert_close(op.current("VQ").unwrap(), 1e-3, 1e-12, 0.0);
+}
+
+/// The output current of an amplifier returns through its reference node. Inverting amplifier
+/// of [`ideal_inverting_amplifier`] (i_out = 2.205 mA into the output) with the reference
+/// node on a −15 V supply behind 100 Ω: the output voltage is unchanged (the virtual short
+/// fixes it), the supply takes the 2.205 mA and the reference node sits at
+/// −15 V + 2.205 mA·100 Ω = −14.7795 V.
+#[test]
+fn amplifier_output_current_returns_through_the_reference_node() {
+    let mut c = Circuit::new();
+    let (vin, n, out) = (c.add_node("in"), c.add_node("n"), c.add_node("out"));
+    let (vee, supply) = (c.add_node("vee"), c.add_node("supply"));
+    c.voltage_source("V1", vin, GND, dc(1.5))
+        .resistor("R1", vin, n, 1e3)
+        .resistor("R2", n, out, 4.7e3)
+        .op_amp("U1", out, vee, [GND, n])
+        .resistor("RL", out, GND, 10e3)
+        .resistor("RS", vee, supply, 100.0)
+        .voltage_source("VS", supply, GND, dc(-15.0));
+    let op = c.dc_operating_point().unwrap();
+    assert_close(op.voltage(out), -7.05, 1e-12, 0.0);
+    assert_close(op.current("U1").unwrap(), 2.205e-3, 1e-12, 0.0);
+    assert_close(op.current("VS").unwrap(), 2.205e-3, 1e-12, 0.0);
+    assert_close(op.voltage(vee), -14.7795, 1e-12, 0.0);
+}
+
+/// Second order of the trapezoidal rule with an amplifier in the circuit: follower in front
+/// of the RC low pass of [`follower_drives_an_rc_low_pass`], constant input from t = 0 (the
+/// operating-point start is replaced by v_C(0) = 0). The error at t = τ against
+/// 5 V·(1 − e^(−1)) falls by 4 per halving of h (h = τ/10 … τ/80).
+///
+/// Leading term with x = h/τ: the backward-Euler start step leaves −V·x²/2, which decays with
+/// e^(−t/τ); the trapezoidal steps add +V·(t/τ)·x²/12·e^(−t/τ) (amplification factor
+/// (1 − x/2)/(1 + x/2) = e^(−x)·(1 − x³/12 + …)). At t = τ: |error| = V·e^(−1)·x²·5/12, with
+/// relative corrections of order x (limit 3 % at x = 1/80).
+#[test]
+fn trapezoidal_rule_keeps_its_second_order_with_an_amplifier() {
+    let error = |h: f64| {
+        let mut c = Circuit::new();
+        let (vin, buf, out) = (c.add_node("in"), c.add_node("buf"), c.add_node("out"));
+        c.voltage_source("V1", vin, GND, dc(5.0))
+            .op_amp("U1", buf, GND, [vin, buf])
+            .resistor("R1", buf, out, 1e3)
+            .capacitor("C1", out, GND, 1e-6, 0.0);
+        let r = c
+            .transient(&TransientOptions {
+                t_stop: 1e-3,
+                h,
+                method: IntegrationMethod::Trapezoidal,
+                initial: InitialCondition::Elements,
+            })
+            .unwrap();
+        let v = r.voltage(out);
+        (v[v.len() - 1] - 5.0 * (1.0 - (-1.0f64).exp())).abs()
+    };
+    let e: Vec<f64> = [1e-4, 5e-5, 2.5e-5, 1.25e-5].map(error).to_vec();
+    for k in 1..e.len() {
+        let ratio = e[k - 1] / e[k];
+        assert!((3.8..4.2).contains(&ratio), "errors {e:?}");
+    }
+    assert_close(
+        e[3],
+        5.0 * (-1.0f64).exp() * 5.0 / (12.0 * 80.0 * 80.0),
+        0.03,
+        0.0,
+    );
+}
+
+/// Inverting precision half-wave rectifier (Horowitz & Hill, 3rd ed., sec. 4.3.1; Sedra &
+/// Smith, 7th ed., sec. 4.5.5): R1 from the input to the
+/// inverting input n, D1 from n to the amplifier output o, D2 from o to the output node,
+/// R2 from the output node back to n. One of the diodes conducts in every half wave, so the
+/// loop is always closed:
+/// - v_in > 0: the input current flows through D1, no current in R2, v_out = v_n = 0;
+/// - v_in < 0: the amplifier drives D2 and R2, v_out = −R2/R1·v_in.
+///
+/// The diode drop (0.6 V) does not appear at the output: the amplifier output sits one drop
+/// outside. 1 V peak at 1 kHz, R2/R1 = 2: v_out = max(0, −2·v_in); the period average is
+/// 2 V/π. The on resistance 1 mΩ is inside the loop; the zero crossings are located events.
+/// The off diode (r_off = 1 GΩ) leaks, to first order in R2/r_off = 2e-5:
+/// - v_in < 0: D1 blocks v_out + 0.6 V and feeds that leakage into n,
+///   v_out = −2·v_in·(1 − 2e-5) − 0.6 V·2e-5;
+/// - v_in > 0: D2 blocks 0.6 V, the leakage 0.6 nA flows out of the output node through
+///   R2 ∥ RL = 6.667 kΩ, v_out = −4 µV.
+///
+/// Limit 1e-3 V per sample (without the leakage terms). The average includes them:
+/// (2 V/π)·(1 − 2e-5) − 6 µV − 2 µV. It is taken from the recorded samples by the trapezoidal
+/// rule, whose error for a half sine on N intervals is (π/N)²/12 relative: 3.3e-6 at N = 500
+/// (h = T/1000); limit 1e-5 relative.
+#[test]
+fn precision_rectifier_removes_the_diode_drop() {
+    let mut c = Circuit::new();
+    let (vin, n, o, out) = (
+        c.add_node("in"),
+        c.add_node("n"),
+        c.add_node("o"),
+        c.add_node("out"),
+    );
+    let f = 1e3;
+    c.voltage_source("V1", vin, GND, sine(1.0, f))
+        .resistor("R1", vin, n, 10e3)
+        .resistor("R2", out, n, 20e3)
+        .diode("D1", n, o, 1e-3, 1e9, 0.6)
+        .diode("D2", o, out, 1e-3, 1e9, 0.6)
+        .op_amp("U1", o, GND, [GND, n])
+        .resistor("RL", out, GND, 10e3);
+    let opts = SwitchingOptions::new(2.0 / f, 1.0 / (1000.0 * f));
+    let r = c.switching_transient(&opts, None).unwrap();
+    let v = r.voltage(out);
+    for (t, v) in r.times.iter().zip(&v) {
+        let v_in = (2.0 * PI * f * t).sin();
+        assert_close(*v, (-2.0 * v_in).max(0.0), 0.0, 1e-3);
+    }
+    let mean = r.integrate(&v, None, 0.0, 2.0 / f) / (2.0 / f);
+    assert_close(mean, 2.0 / PI * (1.0 - 2e-5) - 8e-6, 1e-5, 0.0);
+    // The amplifier output is one diode drop outside the output: −0.6 V while D1 conducts.
+    let v_o = r.voltage(o);
+    let k = r.times.iter().position(|t| *t >= 0.25 / f).unwrap();
+    assert_close(v_o[k], -0.6, 1e-3, 0.0);
+}
+
+/// Power balance with controlled sources (`circuit::losses`, [`PowerBalance`]): a controlled
+/// source and an amplifier output deliver power from a supply outside the circuit, so they
+/// count as sources.
+///
+/// VCCS: 1 V peak at 1 kHz over R_c = 1 kΩ controls g_m = 2 mS into R = 1 kΩ ∥ C = 159.155 nF
+/// (ω·R·C = 1). Periodic steady state (phasors): the control source delivers V̂²/(2·R_c) =
+/// 0.5 mW; the VCCS delivers (g_m·V̂)²/2·Re Z with Re Z = R/(1 + (ω·R·C)²) = 500 Ω: 1 mW,
+/// all of it dissipated in R. No net stored energy over a period.
+///
+/// rel_tol 1e-7 and h ≤ T/200; limit 1e-5 relative.
+///
+/// [`PowerBalance`]: jouleon_core::circuit::losses::PowerBalance
+#[test]
+fn power_balance_counts_a_vccs_as_a_source() {
+    let (f, r, gm) = (1e3, 1e3, 2e-3);
+    let cap = 1.0 / (2.0 * PI * f * r);
+    let mut c = Circuit::new();
+    let (vc, out) = (c.add_node("c"), c.add_node("out"));
+    c.voltage_source("V1", vc, GND, sine(1.0, f))
+        .resistor("RC", vc, GND, 1e3)
+        .vccs("G1", GND, out, [vc, GND], gm)
+        .resistor("R", out, GND, r)
+        .capacitor("C", out, GND, cap, 0.0);
+    let mut o = PeriodicOptions::new(PeriodicMode::Shooting, 1.0 / (200.0 * f));
+    o.rel_tol = 1e-7;
+    let s = periodic_steady_state(&c, 1.0 / f, None, &o).unwrap();
+    let p = circuit_losses(&c, &s.waveforms, (0.0, 1.0 / f), &[], &[])
+        .unwrap()
+        .power;
+    assert_close(p.p_sources, 1.5e-3, 1e-5, 0.0);
+    assert_close(p.p_dissipated, 1.5e-3, 1e-5, 0.0);
+    assert_close(p.p_stored, 0.0, 0.0, 1.5e-8);
+    assert_close(p.residual, 0.0, 0.0, 1.5e-8);
+    // Periodic state: v_C(0) of v = g_m·V̂·|Z|·sin(ωt − 45°) with |Z| = R/√2: −1 V.
+    assert_close(s.x0[0], -1.0, 1e-5, 0.0);
+}
+
+/// Power balance with an ideal amplifier and a VCVS: inverting amplifier (R1 = 1 kΩ,
+/// R2 = 4.7 kΩ, load 10 kΩ) with 1 V peak at 1 kHz, and a VCVS of gain 3 on the input
+/// driving 2 kΩ. Averages over whole periods (P = V̂²/(2R)):
+/// R1 0.5 mW, R2 (1 mA)²·4.7 kΩ/2 = 2.35 mW, RL (4.7 V)²/(2·10 kΩ) = 1.1045 mW,
+/// VCVS load (3 V)²/(2·2 kΩ) = 2.25 mW; total 6.2045 mW, all delivered by the input source
+/// (0.5 mW), the amplifier output (R2 and RL: 3.4545 mW) and the VCVS (2.25 mW).
+///
+/// The circuit is resistive, so the only error is the quadrature of v·i between the recorded
+/// samples: the product of two linear interpolants of a sine is low by (ω·h)²/6 relative,
+/// 1.6e-6 at h = T/2000; limit 1e-5 relative.
+#[test]
+fn power_balance_counts_amplifier_outputs_as_sources() {
+    let f = 1e3;
+    let mut c = Circuit::new();
+    let (vin, n, out, e) = (
+        c.add_node("in"),
+        c.add_node("n"),
+        c.add_node("out"),
+        c.add_node("e"),
+    );
+    c.voltage_source("V1", vin, GND, sine(1.0, f))
+        .resistor("R1", vin, n, 1e3)
+        .resistor("R2", n, out, 4.7e3)
+        .op_amp("U1", out, GND, [GND, n])
+        .resistor("RL", out, GND, 10e3)
+        .vcvs("E1", e, GND, [vin, GND], 3.0)
+        .resistor("RE", e, GND, 2e3);
+    let t_stop = 2.0 / f;
+    let r = c
+        .switching_transient(&SwitchingOptions::new(t_stop, 1.0 / (2000.0 * f)), None)
+        .unwrap();
+    let p = circuit_losses(&c, &r, (0.0, t_stop), &[], &[])
+        .unwrap()
+        .power;
+    assert_close(p.p_dissipated, 6.2045e-3, 1e-5, 0.0);
+    assert_close(p.p_sources, 6.2045e-3, 1e-5, 0.0);
+    assert_close(p.residual, 0.0, 0.0, 6.2045e-8);
+    let avg = |name: &str| {
+        let j = c.elements.iter().position(|x| x.name == name).unwrap();
+        r.average_power(&c, j, 0.0, t_stop).unwrap()
+    };
+    // Element power v·i is negative for an element that delivers power.
+    assert_close(avg("U1"), -3.4545e-3, 1e-5, 0.0);
+    assert_close(avg("E1"), -2.25e-3, 1e-5, 0.0);
+    assert_close(avg("V1"), -0.5e-3, 1e-5, 0.0);
 }

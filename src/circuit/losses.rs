@@ -100,7 +100,9 @@ pub struct DeviceLosses {
 /// Power balance of the circuit over the window, averages in W.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PowerBalance {
-    /// Power delivered by the independent sources in W: −(1/T)∫ v·i dt summed over sources.
+    /// Net power delivered by the sources in W: −(1/T)∫ v·i dt summed over the independent
+    /// sources, the controlled sources (VCVS, VCCS) and the amplifier outputs. The controlled
+    /// elements are active: their power comes from a supply that is not part of the circuit.
     pub p_sources: f64,
     /// Power dissipated in resistors, switches, diodes and transformer winding resistances
     /// of the circuit in W (not the core loss of [`super::transformer_losses`]).

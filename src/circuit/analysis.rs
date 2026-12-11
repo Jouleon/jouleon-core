@@ -91,7 +91,9 @@ impl OperatingPoint {
         n.0.checked_sub(1).map_or(0.0, |k| self.node_voltages[k])
     }
 
-    /// Branch current (A) of the voltage source or inductor called `name`.
+    /// Branch current (A) of the element with a branch current called `name` (voltage
+    /// source, inductor, transformer winding, VCVS, amplifier output;
+    /// [`Element::has_branch_current`]).
     pub fn current(&self, name: &str) -> Option<f64> {
         let k = self.branch_names.iter().position(|n| n == name)?;
         Some(self.branch_currents[k])
@@ -122,7 +124,9 @@ impl TransientResult {
         }
     }
 
-    /// Current waveform (A) of the voltage source or inductor called `name`.
+    /// Current waveform (A) of the element with a branch current called `name` (voltage
+    /// source, inductor, transformer winding, VCVS, amplifier output;
+    /// [`Element::has_branch_current`]).
     pub fn current(&self, name: &str) -> Option<&[f64]> {
         let k = self.branch_names.iter().position(|n| n == name)?;
         Some(&self.branch_currents[k])
