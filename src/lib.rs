@@ -19,6 +19,8 @@
 //! - [`topology`]: analytic operating-point calculations (buck converter).
 //! - [`optimize`]: grid sweeps, Pareto fronts and bounded minimisation (golden section, Brent,
 //!   Nelder–Mead, integer enumeration) over caller-supplied objective closures.
+//! - [`measurement`]: measurement-chain blocks (sensor with pole, noise and clamping; converter
+//!   with sinc filter, decimation and quantisation): what a controller sees of a signal.
 //! - [`coupling`]: electro-thermal fixed-point iteration (losses ↔ junction temperature),
 //!   for one device or several devices in one thermal network.
 //!
@@ -27,6 +29,7 @@
 pub mod circuit;
 pub mod coupling;
 pub mod losses;
+pub mod measurement;
 pub mod mission;
 pub mod network;
 pub mod optimize;
