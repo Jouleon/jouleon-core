@@ -45,8 +45,90 @@
 //! consistent solve, with the inductors as current sources, cannot fix (the converter
 //! templates close it with an RC snubber). For these rules a VCVS and the output of an ideal
 //! amplifier are voltage sources, the two inputs of an ideal amplifier are a short between
-//! them, and a VCCS is a current source; a loop of only capacitors and such voltage branches
-//! is singular in the consistent solve even without a switch (issue #303).
+//! them, and a VCCS is a current source. A loop of only capacitors and such voltage branches,
+//! without a switch or diode in it, is not a short and is solved (next paragraph).
+//!
+//! **Capacitor loops (#303).** In a loop of capacitors alone, or of capacitors with voltage
+//! sources, VCVS and the virtual short of ideal amplifiers (a capacitive divider on a source,
+//! the partial capacitances of a capacitance matrix, a capacitor across a source, the
+//! differentiator and the charge amplifier with an ideal amplifier), the capacitor voltages
+//! are not independent: a loop law Σ y_k·v_k + Σ y_j·V_j(t) = 0 ties them to each other and
+//! to the source values V_j (Kirchhoff's voltage law; y = ±1, or a VCVS gain). The
+//! consistent solve holds every capacitor as a voltage source, so its voltage rows are
+//! linearly dependent and the matrix is singular; the loop current is not a function of the
+//! states. This is a differential-algebraic system of index 2 (Brenan, Campbell & Petzold,
+//! *Numerical Solution of Initial-Value Problems in DAEs*, SIAM 1996, §2.3 and §6.4; SPICE
+//! handles it with the companion models alone and has no consistent solve). When the
+//! consistent matrix turns out singular the loops are searched once: Gaussian elimination
+//! over the voltage rows of the voltage sources, VCVS, ideal amplifier inputs and, last, the
+//! capacitors; a capacitor row that reduces to zero closes a loop, and the combination of
+//! rows that cancelled it is the loop law. Then:
+//! - *Consistent solve.* The row of that capacitor is replaced by the time derivative of the
+//!   loop law, Σ y_k·i_k/C_k = −Σ y_j·dV_j/dt ([`super::Waveform::derivative`]; i_k = C_k·dv_k/dt).
+//!   The system is regular again and gives the loop currents exactly, e.g. C·dV/dt for a
+//!   capacitor across a source.
+//! - *Steps.* The step systems need no change: a capacitor is a companion conductance there
+//!   (2C/h, or C/h), and the loop law holds at the step end because the node voltages
+//!   satisfy it. The companion current of a loop capacitor, however, is only the secant
+//!   (2C/h)·Δv − i₀, which alternates when i₀ is not exact. After every accepted step the
+//!   consistent solution at the step end therefore replaces the step solution (one more
+//!   solve with a cached factorisation), so recorded currents and the next step's history
+//!   carry the exact loop currents. In a switch state with stiff off-state loops the step
+//!   solution is kept (the consistent solve would hold the relaxed currents), and the loop
+//!   currents are those of the trapezoidal companion, second order in h.
+//! - *Charge redistribution.* Start values that violate a loop law (relative residual above
+//!   [`LOOP_LAW_TOL`]; e.g. a DC source on a divider of empty capacitors) and a jump of a
+//!   source in a loop ([`super::Waveform::Step`], [`super::Waveform::Pulse`]) move charge
+//!   through the loop in zero time: the same charge Δq flows through the capacitors in
+//!   series, Δv_k = Δq/C_k, as much as the loop law needs (charge conservation at every node
+//!   that only capacitors connect; an impulse of current, whose energy difference is lost
+//!   or delivered by the source). It is computed with backward-Euler steps of the lengths
+//!   h = [`JUMP_STEP_FRACTION`]·h_max and h/2 from the same state, extrapolated to h = 0
+//!   (2·x(h/2) − x(h)): the capacitor conductances C/h carry the loop charge, the other
+//!   elements shift the result by a term linear in h (h/τ for a time constant τ at the
+//!   loop, R·C or √(L·C)), and the extrapolation leaves about (h/τ)²/2 for h ≪ τ (for
+//!   h ≳ τ, a loop time constant below 1e-9·h_max, the start value is off by up to the
+//!   whole jump, an error that decays within τ). Only the capacitor voltages are taken from
+//!   it, inductor currents and switch states stay. A run that starts this way records only
+//!   the state after it ([`SwitchingResult::start_redistributed`]). A source jump in a loop
+//!   is a breakpoint: the step ends on it with the sources at their left limit, the charges
+//!   redistribute with the sources at their right limit, and both limits are recorded (two
+//!   points with the same time, like an event; it is not listed in the events). A jump
+//!   within [`JUMP_SNAP_FRACTION`]·h_max of a gate edge, a period start or the end of the
+//!   run is taken at that breakpoint (edges that are meant to coincide differ by rounding),
+//!   and a gate edge up to 1e-7·T after a jump (the look-ahead of the gate states) is
+//!   switched at the jump. The window is max([`JUMP_SNAP_FRACTION`]·h_max, 4·ε·|t|), the
+//!   second for long runs where the rounding of t is larger. Jumps of several sources
+//!   within the window are taken together. A run that ends on a jump ends on its left
+//!   limit.
+//! - *Energy.* The current impulse is not part of the recorded currents, so integrals of
+//!   the recorded waveforms miss its charge and energy. At an edge of height ΔV of a source
+//!   in series with the capacitance C_s of the loop (C1·C2/(C1 + C2) for two capacitors) the
+//!   source delivers V_new·C_s·ΔV, the stored energy jumps by C_s·ΔV·(V_old + V_new)/2, and
+//!   ½·C_s·ΔV² is lost in the impulse. The power balance of a window
+//!   ([`super::losses::PowerBalance`]) holds the stored-energy jump but neither the impulse
+//!   energy of the source nor its loss: its residual is minus the stored-energy jumps over
+//!   the window, and the impulse loss is in neither `p_dissipated` nor the residual (over a
+//!   whole pulse period the jumps cancel and the residual is about 0, although C_s·ΔV² was
+//!   lost).
+//!
+//! Limits:
+//! - The loop search sees the voltage laws of the voltage rows only. A capacitor whose
+//!   voltage is fixed through resistors (the load capacitor of an ideal inverting or
+//!   non-inverting amplifier, whose output follows from the feedback resistors; a capacitor
+//!   at a VCVS that is controlled through a resistive divider) is not found and stays
+//!   [`Error::SingularMatrix`]. [`super::Circuit::op_amp_single_pole`] (also with
+//!   r_out = 0) or a resistor in series with the capacitor solves these.
+//! - A loop that closes through an ideal on-state switch or diode stays an error (it would
+//!   redistribute charge at every turn-on; give the switch an r_on or the capacitor a
+//!   series resistance), and so does a loop of voltage branches without a capacitor.
+//! - A kink of a [`super::Waveform::Pwl`] source in a loop is not a breakpoint: the loop
+//!   current jumps there, a recorded point at the kink carries the right-hand derivative,
+//!   and the step across it is second order like any step over a kink.
+//! - During the redistribution the diodes keep their state and are settled after it.
+//! - The fixed-step [`super::Circuit::transient`] from
+//!   [`super::InitialCondition::Elements`] does not solve capacitor loops (it has no loop
+//!   search) and returns [`Error::SingularMatrix`].
 //!
 //! **Stiff off-state loops.** An inductor or transformer winding whose current can only flow
 //! through off-state switches and diodes (a primary half winding of a push-pull while its
@@ -187,7 +269,8 @@
 //! Methods for Circuit Analysis and Design*, 2nd ed., ch. 13 (LTE of BE/TR, divided
 //! differences); Hairer, Nørsett & Wanner, *Solving ODEs I*, §II.4 (step-size factor).
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -573,6 +656,11 @@ pub struct SwitchingResult {
     /// sign change being located (the state changed at the end of the last retaken step, up
     /// to that step late). 0 in a well-resolved run.
     pub late_events: usize,
+    /// The capacitor voltages at the start violated the voltage law of a capacitor loop and
+    /// were replaced by the redistributed ones (module docs, "Capacitor loops"); the first
+    /// recorded point is the state after it.
+    #[serde(default)]
+    pub start_redistributed: bool,
     /// The `abs_tol` of the run (V or A): switching hysteresis, also the threshold below
     /// which an event current or voltage counts as zero in [`super::losses`].
     pub abs_tol: f64,
@@ -880,6 +968,31 @@ struct Engine<'c> {
     consistent_cache: RefCell<ConsistentCache>,
     /// Diodes and IGBTs (elements with a forward drop), in element order.
     diodes: Vec<usize>,
+    /// Capacitor loops ([`CapLoop`]), found when a consistent system first turns out
+    /// singular (module docs, "Capacitor loops").
+    cap_loops: OnceCell<Vec<CapLoop>>,
+    /// Largest violation of a capacitor-loop law by the states of the last consistent solve,
+    /// relative to the magnitude of its terms (dimensionless; 0 without loops).
+    loop_residual: Cell<f64>,
+    /// Offset (s) added to the time at which the independent sources are evaluated: 0, or
+    /// ∓[`Engine::jump_side`] for the left and right limit at a source jump (module docs,
+    /// "Capacitor loops").
+    source_shift: Cell<f64>,
+}
+
+/// A loop law Σ y_k·v_k + Σ y_j·V_j(t) = 0 between the voltages v_k of capacitors and the
+/// values V_j of independent voltage sources: a left null vector y of the voltage-law rows of
+/// the consistent system (the loop may also run through VCVS and the virtual short of an ideal
+/// amplifier, whose rows have no right-hand side). The held capacitor voltages make these rows
+/// linearly dependent, so the row of the capacitor `pivot` is replaced by the time derivative
+/// of the law, Σ y_k·i_k/C_k = −Σ y_j·dV_j/dt.
+struct CapLoop {
+    /// Capacitor element whose voltage row is replaced.
+    pivot: usize,
+    /// (capacitor element, y_k, C_k in F), the pivot included.
+    caps: Vec<(usize, f64, f64)>,
+    /// (voltage source element, y_j).
+    sources: Vec<(usize, f64)>,
 }
 
 fn layout(c: &Circuit, with_caps: bool) -> (Vec<Option<usize>>, usize) {
@@ -944,6 +1057,9 @@ impl<'c> Engine<'c> {
                 })
                 .map(|(j, _)| j)
                 .collect(),
+            cap_loops: OnceCell::new(),
+            loop_residual: Cell::new(0.0),
+            source_shift: Cell::new(0.0),
         };
         (eng, state_elements)
     }
@@ -974,6 +1090,8 @@ impl Engine<'_> {
     /// non-stiff windings l of its transformer, whose di_l/dt are extra unknowns with the
     /// rows v_l − R_l·i_l = Σ_m L_lm·di_m/dt (m non-stiff).
     fn consistent(&self, t: f64, x: &[f64], on: &[bool], relax: Option<&[bool]>) -> Result<Sol> {
+        // Time at which the sources are evaluated (the side of a source jump at `t`).
+        let ts = t + self.source_shift.get();
         let is_relaxed = |j: usize| relax.is_some_and(|r| r[j]);
         // Extra unknown di_l/dt per non-stiff winding of a transformer with a stiff winding.
         let mut extra: Vec<Option<usize>> = vec![None; self.c.elements.len()];
@@ -1003,14 +1121,14 @@ impl Engine<'_> {
         sys.b.iter_mut().for_each(|v| *v = 0.0);
         for (j, e) in self.c.elements.iter().enumerate() {
             if self.dc {
-                e.stamp_dc_switched(sys, self.map_c[j], t, on[j]);
+                e.stamp_dc_switched(sys, self.map_c[j], ts, on[j]);
             } else if let (true, Some(br)) = (is_relaxed(j), self.map_c[j]) {
                 // Free current, v_a − v_b − R·i − (coupling below) = 0.
                 let r = e.winding_r_i0().map_or(0.0, |(r, _)| r);
                 sys.resistive_branch(br, e.a, e.b, r);
             } else {
                 let s = self.state_of[j].map_or(0.0, |k| x[k]);
-                e.stamp_consistent(sys, self.map_c[j], t, s, on[j]);
+                e.stamp_consistent(sys, self.map_c[j], ts, s, on[j]);
             }
         }
         for g in &self.mag.groups {
@@ -1036,11 +1154,55 @@ impl Engine<'_> {
             }
         }
         self.mag.stamp_refs(sys);
+        // Capacitor loops: the derivative of the loop law replaces the row of one capacitor.
+        let mut residual: f64 = 0.0;
+        for l in self
+            .cap_loops
+            .get()
+            .into_iter()
+            .flatten()
+            .filter(|_| !self.dc)
+        {
+            let (mut rho, mut scale, mut dv) = (0.0, 0.0, 0.0);
+            for &(j, y, _) in &l.caps {
+                let term = y * self.state_of[j].map_or(0.0, |k| x[k]);
+                rho += term;
+                scale += term.abs();
+            }
+            for &(j, y) in &l.sources {
+                if let ElementKind::VoltageSource(w) = &self.c.elements[j].kind {
+                    rho += y * w.value(ts);
+                    scale += (y * w.value(ts)).abs();
+                    dv += y * w.derivative(ts);
+                }
+            }
+            if scale > 0.0 {
+                residual = residual.max(rho.abs() / scale);
+            }
+            let e = &self.c.elements[l.pivot];
+            let br = self.map_c[l.pivot].expect("capacitor branch");
+            let currents = l
+                .caps
+                .iter()
+                .map(|&(j, y, c)| (self.map_c[j].expect("capacitor branch"), y / c));
+            sys.replace_voltage_row(br, e.a, e.b, currents, -dv);
+        }
+        self.loop_residual.set(residual);
         if !lu.lookup(|(o, r)| o.as_slice() == on && r.as_deref() == relax) {
-            lu.insert(
-                (on.to_vec(), relax.map(<[bool]>::to_vec)),
-                self.factor(&mut sys.a)?,
-            );
+            let factors = match self.factor(&mut sys.a) {
+                // A capacitor loop that is not known yet: find the loops and solve again.
+                Err(Error::SingularMatrix) if !self.dc && self.cap_loops.get().is_none() => {
+                    let loops = self.find_cap_loops();
+                    if loops.is_empty() {
+                        return Err(Error::SingularMatrix);
+                    }
+                    let _ = self.cap_loops.set(loops);
+                    drop(cache);
+                    return self.consistent(t, x, on, relax);
+                }
+                other => other?,
+            };
+            lu.insert((on.to_vec(), relax.map(<[bool]>::to_vec)), factors);
         }
         let x_sol = lu.front().expect("factorised").solve(&sys.b)?;
         self.count_solve();
@@ -1052,7 +1214,7 @@ impl Engine<'_> {
         for (j, e) in self.c.elements.iter().enumerate() {
             sol.i[j] = match (&e.kind, self.map_c[j]) {
                 (ElementKind::Resistor { r }, _) => self.ev(&sol, j) / r,
-                (ElementKind::CurrentSource(w), _) => w.value(t),
+                (ElementKind::CurrentSource(w), _) => w.value(ts),
                 (ElementKind::Vccs { gm, control }, _) => {
                     gm * (sol.volt(control[0]) - sol.volt(control[1]))
                 }
@@ -1061,6 +1223,174 @@ impl Engine<'_> {
             };
         }
         Ok(sol)
+    }
+
+    /// The next jump after `t` (s) of a voltage source that takes part in a capacitor loop
+    /// (infinity if there is none): the capacitor voltages of the loop jump with it.
+    fn next_loop_source_jump(&self, t: f64) -> f64 {
+        self.cap_loops
+            .get()
+            .into_iter()
+            .flatten()
+            .flat_map(|l| &l.sources)
+            .filter_map(|&(j, _)| match &self.c.elements[j].kind {
+                ElementKind::VoltageSource(w) => Some(w.next_jump(t)),
+                _ => None,
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Distance (s) from a source jump at `t` (s) at which the sources are evaluated for
+    /// its left and right limit: far above the rounding of the jump time, far below a step.
+    fn jump_side(t: f64, h_max: f64) -> f64 {
+        1e-12 * t.abs().max(h_max)
+    }
+
+    /// Capacitor voltages after the charges have redistributed at `t` (s) from the states
+    /// `x`, which violate a capacitor-loop law (inconsistent start values, a source jump;
+    /// module docs, "Capacitor loops"). A backward-Euler step of the short length
+    /// h = [`JUMP_STEP_FRACTION`]·`h_max` moves the charges: its capacitor conductances C/h
+    /// carry the loop charge, and everything else moves the result by a term linear in h
+    /// (h/τ for a time constant τ at the loop, R·C or √(L·C)). Two steps from `x`, of the
+    /// lengths h and h/2, are extrapolated to h = 0 (2·x(h/2) − x(h), Richardson), which
+    /// leaves about (h/τ)²/2 for h ≪ τ. For h of the order of τ or above the result is off by
+    /// up to the whole jump; that error decays within τ.
+    /// Inductor and winding currents stay.
+    fn redistribute(&self, t: f64, x: &[f64], on: &[bool], h_max: f64) -> Result<Vec<f64>> {
+        let hist: Vec<History> = x
+            .iter()
+            .map(|&v| History {
+                x: v,
+                x_prev: v,
+                y: 0.0,
+            })
+            .collect();
+        let stiff = self.stiff_elements(on);
+        let mut sys = MnaSystem::new(self.n_nodes, self.nb);
+        let mut after = |h: f64| -> Result<Vec<f64>> {
+            let (_, x1, _) = self.step(
+                &mut sys,
+                &mut StepLuCache::default(),
+                t,
+                h,
+                &hist,
+                on,
+                &stiff,
+                StepMethod::BackwardEuler,
+                true,
+            )?;
+            Ok(x1)
+        };
+        let h = JUMP_STEP_FRACTION * h_max;
+        let (full, half) = (after(h)?, after(0.5 * h)?);
+        let mut x = x.to_vec();
+        for (j, s) in self.state_of.iter().enumerate() {
+            if let (ElementKind::Capacitor { .. }, Some(k)) = (&self.c.elements[j].kind, s) {
+                x[*k] = 2.0 * half[*k] - full[*k];
+            }
+        }
+        Ok(x)
+    }
+
+    /// Whether the gate signals at `t` (s) ask for other switch states than `on`
+    /// ([`Self::set_gates`]).
+    fn gates_differ(&self, t: f64, on: &[bool]) -> bool {
+        let mut g = on.to_vec();
+        self.set_gates(t, &mut g);
+        g != on
+    }
+
+    /// The capacitor loops of the circuit (module docs, "Capacitor loops"): the left null
+    /// vectors of the voltage laws of the independent voltage sources, VCVS, ideal amplifier
+    /// inputs and capacitors that contain a capacitor. Rows are reduced one by one against
+    /// the pivots of the rows before them (sparse Gaussian elimination, the capacitors last);
+    /// a capacitor row that reduces to zero closes a loop, and the combination of rows that
+    /// produced it is the loop law. A loop of sources alone is left out (it stays singular).
+    fn find_cap_loops(&self) -> Vec<CapLoop> {
+        // Entries below this fraction of the largest entry of a row count as zero: the
+        // coefficients are ±1 and VCVS gains, so cancellation is exact up to rounding.
+        const ZERO: f64 = 1e-9;
+        type Row = BTreeMap<usize, f64>;
+        let add = |row: &mut Row, n: NodeId, v: f64| {
+            if n != NodeId::GROUND {
+                *row.entry(n.0).or_insert(0.0) += v;
+            }
+        };
+        let is_cap = |j: usize| matches!(self.c.elements[j].kind, ElementKind::Capacitor { .. });
+        let mut order: Vec<usize> = (0..self.c.elements.len())
+            .filter(|&j| {
+                matches!(
+                    self.c.elements[j].kind,
+                    ElementKind::VoltageSource(_)
+                        | ElementKind::Vcvs { .. }
+                        | ElementKind::OpAmp { .. }
+                        | ElementKind::Capacitor { .. }
+                )
+            })
+            .collect();
+        order.sort_by_key(|&j| is_cap(j));
+        // Reduced rows in creation order: (pivot column, row over the node voltages,
+        // combination of element rows that gives it).
+        let mut pivots: Vec<(usize, Row, Row)> = Vec::new();
+        let mut pivot_of: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut loops = Vec::new();
+        for j in order {
+            let e = &self.c.elements[j];
+            let mut row = Row::new();
+            match &e.kind {
+                ElementKind::OpAmp { inputs } => {
+                    add(&mut row, inputs[0], 1.0);
+                    add(&mut row, inputs[1], -1.0);
+                }
+                kind => {
+                    add(&mut row, e.a, 1.0);
+                    add(&mut row, e.b, -1.0);
+                    if let ElementKind::Vcvs { gain, control } = kind {
+                        add(&mut row, control[0], -gain);
+                        add(&mut row, control[1], *gain);
+                    }
+                }
+            }
+            let mut combo = Row::from([(j, 1.0)]);
+            let mut scale = row.values().fold(0.0_f64, |m, v| m.max(v.abs()));
+            // Eliminate with the earliest pivot that the row touches, until none is left.
+            while let Some(p) = row.keys().filter_map(|c| pivot_of.get(c)).min().copied() {
+                let (col, prow, pcombo) = &pivots[p];
+                let f = row[col] / prow[col];
+                for (c, v) in prow {
+                    *row.entry(*c).or_insert(0.0) -= f * v;
+                }
+                for (k, v) in pcombo {
+                    *combo.entry(*k).or_insert(0.0) -= f * v;
+                }
+                row.remove(col);
+                scale = row.values().fold(scale, |m, v| m.max(v.abs()));
+                row.retain(|_, v| v.abs() > ZERO * scale);
+            }
+            let Some((&col, _)) = row.iter().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())) else {
+                // Zero row: a loop law. Only a capacitor row can be replaced.
+                if is_cap(j) {
+                    let big = combo.values().fold(0.0_f64, |m, v| m.max(v.abs()));
+                    let (mut caps, mut sources) = (Vec::new(), Vec::new());
+                    for (&k, &y) in combo.iter().filter(|(_, y)| y.abs() > ZERO * big) {
+                        match self.c.elements[k].kind {
+                            ElementKind::Capacitor { c, .. } => caps.push((k, y, c)),
+                            ElementKind::VoltageSource(_) => sources.push((k, y)),
+                            _ => {}
+                        }
+                    }
+                    loops.push(CapLoop {
+                        pivot: j,
+                        caps,
+                        sources,
+                    });
+                }
+                continue;
+            };
+            pivot_of.insert(col, pivots.len());
+            pivots.push((col, row, combo));
+        }
+        loops
     }
 
     /// The diode or IGBT whose state contradicts `sol` the most (the most negative on-state
@@ -1469,6 +1799,21 @@ type SdirkStep = (Sol, Vec<f64>, Vec<f64>, Vec<f64>);
 /// Step-system factors: key (step length bits, rule of the non-stiff rows, switch states).
 type StepLuCache = LuCache<(u64, StepMethod, Vec<bool>)>;
 
+/// Relative violation of a capacitor-loop law above which the start state counts as
+/// inconsistent and the charges are redistributed (dimensionless; rounding of a consistent
+/// state is about 1e-16).
+const LOOP_LAW_TOL: f64 = 1e-9;
+
+/// Length of the backward-Euler step that redistributes the charges of an inconsistent
+/// state, as a fraction of h_max (dimensionless; [`Engine::redistribute`]).
+const JUMP_STEP_FRACTION: f64 = 1e-9;
+
+/// A jump of a source in a capacitor loop that lies within this fraction of h_max of a gate
+/// edge, a period start or the end of the run is taken at that breakpoint (dimensionless):
+/// edges that are meant to coincide differ by rounding, and a step between them would have
+/// that length.
+const JUMP_SNAP_FRACTION: f64 = 1e-9;
+
 /// Assembly and factors of the consistent solutions ([`Engine::consistent`]): one system per
 /// number of extra unknowns (its pattern and symbolic analysis are kept), factors keyed by
 /// (switch states, relaxed elements). The matrix depends on nothing else (states, time and
@@ -1555,9 +1900,11 @@ impl Circuit {
     ///
     /// Errors: [`Error::InvalidParameter`] for invalid circuit, options or `x0` length, or more
     /// than [`MAX_SWITCHING_STEPS`] steps; [`Error::StepTooSmall`] when the error control needs
-    /// h < `h_min`; [`Error::SingularMatrix`] (e.g. a capacitor loop with voltage sources or
-    /// ideal switches); [`Error::NonFinite`]; [`Error::NoConvergence`] if diode states do not
-    /// settle at an event.
+    /// h < `h_min`; [`Error::SingularMatrix`] (e.g. a floating node, a loop of voltage sources,
+    /// a capacitor loop that closes through an ideal on-state switch; a loop of capacitors
+    /// and voltage sources alone is solved, module docs, "Capacitor loops");
+    /// [`Error::NonFinite`]; [`Error::NoConvergence`] if diode states do not settle at an
+    /// event.
     pub fn switching_transient(
         &self,
         opts: &SwitchingOptions,
@@ -1647,6 +1994,25 @@ impl Circuit {
         eng.set_gates(t, &mut on);
         let mut sol;
         (sol, x) = eng.settle(t, &x, &mut on, true)?;
+        // Coincidence window of source jumps and other breakpoints (s).
+        let snap = |t: f64| (JUMP_SNAP_FRACTION * opts.h_max).max(4.0 * f64::EPSILON * t.abs());
+        // The last source jump of a capacitor loop that was taken (s): not a breakpoint again.
+        let mut last_jump = f64::NEG_INFINITY;
+        let jump0 = eng.next_loop_source_jump(t - snap(t));
+        if jump0 <= t + snap(t) {
+            // A jump at the start: the run starts from the right limit of the sources.
+            let shift = Engine::jump_side(t, opts.h_max).max(2.0 * (jump0 - t).abs());
+            eng.source_shift.set(shift);
+            // Every jump up to the right limit is taken with it.
+            last_jump = t + shift;
+            (sol, x) = eng.settle(t, &x, &mut on, true)?;
+        }
+        let start_redistributed = eng.loop_residual.get() > LOOP_LAW_TOL;
+        if start_redistributed {
+            // The start state violates a capacitor-loop law: the charges redistribute at once.
+            x = eng.redistribute(t, &x, &on, opts.h_max)?;
+            (sol, x) = eng.settle(t, &x, &mut on, true)?;
+        }
         let mut res = SwitchingResult {
             times: Vec::new(),
             node_voltages: vec![Vec::new(); eng.n_nodes],
@@ -1660,6 +2026,7 @@ impl Circuit {
             steps_sdirk: 0,
             smooth_sources,
             late_events: 0,
+            start_redistributed,
             abs_tol: opts.abs_tol,
             factorizations: 0,
             linear_solves: 0,
@@ -1760,7 +2127,16 @@ impl Circuit {
             }
             let gate_bp = eng.next_gate_edge(t);
             let period_bp = next_multiple(t, opts.t_break);
-            let mut bp = gate_bp.min(opts.t_stop).min(period_bp);
+            // A jump of a source in a capacitor loop: the step to it ends on its left limit.
+            // Next to another breakpoint it is taken there (`JUMP_SNAP_FRACTION`).
+            let other_bp = gate_bp.min(opts.t_stop).min(period_bp);
+            let jump_at = eng.next_loop_source_jump(t.max(last_jump));
+            let jump_bp = if (jump_at - other_bp).abs() <= snap(other_bp) {
+                other_bp
+            } else {
+                jump_at
+            };
+            let mut bp = other_bp.min(jump_bp);
             if let Some((te, _)) = pending {
                 bp = bp.min(te);
             }
@@ -1782,6 +2158,15 @@ impl Circuit {
             if t1 <= t {
                 return Err(Error::StepTooSmall { t, h: ht });
             }
+            // The step to a source jump ends on the left limit of the sources.
+            let source_jump = t1 == jump_bp;
+            // Distance of the left and right limit: beyond the jump also when it is snapped.
+            let side = Engine::jump_side(t1, opts.h_max).max(if source_jump {
+                2.0 * (jump_at - t1).abs()
+            } else {
+                0.0
+            });
+            eng.source_shift.set(if source_jump { -side } else { 0.0 });
 
             if stiff_on != on {
                 stiff = eng.stiff_elements(&on);
@@ -1883,6 +2268,24 @@ impl Circuit {
                     .unwrap_or(h_new);
                 continue;
             }
+
+            // Capacitor loops (module docs): the current of a loop capacitor is not a function
+            // of the states, and the companion model of the step only gives it to first order
+            // (SDIRK stage) or with the alternation of the trapezoidal rule. The consistent
+            // solution at the step end has it from the derivative of the loop law.
+            let (new, y1) = match eng.cap_loops.get() {
+                Some(loops) if !stiff.iter().any(|&s| s) => {
+                    let sol = eng.consistent(t1, &x1, &on, None)?;
+                    let mut y1 = y1;
+                    for &(j, _, _) in loops.iter().flat_map(|l| &l.caps) {
+                        if let Some(k) = eng.state_of[j] {
+                            y1[k] = sol.i[j];
+                        }
+                    }
+                    (sol, y1)
+                }
+                _ => (new, y1),
+            };
 
             // Diode sign change inside the step: retake the step up to the crossing.
             let refinements = pending.map_or(0, |(_, n)| n);
@@ -2051,13 +2454,23 @@ impl Circuit {
                 break;
             }
 
-            let gate_event = t == gate_bp;
+            if source_jump {
+                // Right limit of the sources from here on; the charges of the capacitor
+                // loops redistribute at the jump.
+                eng.source_shift.set(side);
+                // Every jump up to the right limit (another source's too) is taken with it.
+                last_jump = t + side;
+                x = eng.redistribute(t, &x, &on, opts.h_max)?;
+            }
+            // A gate edge within the resolution of the gate times after a source jump is not
+            // a breakpoint of its own (`Pwm::next_edge`): it is taken with the jump.
+            let gate_event = t == gate_bp || (source_jump && eng.gates_differ(t, &on));
             // A multiple of t_break starts a new period: integrate on exactly as a run that
             // starts there (switch states set and settled from all-off, step h_max, error
             // scale |x|), so that each period of a periodic run is the same function of the
             // state at its start, whatever the step history before it (module docs).
             let period_start = t == period_bp;
-            if gate_event || period_start || !flips.is_empty() {
+            if gate_event || period_start || source_jump || !flips.is_empty() {
                 let before = sol.clone();
                 let before_on = on.clone();
                 let reset = gate_event || period_start;
@@ -2072,6 +2485,12 @@ impl Circuit {
                 if on != before_on {
                     x = x_new;
                     push_events(&mut res, &eng, t, &before, &before_on, &sol, &on, opts);
+                    record(&mut res, t, &sol, &on);
+                    restart(&sol, &x, &mut hist, &mut seg, &mut d0);
+                } else if source_jump {
+                    // Same switch states, new capacitor voltages: the right limit is a
+                    // second point at this time, and integration restarts from it.
+                    x = x_new;
                     record(&mut res, t, &sol, &on);
                     restart(&sol, &x, &mut hist, &mut seg, &mut d0);
                 } else if period_start {
@@ -2128,6 +2547,8 @@ impl Engine<'_> {
             }
         };
         let (ne, ns) = (self.c.elements.len(), hist.len());
+        // Time at which the sources are evaluated (the side of a source jump at `t1`).
+        let ts = t1 + self.source_shift.get();
         let bits = ht.to_bits();
         if !lu_cache.lookup(|(b, m, o)| *b == bits && *m == method && o.as_slice() == on) {
             sys.a.clear_values();
@@ -2154,7 +2575,7 @@ impl Engine<'_> {
             {
                 continue;
             }
-            e.stamp_rhs(sys, self.map[j], t1, ht, method_of(j), hs);
+            e.stamp_rhs(sys, self.map[j], ts, ht, method_of(j), hs);
             // Right-hand side of an on-diode or IGBT: v_f0 / v_ce0 (stamp_switched, matrix
             // done above).
             if let (Some(br), Some(v_f0)) = (self.map[j], self.forward_drop(j)) {
@@ -2181,7 +2602,7 @@ impl Engine<'_> {
             let v = new.volt(e.a) - new.volt(e.b);
             new.i[j] = match (&e.kind, self.map[j]) {
                 (ElementKind::Resistor { r }, _) => v / r,
-                (ElementKind::CurrentSource(w), _) => w.value(t1),
+                (ElementKind::CurrentSource(w), _) => w.value(ts),
                 (ElementKind::Vccs { gm, control }, _) => {
                     gm * (new.volt(control[0]) - new.volt(control[1]))
                 }
@@ -2833,6 +3254,7 @@ mod tests {
             steps_sdirk: 0,
             smooth_sources: true,
             late_events: 0,
+            start_redistributed: false,
             abs_tol: 1e-9,
             factorizations: 0,
             linear_solves: 0,

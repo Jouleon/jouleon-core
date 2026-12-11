@@ -170,6 +170,28 @@ impl MnaSystem {
         self.a.add(r, c, v);
     }
 
+    /// Replaces the voltage law v_a − v_b = … of branch row `row_br` by a law on branch
+    /// currents: the entries of v_a and v_b become 0 (they stay in the pattern), the entry of
+    /// each branch in `currents` is set to its coefficient, and the right-hand side to `rhs`.
+    /// The KCL columns of the branch stay.
+    pub(crate) fn replace_voltage_row(
+        &mut self,
+        row_br: usize,
+        a: NodeId,
+        b: NodeId,
+        currents: impl Iterator<Item = (usize, f64)>,
+        rhs: f64,
+    ) {
+        let k = self.n_nodes + row_br;
+        for n in [row(a), row(b)].into_iter().flatten() {
+            self.a.set(k, n, 0.0);
+        }
+        for (br, v) in currents {
+            self.a.set(k, self.n_nodes + br, v);
+        }
+        self.b[k] = rhs;
+    }
+
     /// Adds v to the right-hand side of branch row `br` (V or A).
     pub(crate) fn branch_rhs(&mut self, br: usize, v: f64) {
         let k = self.n_nodes + br;
