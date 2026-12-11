@@ -1039,6 +1039,9 @@ impl Engine<'_> {
             sol.i[j] = match (&e.kind, self.map_c[j]) {
                 (ElementKind::Resistor { r }, _) => self.ev(&sol, j) / r,
                 (ElementKind::CurrentSource(w), _) => w.value(t),
+                (ElementKind::Vccs { gm, control }, _) => {
+                    gm * (sol.volt(control[0]) - sol.volt(control[1]))
+                }
                 (_, Some(br)) => x_sol[sys.branch_row(br)],
                 _ => 0.0,
             };
@@ -1125,9 +1128,12 @@ impl Engine<'_> {
         let mut comp: Vec<usize> = (0..=self.n_nodes).collect();
         for (j, e) in c.elements.iter().enumerate() {
             let conducts = match e.kind {
+                // A VCVS and an amplifier output fix the voltage between their terminals.
                 ElementKind::Resistor { .. }
                 | ElementKind::Capacitor { .. }
-                | ElementKind::VoltageSource(_) => true,
+                | ElementKind::VoltageSource(_)
+                | ElementKind::Vcvs { .. }
+                | ElementKind::OpAmp { .. } => true,
                 _ => e.is_switched() && on[j],
             };
             if conducts {
@@ -2142,6 +2148,9 @@ impl Engine<'_> {
             new.i[j] = match (&e.kind, self.map[j]) {
                 (ElementKind::Resistor { r }, _) => v / r,
                 (ElementKind::CurrentSource(w), _) => w.value(t1),
+                (ElementKind::Vccs { gm, control }, _) => {
+                    gm * (new.volt(control[0]) - new.volt(control[1]))
+                }
                 (ElementKind::Capacitor { c, .. }, _) => {
                     let k = self.state_of[j].expect("state");
                     x1[k] = v;

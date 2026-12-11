@@ -148,6 +148,22 @@ impl MnaSystem {
         self.add_a(k, row(b), -1.0);
     }
 
+    /// Adds `k`·(v_cp − v_cn) to row `br` (the control term of a controlled branch).
+    fn control_row(&mut self, br: usize, control: [NodeId; 2], k: f64) {
+        let r = Some(self.n_nodes + br);
+        self.add_a(r, row(control[0]), k);
+        self.add_a(r, row(control[1]), -k);
+    }
+
+    /// Current `gm`·(v_cp − v_cn) (A) flowing from `a` through an element into `b`.
+    fn transconductance(&mut self, a: NodeId, b: NodeId, control: [NodeId; 2], gm: f64) {
+        let (cp, cn) = (row(control[0]), row(control[1]));
+        self.add_a(row(a), cp, gm);
+        self.add_a(row(a), cn, -gm);
+        self.add_a(row(b), cp, -gm);
+        self.add_a(row(b), cn, gm);
+    }
+
     /// Adds `v` to the matrix entry (row of branch `row_br`, column of branch `col_br`).
     pub(crate) fn add_branch_entry(&mut self, row_br: usize, col_br: usize, v: f64) {
         let (r, c) = (self.n_nodes + row_br, self.n_nodes + col_br);
@@ -172,10 +188,36 @@ impl MnaSystem {
 }
 
 impl Element {
+    /// Stamp of a controlled element (no time, no history; the same in every analysis).
+    /// Returns false for other kinds.
+    /// - VCVS: branch row v_a − v_b − gain·(v_cp − v_cn) = 0;
+    /// - VCCS: gm·(v_cp − v_cn) leaves node `a` and enters node `b`;
+    /// - ideal operational amplifier (nullor): the branch current a → b is the output
+    ///   current (KCL columns only) and its row is v_p − v_n = 0.
+    fn stamp_controlled(&self, sys: &mut MnaSystem, br: Option<usize>) -> bool {
+        let (a, b) = (self.a, self.b);
+        match (&self.kind, br) {
+            (ElementKind::Vcvs { gain, control }, Some(br)) => {
+                sys.branch(br, a, b);
+                sys.control_row(br, *control, -gain);
+            }
+            (ElementKind::Vccs { gm, control }, _) => sys.transconductance(a, b, *control, *gm),
+            (ElementKind::OpAmp { inputs }, Some(br)) => {
+                sys.branch_kcl(br, a, b);
+                sys.control_row(br, *inputs, 1.0);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// DC-type stamp (matrix and right-hand side) at time `t` (s); `br` is the element's branch
     /// index, if it has one in this solve.
     pub(crate) fn stamp_dc(&self, sys: &mut MnaSystem, br: Option<usize>, t: f64, mode: DcMode) {
         let (a, b) = (self.a, self.b);
+        if self.stamp_controlled(sys, br) {
+            return;
+        }
         match (&self.kind, br) {
             (ElementKind::Resistor { r }, _) => sys.conductance(a, b, 1.0 / r),
             (ElementKind::Capacitor { v0, .. }, Some(br)) => {
@@ -222,6 +264,9 @@ impl Element {
         method: StepMethod,
     ) {
         let (a, b) = (self.a, self.b);
+        if self.stamp_controlled(sys, br) {
+            return;
+        }
         match (&self.kind, br) {
             (ElementKind::Resistor { r }, _) => sys.conductance(a, b, 1.0 / r),
             (ElementKind::Capacitor { c, .. }, _) => sys.conductance(a, b, alpha(method, *c, h)),

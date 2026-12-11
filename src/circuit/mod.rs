@@ -41,6 +41,15 @@
 //!   inductance, leakage and resistance per winding, stamped through its inductance matrix;
 //!   [`transformer_losses`] gives the copper and core losses from switching waveforms.
 //!
+//! - Controlled elements for amplifiers and signal chains: [`ElementKind::Vcvs`],
+//!   [`ElementKind::Vccs`] and the ideal operational amplifier [`ElementKind::OpAmp`]
+//!   (nullor); [`Circuit::op_amp_single_pole`] builds an amplifier with finite gain and one
+//!   pole from them. They name two more nodes (control nodes, inputs) and are simulated by
+//!   every analysis. Stamps (Ho, Ruehli, Brennan 1975; Vlach & Singhal, 2nd ed., ch. 4):
+//!   a VCVS has a branch current and the row v_a − v_b − gain·(v_cp − v_cn) = 0; a VCCS
+//!   adds ±g_m to the KCL rows of its terminals in the columns of its control nodes; the
+//!   ideal amplifier has its output current as branch unknown and the row v_p − v_n = 0.
+//!
 //! **Extending the element set.** [`ElementKind`] is a `#[non_exhaustive]` enum: a new element
 //! kind (ideal switch, diode with state changes) is a new variant plus its arms in the three
 //! stamp functions of `stamp.rs`. Elements whose stamp depends on a discrete state will add that
@@ -92,6 +101,24 @@ pub use transformer::{
 };
 pub use waveform::Waveform;
 
+/// Transconductance in S of the input stage of [`Circuit::op_amp_single_pole`]. It sets the
+/// impedance level of the internal node only (R = A_OL/g_m, C = g_m/(2π·GBW)).
+pub const OP_AMP_GM: f64 = 1e-3;
+
+/// Parameters of the single-pole operational amplifier of [`Circuit::op_amp_single_pole`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OpAmpModel {
+    /// DC open-loop gain A_OL (dimensionless, V/V; finite, > 0).
+    pub a_ol: f64,
+    /// Gain-bandwidth product GBW in Hz (finite, > 0): the open-loop gain is
+    /// A_OL/(1 + j·f·A_OL/GBW), with unity gain at f = GBW for A_OL ≫ 1.
+    pub gbw: f64,
+    /// Output resistance in Ω (finite, ≥ 0). With 0 Ω the output is an ideal voltage source,
+    /// which must not be loaded by a capacitor directly (loop of a voltage source and a
+    /// capacitor).
+    pub r_out: f64,
+}
+
 /// A circuit node. `NodeId(0)` is ground (0 V); `NodeId(k)` for k ≥ 1 is the k-th node added
 /// with [`Circuit::add_node`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -102,9 +129,11 @@ impl NodeId {
     pub const GROUND: NodeId = NodeId(0);
 }
 
-/// What a two-terminal [`Element`] is, with its parameters.
+/// What a two-terminal [`Element`] is, with its parameters. The controlled elements
+/// ([`ElementKind::Vcvs`], [`ElementKind::Vccs`], [`ElementKind::OpAmp`]) name two more
+/// nodes, their control nodes, in the kind.
 ///
-/// Non-exhaustive: later tasks add switches and diodes (see the module docs).
+/// Non-exhaustive: later tasks add element kinds (see the module docs).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ElementKind {
@@ -190,6 +219,41 @@ pub enum ElementKind {
         /// Winding current i_k (A, a → b) at t = 0 for [`InitialCondition::Elements`].
         i0: f64,
     },
+    /// Voltage-controlled voltage source (VCVS, SPICE `E`): v_a − v_b = `gain`·(v_cp − v_cn)
+    /// with the control nodes `control` = [cp, cn]. No current flows into the control nodes.
+    /// It has a branch current (a → b through the source, negative when it delivers power,
+    /// as for [`ElementKind::VoltageSource`]). Like an independent voltage source it must
+    /// not close a loop of voltage sources (and, at the start of a transient, of capacitors).
+    Vcvs {
+        /// Voltage gain (dimensionless, V/V; finite).
+        gain: f64,
+        /// Control nodes [cp, cn] (different nodes); the control voltage is v_cp − v_cn in V.
+        control: [NodeId; 2],
+    },
+    /// Voltage-controlled current source (VCCS, SPICE `G`): the current
+    /// `gm`·(v_cp − v_cn) (A) flows from `a` through the source into `b`, with the control
+    /// nodes `control` = [cp, cn]. No current flows into the control nodes.
+    Vccs {
+        /// Transconductance g_m in S (A/V; finite).
+        gm: f64,
+        /// Control nodes [cp, cn] (different nodes); the control voltage is v_cp − v_cn in V.
+        control: [NodeId; 2],
+    },
+    /// Ideal operational amplifier (nullor; Vlach & Singhal, 2nd ed., ch. 4): output `a`,
+    /// output reference `b` (usually ground), inputs `inputs` = [non-inverting, inverting].
+    /// No current flows into the inputs, and the output supplies whatever current makes
+    /// v_p − v_n = 0 (infinite gain, no bandwidth limit, no output limit). It has a branch
+    /// current (a → b through the amplifier, negative when the output sources current).
+    ///
+    /// The circuit must give the output an influence on the input difference (negative
+    /// feedback); without it the system is singular ([`Error::SingularMatrix`]). The model
+    /// cannot tell negative from positive feedback: it returns the solution with
+    /// v_p = v_n, which a real amplifier reaches only with negative feedback. For a finite
+    /// gain and bandwidth use [`Circuit::op_amp_single_pole`].
+    OpAmp {
+        /// Input nodes [non-inverting, inverting] (different nodes).
+        inputs: [NodeId; 2],
+    },
 }
 
 /// A two-terminal circuit element between nodes `a` and `b`.
@@ -207,7 +271,7 @@ pub struct Element {
 
 impl Element {
     /// True if the element has an MNA branch-current unknown (voltage sources, inductors,
-    /// transformer windings).
+    /// transformer windings, voltage-controlled voltage sources, operational amplifiers).
     pub fn has_branch_current(&self) -> bool {
         matches!(
             self.kind,
@@ -215,7 +279,27 @@ impl Element {
                 | ElementKind::Inductor { .. }
                 | ElementKind::Transformer { .. }
                 | ElementKind::Winding { .. }
+                | ElementKind::Vcvs { .. }
+                | ElementKind::OpAmp { .. }
         )
+    }
+
+    /// The control nodes of a controlled element: [cp, cn] of [`ElementKind::Vcvs`] and
+    /// [`ElementKind::Vccs`], the inputs [non-inverting, inverting] of
+    /// [`ElementKind::OpAmp`].
+    pub fn control_nodes(&self) -> Option<[NodeId; 2]> {
+        match &self.kind {
+            ElementKind::Vcvs { control, .. } | ElementKind::Vccs { control, .. } => Some(*control),
+            ElementKind::OpAmp { inputs } => Some(*inputs),
+            _ => None,
+        }
+    }
+
+    /// True for the controlled sources and the ideal operational amplifier
+    /// ([`ElementKind::Vcvs`], [`ElementKind::Vccs`], [`ElementKind::OpAmp`]): active
+    /// elements whose power comes from a supply that is not part of the circuit.
+    pub fn is_controlled(&self) -> bool {
+        self.control_nodes().is_some()
     }
 
     /// True for the windings of a transformer ([`ElementKind::Transformer`] and
@@ -334,6 +418,15 @@ impl Element {
                 check("turns", *turns, true, "(dimensionless)")?;
                 check_winding(name, *r, *l_leak, *i0)
             }
+            ElementKind::Vcvs { gain, control } => {
+                check("gain", *gain, false, "(dimensionless)")?;
+                check_control(name, "control", *control)
+            }
+            ElementKind::Vccs { gm, control } => {
+                check("gm", *gm, false, "S")?;
+                check_control(name, "control", *control)
+            }
+            ElementKind::OpAmp { inputs } => check_control(name, "inputs", *inputs),
         }
     }
 
@@ -370,6 +463,17 @@ fn check_winding(name: &str, r: f64, l_leak: f64, i0: f64) -> Result<()> {
     if !i0.is_finite() {
         return Err(Error::InvalidParameter(format!(
             "{name}.i0 must be finite A"
+        )));
+    }
+    Ok(())
+}
+
+/// The two control nodes of a controlled element must differ (a control voltage between a
+/// node and itself is always 0 V).
+fn check_control(name: &str, field: &str, nodes: [NodeId; 2]) -> Result<()> {
+    if nodes[0] == nodes[1] {
+        return Err(Error::InvalidParameter(format!(
+            "{name}.{field} must be two different nodes"
         )));
     }
     Ok(())
@@ -468,6 +572,106 @@ impl Circuit {
     /// Adds a current source: `w(t)` (A) flows from `a` through the source into `b`.
     pub fn current_source(&mut self, name: &str, a: NodeId, b: NodeId, w: Waveform) -> &mut Self {
         self.add(name, a, b, ElementKind::CurrentSource(w))
+    }
+
+    /// Adds a voltage-controlled voltage source: v_a − v_b = `gain`·(v_cp − v_cn)
+    /// (dimensionless gain, `control` = [cp, cn]; [`ElementKind::Vcvs`]).
+    pub fn vcvs(
+        &mut self,
+        name: &str,
+        a: NodeId,
+        b: NodeId,
+        control: [NodeId; 2],
+        gain: f64,
+    ) -> &mut Self {
+        self.add(name, a, b, ElementKind::Vcvs { gain, control })
+    }
+
+    /// Adds a voltage-controlled current source: `gm`·(v_cp − v_cn) (A, `gm` in S) flows
+    /// from `a` through the source into `b` (`control` = [cp, cn]; [`ElementKind::Vccs`]).
+    pub fn vccs(
+        &mut self,
+        name: &str,
+        a: NodeId,
+        b: NodeId,
+        control: [NodeId; 2],
+        gm: f64,
+    ) -> &mut Self {
+        self.add(name, a, b, ElementKind::Vccs { gm, control })
+    }
+
+    /// Adds an ideal operational amplifier with the output `out` (referred to `reference`,
+    /// usually ground) and the inputs `inputs` = [non-inverting, inverting]
+    /// ([`ElementKind::OpAmp`]).
+    pub fn op_amp(
+        &mut self,
+        name: &str,
+        out: NodeId,
+        reference: NodeId,
+        inputs: [NodeId; 2],
+    ) -> &mut Self {
+        self.add(name, out, reference, ElementKind::OpAmp { inputs })
+    }
+
+    /// Adds an operational amplifier with finite gain and one pole, built from elements:
+    ///
+    /// - `{name}.gm`: VCCS that feeds g_m·(v_p − v_n) into the internal node `{name}.x`,
+    /// - `{name}.r` and `{name}.c` from that node to `reference`: R = `a_ol`/g_m and
+    ///   C = g_m/(2π·`gbw`), so v_x/(v_p − v_n) = A_OL/(1 + s·A_OL/(2π·GBW)),
+    /// - `{name}.buf`: VCVS with gain 1 from the internal node to the output (through the
+    ///   internal node `{name}.o` and the resistor `{name}.ro` if `r_out` > 0).
+    ///
+    /// g_m is 1 mS (it sets the impedance level of the internal node only: R = A_OL·1 kΩ).
+    /// The open-loop gain is A(s) = A_OL/(1 + s/ω_p) with the pole ω_p = 2π·GBW/A_OL; a
+    /// non-inverting amplifier with the feedback factor β has the closed-loop gain
+    /// A_OL/(1 + β·A_OL) and the bandwidth f_c = GBW·(β + 1/A_OL) (Sedra & Smith,
+    /// *Microelectronic Circuits*, 7th ed., sec. 2.7 and 11.1). No input current, no
+    /// offset, no output limit, no slew-rate limit.
+    ///
+    /// `model`: open-loop gain, gain-bandwidth product and output resistance
+    /// ([`OpAmpModel`]). `inputs` = [non-inverting, inverting].
+    ///
+    /// Errors ([`Error::InvalidParameter`]): a parameter out of range. The node names
+    /// `{name}.x` and `{name}.o` must be free ([`Circuit::validate`] reports a duplicate).
+    pub fn op_amp_single_pole(
+        &mut self,
+        name: &str,
+        out: NodeId,
+        reference: NodeId,
+        inputs: [NodeId; 2],
+        model: &OpAmpModel,
+    ) -> Result<&mut Self> {
+        let OpAmpModel { a_ol, gbw, r_out } = *model;
+        let positive = |p: &str, v: f64, unit: &str| {
+            if v.is_finite() && v > 0.0 {
+                Ok(())
+            } else {
+                Err(Error::InvalidParameter(format!(
+                    "{name}.{p} must be finite and > 0 {unit}"
+                )))
+            }
+        };
+        positive("a_ol", a_ol, "(dimensionless)")?;
+        positive("gbw", gbw, "Hz")?;
+        if !(r_out.is_finite() && r_out >= 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "{name}.r_out must be finite and >= 0 Ω"
+            )));
+        }
+        let x = self.add_node(&format!("{name}.x"));
+        // Current into x: the VCCS current flows from its first terminal into its second.
+        self.vccs(&format!("{name}.gm"), reference, x, inputs, OP_AMP_GM);
+        self.resistor(&format!("{name}.r"), x, reference, a_ol / OP_AMP_GM);
+        let c = OP_AMP_GM / (2.0 * std::f64::consts::PI * gbw);
+        self.capacitor(&format!("{name}.c"), x, reference, c, 0.0);
+        if r_out > 0.0 {
+            let o = self.add_node(&format!("{name}.o"));
+            self.vcvs(&format!("{name}.buf"), o, reference, [x, reference], 1.0);
+            self.resistor(&format!("{name}.ro"), o, out, r_out);
+        } else {
+            self.vcvs(&format!("{name}.buf"), out, reference, [x, reference], 1.0);
+        }
+        Ok(self)
     }
 
     /// Adds a controlled switch from `a` to `b` (`r_on`, `r_off` in Ω), on while `gate` is high.
@@ -617,7 +821,8 @@ impl Circuit {
             if name.is_empty() || !seen.insert(name) {
                 return invalid(format!("elements[{k}].name must be non-empty and unique"));
             }
-            for n in [e.a, e.b] {
+            let control = e.control_nodes().unwrap_or([e.a, e.b]);
+            for n in [e.a, e.b, control[0], control[1]] {
                 if n.0 > self.nodes.len() {
                     return invalid(format!(
                         "{name}: node {} must be in [0, {}]",

@@ -281,7 +281,13 @@ fn prepare(
         let i = &res.element_currents[j];
         let p = res.average_power(c, j, t_a, t_b)?;
         match e.kind {
-            ElementKind::VoltageSource(_) | ElementKind::CurrentSource(_) => p_src -= p,
+            // Controlled sources and ideal amplifiers are active: their power comes from a
+            // supply outside the circuit, so they count as sources in the balance.
+            ElementKind::VoltageSource(_)
+            | ElementKind::CurrentSource(_)
+            | ElementKind::Vcvs { .. }
+            | ElementKind::Vccs { .. }
+            | ElementKind::OpAmp { .. } => p_src -= p,
             ElementKind::Resistor { .. }
             | ElementKind::Switch { .. }
             | ElementKind::Igbt { .. }
