@@ -173,6 +173,67 @@ impl Waveform {
             } => offset + amplitude * (2.0 * std::f64::consts::PI * f * t + phase).sin(),
         }
     }
+
+    /// The next time after `t` (s) at which the value jumps: `t0` of a [`Waveform::Step`], the
+    /// next rising or falling edge of a [`Waveform::Pulse`]; infinity for a waveform without
+    /// jumps (also a step or pulse between equal values, or a pulse of width 0). A pulse of
+    /// the full period jumps once, at its `delay`. Assumes [`Waveform::validate`] passed.
+    pub fn next_jump(&self, t: f64) -> f64 {
+        match self {
+            Waveform::Step { v0, v1, t0 } if v0 != v1 && t < *t0 => *t0,
+            Waveform::Pulse {
+                v_low,
+                v_high,
+                delay,
+                width,
+                period,
+            } if v_low != v_high && width == period && t < *delay => *delay,
+            Waveform::Pulse {
+                v_low,
+                v_high,
+                delay,
+                width,
+                period,
+            } if v_low != v_high && *width > 0.0 && width < period => {
+                // Edges at delay + k·period (rising) and delay + k·period + width (falling).
+                let k = ((t - delay) / period).floor().max(0.0);
+                [k, k + 1.0]
+                    .into_iter()
+                    .flat_map(|k| [delay + k * period, delay + k * period + width])
+                    .filter(|&edge| edge > t)
+                    .fold(f64::INFINITY, f64::min)
+            }
+            _ => f64::INFINITY,
+        }
+    }
+
+    /// Time derivative at time `t` (s), in V/s or A/s: the right-hand derivative where the
+    /// waveform has a kink ([`Waveform::Pwl`] at a point), and 0 at the jumps of
+    /// [`Waveform::Step`] and [`Waveform::Pulse`] (the derivative of the constant value after
+    /// the jump). Assumes [`Waveform::validate`] passed.
+    pub fn derivative(&self, t: f64) -> f64 {
+        match self {
+            Waveform::Dc { .. } | Waveform::Step { .. } | Waveform::Pulse { .. } => 0.0,
+            Waveform::Pwl { points } => {
+                if t < points[0].0 || t >= points[points.len() - 1].0 {
+                    return 0.0;
+                }
+                // First index with time > t; t lies in [points[k-1].0, points[k].0).
+                let k = points.partition_point(|p| p.0 <= t);
+                let ((t_a, v_a), (t_b, v_b)) = (points[k - 1], points[k]);
+                (v_b - v_a) / (t_b - t_a)
+            }
+            Waveform::Sine {
+                amplitude,
+                f,
+                phase,
+                ..
+            } => {
+                let w = 2.0 * std::f64::consts::PI * f;
+                amplitude * w * (w * t + phase).cos()
+            }
+        }
+    }
 }
 
 /// Fundamental (first-harmonic) phasor of a sampled periodic waveform, peak value, e^{jωt}
@@ -607,6 +668,93 @@ mod tests {
             t0: 0.0,
         };
         assert_eq!((st.value(-1e-9), st.value(0.0)), (1.0, 2.0));
+    }
+
+    /// Jump times: the step time once, the edges of the pulse train in order.
+    #[test]
+    fn jumps() {
+        let st = Waveform::Step {
+            v0: 1.0,
+            v1: 2.0,
+            t0: 0.5,
+        };
+        assert_eq!(st.next_jump(0.0), 0.5);
+        assert_eq!(st.next_jump(0.5), f64::INFINITY);
+        let flat = Waveform::Step {
+            v0: 1.0,
+            v1: 1.0,
+            t0: 0.5,
+        };
+        assert_eq!(flat.next_jump(0.0), f64::INFINITY);
+        let pulse = |width: f64| Waveform::Pulse {
+            v_low: 0.0,
+            v_high: 5.0,
+            delay: 1.0,
+            width,
+            period: 1.0,
+        };
+        let p = pulse(0.25);
+        assert_eq!(p.next_jump(-3.0), 1.0);
+        assert_eq!(p.next_jump(1.0), 1.25);
+        assert_eq!(p.next_jump(1.25), 2.0);
+        assert_eq!(p.next_jump(7.5), 8.0);
+        assert_eq!(pulse(0.0).next_jump(0.0), f64::INFINITY);
+        // Full width: low before the delay, high from it on, one jump.
+        assert_eq!(pulse(1.0).next_jump(0.0), 1.0);
+        assert_eq!(pulse(1.0).next_jump(1.0), f64::INFINITY);
+        for w in [
+            Waveform::Dc { value: 3.0 },
+            Waveform::Pwl {
+                points: vec![(0.0, 0.0), (1.0, 2.0)],
+            },
+        ] {
+            assert_eq!(w.next_jump(0.0), f64::INFINITY);
+        }
+    }
+
+    /// d/dt of the waveforms: slopes of the PWL segments (right-hand at a point, 0 outside),
+    /// A·ω·cos(ωt + φ) of the sine, 0 for the piecewise constant kinds.
+    #[test]
+    fn derivatives() {
+        let w = Waveform::Pwl {
+            points: vec![(0.0, 0.0), (1.0, 2.0), (3.0, -2.0)],
+        };
+        assert_eq!(w.derivative(-1.0), 0.0);
+        assert_eq!(w.derivative(0.0), 2.0);
+        assert_eq!(w.derivative(0.5), 2.0);
+        assert_eq!(w.derivative(1.0), -2.0);
+        assert_eq!(w.derivative(3.0), 0.0);
+        let one = Waveform::Pwl {
+            points: vec![(1.0, 5.0)],
+        };
+        assert_eq!(one.derivative(1.0), 0.0);
+        let s = Waveform::Sine {
+            offset: 1.0,
+            amplitude: 2.0,
+            f: 50.0,
+            phase: 0.0,
+        };
+        let w0 = 2.0 * std::f64::consts::PI * 50.0;
+        assert!((s.derivative(0.0) - 2.0 * w0).abs() < 1e-12 * w0);
+        assert!((s.derivative(0.01) + 2.0 * w0).abs() < 1e-12 * w0); // half period: cos = −1
+        assert!(s.derivative(0.005).abs() < 1e-12 * w0);
+        for w in [
+            Waveform::Dc { value: 3.0 },
+            Waveform::Step {
+                v0: 1.0,
+                v1: 2.0,
+                t0: 0.0,
+            },
+            Waveform::Pulse {
+                v_low: 0.0,
+                v_high: 5.0,
+                delay: 1.0,
+                width: 0.25,
+                period: 1.0,
+            },
+        ] {
+            assert_eq!((w.derivative(0.0), w.derivative(1.1)), (0.0, 0.0));
+        }
     }
 
     #[test]

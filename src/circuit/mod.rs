@@ -228,11 +228,14 @@ pub enum ElementKind {
     /// [`ElementKind::VoltageSource`]: the source delivers power when (v_a − v_b)·i < 0).
     ///
     /// Like an independent voltage source it must not close a loop of only voltage sources,
-    /// VCVS and amplifier outputs ([`Error::SingularMatrix`]). [`Circuit::switching_transient`]
-    /// and [`Circuit::transient`] from [`InitialCondition::Elements`] also reject a loop of
-    /// only those and capacitors, e.g. a VCVS directly across a capacitor (issue #303);
-    /// a resistor in the loop removes it. [`Circuit::transient`] from
-    /// [`InitialCondition::OperatingPoint`] solves such a loop.
+    /// VCVS and amplifier outputs ([`Error::SingularMatrix`]). A loop of only those and
+    /// capacitors is solved by [`Circuit::switching_transient`] when the capacitor voltage
+    /// follows from voltage sources and capacitors through the VCVS, e.g. a capacitor across
+    /// a VCVS whose control voltage is a source or a capacitor voltage (`switching` module
+    /// docs, "Capacitor loops"); not when the control voltage is set by resistors (then put
+    /// a resistor in series with the capacitor). [`Circuit::transient`] from
+    /// [`InitialCondition::OperatingPoint`] solves both, from
+    /// [`InitialCondition::Elements`] it rejects both as singular.
     Vcvs {
         /// Voltage gain (dimensionless, V/V; finite).
         gain: f64,
@@ -267,16 +270,19 @@ pub enum ElementKind {
     ///   voltage of v·r_off/R that no supply rail limits. The two-diode form, whose loop is
     ///   closed in both states, works.
     ///
-    /// Loop rules of [`Circuit::switching_transient`] and of [`Circuit::transient`] from
-    /// [`InitialCondition::Elements`] (issue #303; [`Circuit::transient`] from the operating
-    /// point solves these circuits): the output is a voltage source and
-    /// the two inputs are a short between them (virtual short). A loop of only capacitors
-    /// and such branches is rejected as singular: a differentiator (source – C – virtual
-    /// short), a charge amplifier (source – C – virtual short, and C_f across output and
-    /// virtual short), a follower with a capacitor at its output. An integrator (R at the
-    /// input) is solved. An inductor as the only feedback element is rejected too (its
-    /// current is forced like by a current source). A resistor in the loop, or
-    /// [`Circuit::op_amp_single_pole`] with `r_out` > 0, removes the loop.
+    /// Loop rules: the output is a voltage source and the two inputs are a short between
+    /// them (virtual short). A loop of only capacitors and such branches (a differentiator:
+    /// source – C – virtual short; a charge amplifier: source – C – virtual short, and C_f
+    /// across output and virtual short; a follower with a capacitor at its output) is solved
+    /// by [`Circuit::switching_transient`] (`switching` module docs, "Capacitor loops": the
+    /// capacitor voltages of the loop follow the source, start values that do not fit are
+    /// redistributed at t = 0) and by [`Circuit::transient`] from the operating point;
+    /// [`Circuit::transient`] from [`InitialCondition::Elements`] rejects it as singular.
+    /// Not solved by the adaptive run: a capacitor at the output of an amplifier whose output
+    /// voltage is set by feedback resistors (inverting and non-inverting amplifier with a
+    /// load capacitor; the output voltage is then not a voltage law of the loop search), for
+    /// which [`Circuit::op_amp_single_pole`] is the model to use, and an inductor as the
+    /// only feedback element (its current is forced like by a current source).
     ///
     /// For a finite gain and bandwidth use [`Circuit::op_amp_single_pole`].
     OpAmp {

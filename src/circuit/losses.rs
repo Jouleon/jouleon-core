@@ -110,7 +110,10 @@ pub struct PowerBalance {
     /// Stored-energy change per time in W: (E(t_b) − E(t_a))/T with E = Σ ½Cv² + Σ ½Li²
     /// + Σ ½·iᵀ·L·i (transformers, inductance matrix L).
     pub p_stored: f64,
-    /// `p_sources − p_dissipated − p_stored` in W (0 for an exact integration).
+    /// `p_sources − p_dissipated − p_stored` in W (0 for an exact integration). A charge
+    /// redistribution of a capacitor loop inside the window (`switching` module docs,
+    /// "Capacitor loops") adds the energy of its current impulse over the window, which the
+    /// recorded waveforms do not hold.
     pub residual: f64,
 }
 
