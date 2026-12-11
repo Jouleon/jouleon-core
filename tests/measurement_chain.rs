@@ -28,6 +28,7 @@ fn sine(f: f64, amp: f64, h: f64, t_end: f64) -> UniformSignal {
 }
 
 /// Least-squares a·sin(2πft) + b·cos(2πft) + c; returns (amplitude, phase of a sine).
+#[allow(clippy::needless_range_loop)]
 fn fit(t: &[f64], y: &[f64], f: f64) -> (f64, f64) {
     // Normal equations for the three columns.
     let cols = |ti: f64| [(TAU * f * ti).sin(), (TAU * f * ti).cos(), 1.0];
@@ -165,7 +166,7 @@ fn sensor_clamps_input_range_and_output_rails() {
 
 /// Sensor noise: white noise through the pole sampled exactly. Its standard deviation is
 /// noise_rms and the correlation from one step to the next e^(−h/τ), τ = 1/(2π·f_bw)
-/// (Ornstein–Uhlenbeck). 200 000 samples at h = τ: the estimates scatter by about 0.4 %
+/// (Ornstein–Uhlenbeck). 200 000 samples at h = τ/4: the estimates scatter by about 0.6 %
 /// (variance) and 0.003 (correlation); limits 2 % and 0.015.
 #[test]
 fn sensor_noise_has_the_stated_rms_and_correlation() {
@@ -175,7 +176,7 @@ fn sensor_noise_has_the_stated_rms_and_correlation() {
     sen.noise_rms = 3e-3;
     let x = UniformSignal {
         t0: 0.0,
-        h: tau,
+        h: tau / 4.0,
         x: vec![0.0; 200_000],
     };
     let mut g = GaussianNoise::new(7);
@@ -184,7 +185,7 @@ fn sensor_noise_has_the_stated_rms_and_correlation() {
     let var = y.iter().map(|v| v * v).sum::<f64>() / n;
     assert!((var.sqrt() / 3e-3 - 1.0).abs() < 2e-2, "{}", var.sqrt());
     let c1 = y.windows(2).map(|w| w[0] * w[1]).sum::<f64>() / (n - 1.0) / var;
-    assert!((c1 - (-1.0f64).exp()).abs() < 0.015, "{c1}");
+    assert!((c1 - (-0.25f64).exp()).abs() < 0.015, "{c1}");
     // Noise bandwidth and density of one pole.
     assert!((sen.noise_bandwidth() - PI / 2.0 * f_bw).abs() < 1e-9);
     assert!((sen.noise_density() * (PI / 2.0 * f_bw).sqrt() - 3e-3).abs() < 1e-15);
@@ -376,4 +377,56 @@ fn gaussian_noise_is_standard_normal_and_reproducible() {
     let mut a = GaussianNoise::new(42);
     let mut b = GaussianNoise::new(42);
     assert!((0..10).all(|_| a.next_normal() == b.next_normal()));
+}
+
+/// With noise the input step must be h <= tau/4: the converter averages the linear
+/// interpolation of the noise samples, which raises the averaged noise by
+/// sqrt((h/2tau)·coth(h/2tau)) (30 % at h = pi·tau). A coarse step is an error; without noise
+/// it is fine.
+#[test]
+fn coarse_step_with_noise_is_rejected() {
+    let f_bw = 1e5;
+    let tau = 1.0 / (TAU * f_bw);
+    let mut sen = sensor(1.0, f_bw);
+    sen.noise_rms = 1e-3;
+    assert!((sen.max_noise_step() - tau / 4.0).abs() < 1e-20);
+    let x = UniformSignal {
+        t0: 0.0,
+        h: 3.0 * tau,
+        x: vec![0.0; 100],
+    };
+    let e = sen.apply(&x, &mut || 0.0).unwrap_err();
+    assert!(e.to_string().contains("tau/4"), "{e}");
+    sen.noise_rms = 0.0;
+    assert!(sen.apply(&x, &mut || 0.0).is_ok());
+}
+
+/// A non-finite number from the noise source is an error, never a NaN output or a silent
+/// code 0; a signal shorter than N·T gives no samples.
+#[test]
+fn non_finite_noise_is_an_error_and_short_signals_give_no_samples() {
+    let x = UniformSignal {
+        t0: 0.0,
+        h: 1e-5,
+        x: vec![0.1; 100],
+    };
+    assert!(sensor(1.0, 1e3).apply(&x, &mut || f64::NAN).is_err());
+    assert!(converter(1e4, 1).convert(&x, &mut || f64::NAN).is_err());
+    let r = converter(1e3, 3).convert(&x, &mut || 0.0).unwrap();
+    assert!(r.times.is_empty());
+    // Overrange from the first value that leaves the code range.
+    let c = Converter {
+        f_data: 1e3,
+        sinc_order: 0,
+        v_min: 0.0,
+        v_max: 1.0,
+        bits: 2,
+        noise_rms: 0.0,
+    };
+    let edge = UniformSignal {
+        t0: 0.0,
+        h: 1e-3,
+        x: vec![0.875, 0.875],
+    };
+    assert_eq!(c.convert(&edge, &mut || 0.0).unwrap().overrange, 2);
 }

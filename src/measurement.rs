@@ -248,6 +248,12 @@ impl Sensor {
         PI / 2.0 * self.f_bw
     }
 
+    /// Largest input step in s for which the simulated noise holds its rms after averaging,
+    /// τ/4 = 1/(8π·f_bw) (see [`Sensor::apply`]).
+    pub fn max_noise_step(&self) -> f64 {
+        1.0 / (8.0 * PI * self.f_bw)
+    }
+
     /// Output noise density in V/√Hz, noise_rms/√(π/2·f_bw).
     pub fn noise_density(&self) -> f64 {
         self.noise_rms / self.noise_bandwidth().sqrt()
@@ -257,10 +263,16 @@ impl Sensor {
     /// input that is linear between the samples (first-order hold); the state starts in the
     /// steady state of the first sample. The noise is the pole-filtered white noise, sampled
     /// exactly (an Ornstein–Uhlenbeck process with standard deviation noise_rms and
-    /// correlation time 1/(2π·f_bw)), drawn from `normal` (one standard normal number per
+    /// correlation time τ = 1/(2π·f_bw)), drawn from `normal` (one standard normal number per
     /// sample).
     ///
-    /// Errors ([`Error::InvalidParameter`]): parameters out of range, invalid signal.
+    /// The converter averages the linear interpolation of these samples, which raises the
+    /// noise after averaging by √((h/2τ)·coth(h/2τ)) against the continuous process. With
+    /// noise the step therefore has to be h ≤ τ/4 ([`Sensor::max_noise_step`]; then the rms
+    /// is at most 0.3 % high).
+    ///
+    /// Errors ([`Error::InvalidParameter`]): parameters out of range, invalid signal, noise
+    /// with h > τ/4, a non-finite number from `normal`.
     pub fn apply(
         &self,
         input: &UniformSignal,
@@ -276,16 +288,33 @@ impl Sensor {
         let e = (-input.h / tau).exp();
         let a = tau / input.h * (1.0 - e);
         let s_noise = self.noise_rms * (1.0 - e * e).sqrt();
+        if self.noise_rms > 0.0 && input.h > self.max_noise_step() * (1.0 + 1e-12) {
+            return invalid(format!(
+                "with sensor noise the signal step h = {} s must be <= tau/4 = {} s \
+                 (f_bw = {} Hz); resample the signal to a smaller step",
+                input.h,
+                self.max_noise_step(),
+                self.f_bw
+            ));
+        }
+        let mut draw = || {
+            let w = normal();
+            if w.is_finite() {
+                Ok(w)
+            } else {
+                invalid(format!("the noise source returned {w}"))
+            }
+        };
         let mut x0 = clamp_in(input.x[0]);
         let mut y = x0;
-        let mut n = self.noise_rms * normal();
+        let mut n = self.noise_rms * draw()?;
         let mut out = Vec::with_capacity(input.x.len());
         for (k, &raw) in input.x.iter().enumerate() {
             let x1 = clamp_in(raw);
             if k > 0 {
                 // τ·y' + y = x(t), x linear from x0 to x1 over h (exact solution).
                 y = e * y + (1.0 - a) * x1 + (a - e) * x0;
-                n = e * n + s_noise * normal();
+                n = e * n + s_noise * draw()?;
             }
             x0 = x1;
             let v = self.offset + self.sensitivity * y + n;
@@ -431,9 +460,10 @@ impl Converter {
     }
 
     /// Filters, adds the noise (one standard normal number from `normal` per sample) and
-    /// quantises: the sample times in s, the codes and their voltages in V.
+    /// quantises: the sample times in s, the codes and their voltages in V. A signal shorter
+    /// than N·T gives no samples.
     ///
-    /// Errors: those of [`Converter::filter`].
+    /// Errors: those of [`Converter::filter`], a non-finite number from `normal`.
     pub fn convert(
         &self,
         input: &UniformSignal,
@@ -441,16 +471,20 @@ impl Converter {
     ) -> Result<Conversion> {
         let (times, filtered) = self.filter(input)?;
         let mut overrange = 0;
-        let codes: Vec<u64> = filtered
-            .iter()
-            .map(|&v| {
-                let v = v + self.noise_rms * normal();
-                if v < self.v_min - self.lsb() / 2.0 || v > self.v_max - self.lsb() / 2.0 {
-                    overrange += 1;
-                }
-                self.quantize(v)
-            })
-            .collect();
+        let half = self.lsb() / 2.0;
+        let mut codes = Vec::with_capacity(filtered.len());
+        for &f in &filtered {
+            let w = normal();
+            if !w.is_finite() {
+                return invalid(format!("the noise source returned {w}"));
+            }
+            let v = f + self.noise_rms * w;
+            // Clamping starts where round() leaves the code range (halves round away from 0).
+            if v <= self.v_min - half || v >= self.v_max - half {
+                overrange += 1;
+            }
+            codes.push(self.quantize(v));
+        }
         let values = codes.iter().map(|&c| self.value(c)).collect();
         Ok(Conversion {
             times,
@@ -552,7 +586,8 @@ impl MeasurementChain {
     /// Runs the signal through the chain. `seed`: noise from [`GaussianNoise`] with this seed;
     /// `None`: no noise.
     ///
-    /// Errors ([`Error::InvalidParameter`]): parameters out of range, invalid signal.
+    /// Errors ([`Error::InvalidParameter`]): parameters out of range, invalid signal, sensor
+    /// noise with a step above [`Sensor::max_noise_step`].
     pub fn simulate(&self, input: &UniformSignal, seed: Option<u64>) -> Result<ChainResult> {
         let mut rng = seed.map(GaussianNoise::new);
         let mut normal = || rng.as_mut().map_or(0.0, GaussianNoise::next_normal);
