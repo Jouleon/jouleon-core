@@ -10,13 +10,22 @@
 //!    stamped entries to compressed-column (CSC) storage.
 //! 2. **Numeric factorisation**, for every new set of values: left-looking LU after Gilbert &
 //!    Peierls ("Sparse partial pivoting in time proportional to arithmetic operations", SIAM J.
-//!    Sci. Stat. Comput. 9(5), 1988), in the formulation of Davis, *Direct Methods for Sparse
-//!    Linear Systems*, SIAM 2006, §6.3 (`cs_lu`, `cs_spsolve`, `cs_reach`): column k of
-//!    P·A·Q is a sparse triangular solve with the finished columns of L, whose non-zero pattern
-//!    is found by a depth-first search in the graph of L. Rows are chosen by threshold partial
-//!    pivoting with preference for the diagonal of the symmetric ordering, so the fill stays
-//!    close to the one predicted by the ordering; the pivot sequence is recomputed every time,
-//!    so a switch going from r_on to r_off cannot spoil the pivots of an earlier factorisation.
+//!    Sci. Stat. Comput. 9(5), 1988). Column k of L and U is one sparse lower triangular
+//!    solve with the k finished columns of L. Its non-zero pattern comes first, from a
+//!    depth-first search (explicit stack, no recursion) in the graph that joins every pivot
+//!    row to the rows of its column of L, started at the non-zero rows of the column of A;
+//!    the search finishes a row only after all rows it reaches, so its finishing order read
+//!    backwards is a topological order. The column is then scattered into a dense work
+//!    vector, the finished columns of L are applied in that order on the reached rows only
+//!    (each update one fused multiply-add), and the work vector is cleared on the same rows.
+//!    A step therefore costs time proportional to its floating-point operations, and the
+//!    O(n) work arrays are allocated once per factorisation. L is kept with rows of A as
+//!    indices while it grows (the rows below a pivot have no pivot number yet) and
+//!    renumbered by pivot step at the end.
+//!    Rows are chosen by threshold partial pivoting with preference for the diagonal of the
+//!    symmetric ordering, so the fill stays close to the one predicted by the ordering; the
+//!    pivot sequence is recomputed every time, so a switch going from r_on to r_off cannot
+//!    spoil the pivots of an earlier factorisation.
 //!
 //! If the fill-reducing order meets a pivot below the singularity tolerance, the matrix is
 //! factorised once more in the natural order with plain partial pivoting, which is the pivot
@@ -299,11 +308,192 @@ struct Csc<'a> {
     vals: &'a [f64],
 }
 
-/// Left-looking LU of the CSC matrix `a` with column order `q` (Gilbert & Peierls 1988; Davis
-/// 2006, `cs_lu`). Pivot rule: the diagonal of the ordering if its magnitude is at least
-/// `pivot_tol` times the largest candidate, else the largest candidate (first on ties);
-/// [`Error::SingularMatrix`] when the largest candidate is at or below `tol`. `hint` are the
-/// expected entries of L and U. The scales of the result are left empty.
+/// Value of the row → pivot step map for a row of A that has not been chosen as a pivot row.
+const NOT_PIVOTAL: usize = usize::MAX;
+
+/// One open node of the depth-first search of [`ReachSearch`]: a row of A and the part of its
+/// out-edge list that is still to be followed. The out-edges of a row that became pivot row in
+/// step s are the positions `l_ptr[s] + 1 .. l_ptr[s + 1]` of the row index array of L (the
+/// sub-diagonal entries of column s); a row that is not pivotal yet has an empty range.
+struct Frame {
+    /// Row of A that is being expanded.
+    row: usize,
+    /// Next position in the row index array of L to follow.
+    next: usize,
+    /// One past the last out-edge position of `row`.
+    end: usize,
+}
+
+/// Non-recursive depth-first search that finds the non-zero pattern of the sparse triangular
+/// solve of one column (Gilbert & Peierls 1988).
+///
+/// The graph: its nodes are the rows of A. A row that was chosen as pivot row in an earlier
+/// step s has an edge to every row i with a stored entry L(i, s). Its entry x_r of the solution
+/// is final once the columns before it are applied, and applying column s subtracts
+/// x_r·L(i, s) from every x_i of that column. So a row can be (structurally) non-zero in x
+/// exactly when it is reachable from a non-zero row of the right-hand side. Rows that are not
+/// pivotal yet have no out-edges: they only collect updates.
+///
+/// The graph is acyclic: an edge from the pivot row of step s goes to a row that was not
+/// pivotal in step s, i.e. one that is chosen in a later step or not yet at all. In a
+/// depth-first search of an acyclic graph a node finishes only after everything reachable from
+/// it has finished, so for every edge u → v, v finishes before u: the finishing order read
+/// backwards is a topological order, the order in which the solve must use the columns.
+///
+/// Every row is opened at most once per search and every edge followed at most once, so one
+/// search costs O(reached rows + their edges), which the numeric solve of the same column pays
+/// anyway. The explicit stack replaces recursion: the search depth can reach n (a chain of
+/// elements gives a path through all rows).
+struct ReachSearch {
+    /// Step in which the row was last reached (`usize::MAX`: never). Comparing with the
+    /// current step marks a row as visited without clearing the array between steps.
+    stamp: Vec<usize>,
+    /// Open nodes, deepest last (at most n frames).
+    stack: Vec<Frame>,
+    /// Reached rows in the order in which they finished (post-order of the search).
+    finished: Vec<usize>,
+}
+
+impl ReachSearch {
+    /// Work arrays for an n × n matrix (O(n) memory, allocated once per factorisation).
+    fn new(n: usize) -> Self {
+        Self {
+            stamp: vec![usize::MAX; n],
+            stack: Vec::with_capacity(n),
+            finished: Vec::with_capacity(n),
+        }
+    }
+
+    /// Fills `finished` with every row reachable from `seeds` in the graph of the finished
+    /// columns of L, in post-order, for step `k`.
+    ///
+    /// `seeds`: rows of A of the non-zeros of the right-hand side. `step_of_row`: pivot step of
+    /// each row of A, or [`NOT_PIVOTAL`]. `l_ptr`, `l_idx`: the columns 0..k of L finished so
+    /// far, row indices still as rows of A.
+    fn run(
+        &mut self,
+        k: usize,
+        seeds: &[usize],
+        step_of_row: &[usize],
+        l_ptr: &[usize],
+        l_idx: &[usize],
+    ) {
+        self.finished.clear();
+        for &seed in seeds {
+            if self.stamp[seed] != k {
+                self.open(seed, k, step_of_row, l_ptr);
+            }
+            while let Some(top) = self.stack.last_mut() {
+                if top.next == top.end {
+                    // All successors are finished: this row finishes now.
+                    let row = top.row;
+                    self.stack.pop();
+                    self.finished.push(row);
+                } else {
+                    let child = l_idx[top.next];
+                    top.next += 1;
+                    if self.stamp[child] != k {
+                        self.open(child, k, step_of_row, l_ptr);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Marks `row` as reached in step `k` and pushes it with its out-edge range.
+    fn open(&mut self, row: usize, k: usize, step_of_row: &[usize], l_ptr: &[usize]) {
+        self.stamp[row] = k;
+        let (next, end) = match step_of_row[row] {
+            NOT_PIVOTAL => (0, 0),
+            s => (l_ptr[s] + 1, l_ptr[s + 1]),
+        };
+        self.stack.push(Frame { row, next, end });
+    }
+}
+
+/// Pivot row of one step from the updated column `x` (dense, indexed by row of A) on the
+/// reached rows `pattern`.
+///
+/// Candidates are the reached rows that are not pivotal yet. With `amax` their largest |x_i|:
+/// the diagonal row `diag_row` is taken when it is a candidate with |x| ≥ `pivot_tol`·amax and
+/// |x| > `tol` (threshold partial pivoting with preference for the diagonal of the column
+/// order); otherwise the candidate with |x_i| = amax, the lowest row index on ties.
+///
+/// Errors: [`Error::NonFinite`] if any reached value is NaN or infinite (overflow of the
+/// elimination); [`Error::SingularMatrix`] if there is no candidate or amax ≤ `tol`.
+fn choose_pivot(
+    pattern: &[usize],
+    x: &[f64],
+    step_of_row: &[usize],
+    diag_row: usize,
+    pivot_tol: f64,
+    tol: f64,
+) -> Result<usize> {
+    // (row, |x_row|) of the largest candidate so far.
+    let mut largest: Option<(usize, f64)> = None;
+    let mut diag_abs: Option<f64> = None;
+    for &row in pattern {
+        let v = x[row];
+        if !v.is_finite() {
+            return Err(Error::NonFinite("sparse LU column update".into()));
+        }
+        if step_of_row[row] != NOT_PIVOTAL {
+            continue;
+        }
+        let m = v.abs();
+        if row == diag_row {
+            diag_abs = Some(m);
+        }
+        largest = match largest {
+            Some((r, best)) if best > m || (best == m && r < row) => Some((r, best)),
+            _ => Some((row, m)),
+        };
+    }
+    let Some((amax_row, amax)) = largest else {
+        return Err(Error::SingularMatrix);
+    };
+    if amax <= tol {
+        return Err(Error::SingularMatrix);
+    }
+    match diag_abs {
+        Some(d) if d >= pivot_tol * amax && d > tol => Ok(diag_row),
+        _ => Ok(amax_row),
+    }
+}
+
+/// Numeric LU factorisation P·A·Q = L·U of the square CSC matrix `a`, left-looking with
+/// threshold partial pivoting (Gilbert & Peierls, "Sparse partial pivoting in time proportional
+/// to arithmetic operations", SIAM J. Sci. Stat. Comput. 9(5), 862–874, 1988).
+///
+/// Inputs: `a` with finite values (dimensionless, the equilibrated matrix); `q` the column
+/// order, a permutation of 0..n (step k eliminates column `q[k]`); `pivot_tol` in (0, 1], the
+/// fraction of the largest candidate the diagonal of the order must reach to stay pivot; `tol`
+/// ≥ 0, the singularity threshold on the magnitude of the pivot candidates; `hint` the expected
+/// numbers of stored entries of L and U (capacity only).
+///
+/// Step k solves L_k·x = A(:, q[k]) with the k finished columns of L (unit diagonal), only on
+/// the rows that [`ReachSearch`] finds, in its topological order: the column is scattered into
+/// a dense work vector, then each reached pivot row r of step s subtracts x_r·L(:, s). The
+/// reached pivot rows give U(:, k); among the other reached rows [`choose_pivot`] picks the
+/// pivot row, which gives U(k, k) = x_pivot and L(i, k) = x_i / x_pivot for the remaining ones.
+/// The work vector is cleared on the reached rows only, so the cost of a step is proportional
+/// to its floating-point operations plus the number of entries of A(:, q[k]).
+///
+/// Rounding: the seeds are taken in ascending row order and the edges in storage order, and
+/// each update is one fused multiply-add, so the summation order, and with it the result
+/// bits, is fixed. Any other topological order gives the same factors in exact arithmetic
+/// but different last bits, and the adaptive transient's event location and step control
+/// react to those bits in stiff switched circuits (the push-pull tests in
+/// `tests/flyback_push_pull.rs` and the CLLC test in `tests/circuit_event_resolution.rs`
+/// pass or fail with the order); change this loop only together with those tests.
+///
+/// Output: factors with `p[k]` the row of A that is pivot row k; L column k stores its unit
+/// diagonal first, U column k its diagonal last; all indices are pivot steps. Every entry of
+/// the pattern found by the search is stored, also when it is numerically zero. The scales are
+/// left empty (the caller fills them).
+///
+/// Errors: [`Error::SingularMatrix`] when a step has no candidate row or its largest candidate
+/// is at or below `tol`; [`Error::NonFinite`] when the elimination overflows.
 fn gilbert_peierls(
     a: Csc<'_>,
     q: &[usize],
@@ -311,99 +501,92 @@ fn gilbert_peierls(
     tol: f64,
     hint: (usize, usize),
 ) -> Result<SparseLu> {
-    const NONE: usize = usize::MAX;
     let n = q.len();
-    let mut pinv = vec![NONE; n];
+    let (l_hint, u_hint) = (hint.0.max(n), hint.1.max(n));
+
+    // L is built with row indices as rows of A (the rows below the pivot are not numbered
+    // yet) and renumbered to pivot steps at the end; U refers only to pivot rows of earlier
+    // steps, so it is numbered by step from the start.
     let mut l_ptr = Vec::with_capacity(n + 1);
-    let mut l_idx = Vec::with_capacity(hint.0);
-    let mut l_val = Vec::with_capacity(hint.0);
+    let mut l_idx = Vec::with_capacity(l_hint);
+    let mut l_val: Vec<f64> = Vec::with_capacity(l_hint);
     let mut u_ptr = Vec::with_capacity(n + 1);
-    let mut u_idx = Vec::with_capacity(hint.1);
-    let mut u_val = Vec::with_capacity(hint.1);
-    let mut x = vec![0.0; n];
-    let mut xi = vec![0; n];
-    let mut stack = vec![0; n];
-    let mut pstack = vec![0; n];
-    let mut mark = vec![NONE; n];
+    let mut u_idx = Vec::with_capacity(u_hint);
+    let mut u_val = Vec::with_capacity(u_hint);
+    l_ptr.push(0);
+    u_ptr.push(0);
+
+    let mut p = Vec::with_capacity(n);
+    let mut step_of_row = vec![NOT_PIVOTAL; n];
+    let mut search = ReachSearch::new(n);
+    // Dense work vector indexed by row of A; zero outside the rows of the current step.
+    let mut x = vec![0.0_f64; n];
+
     for (k, &col) in q.iter().enumerate() {
-        l_ptr.push(l_idx.len());
-        u_ptr.push(u_idx.len());
-        let (c0, c1) = (a.col_ptr[col], a.col_ptr[col + 1]);
-        let a_rows = &a.row_idx[c0..c1];
-        // l_ptr holds the start of columns 0..=k, so every finished column has its end.
-        let top = reach(
-            a_rows,
-            &l_ptr,
-            &l_idx,
-            &pinv,
-            &mut mark,
-            k,
-            &mut xi,
-            &mut stack,
-            &mut pstack,
-        );
-        // x = L \ A(:, col) on the pattern xi[top..n].
-        for &i in &xi[top..] {
-            x[i] = 0.0;
+        let entries = a.col_ptr[col]..a.col_ptr[col + 1];
+
+        // 1. Pattern of x: rows reachable from the non-zeros of A(:, q[k]).
+        search.run(k, &a.row_idx[entries.clone()], &step_of_row, &l_ptr, &l_idx);
+
+        // 2. Values: x = A(:, q[k]), then forward substitution in topological order. When a
+        //    pivot row is reached, no column still to be applied can change it, so x_r is
+        //    final and becomes U(s, k). Each update x_i − L(i, s)·x_r is one fused
+        //    multiply-add (IEEE 754-2008 fusedMultiplyAdd: one rounding instead of two; Rust
+        //    computes `mul_add` fused on every target, so the bits do not depend on the
+        //    platform).
+        for e in entries {
+            x[a.row_idx[e]] = a.vals[e];
         }
-        for (&i, &v) in a_rows.iter().zip(&a.vals[c0..c1]) {
-            x[i] = v;
-        }
-        for &j in &xi[top..] {
-            let jc = pinv[j];
-            if jc == NONE {
+        for &row in search.finished.iter().rev() {
+            let s = step_of_row[row];
+            if s == NOT_PIVOTAL {
                 continue;
             }
-            let xj = x[j];
-            if xj != 0.0 {
-                for p in l_ptr[jc] + 1..l_ptr[jc + 1] {
-                    x[l_idx[p]] -= l_val[p] * xj;
+            let x_r = x[row];
+            if x_r == 0.0 {
+                continue;
+            }
+            for e in l_ptr[s] + 1..l_ptr[s + 1] {
+                let i = l_idx[e];
+                x[i] = (-l_val[e]).mul_add(x_r, x[i]);
+            }
+        }
+
+        // 3. Pivot row among the reached rows that are not pivotal yet.
+        let pivot_row = choose_pivot(&search.finished, &x, &step_of_row, col, pivot_tol, tol)?;
+        let pivot = x[pivot_row];
+
+        // 4. Store column k of L (unit diagonal first) and of U (diagonal last), and clear
+        //    the work vector on the reached rows.
+        l_idx.push(pivot_row);
+        l_val.push(1.0);
+        for &row in &search.finished {
+            let v = std::mem::replace(&mut x[row], 0.0);
+            match step_of_row[row] {
+                NOT_PIVOTAL if row == pivot_row => {}
+                NOT_PIVOTAL => {
+                    l_idx.push(row);
+                    l_val.push(v / pivot);
+                }
+                s => {
+                    u_idx.push(s);
+                    u_val.push(v);
                 }
             }
         }
-        // Pivot: largest candidate (first one on ties); U gets the pivotal rows.
-        let mut ipiv = NONE;
-        let mut amax = -1.0;
-        for &i in &xi[top..] {
-            if pinv[i] == NONE {
-                let t = x[i].abs();
-                if t > amax {
-                    amax = t;
-                    ipiv = i;
-                }
-            } else {
-                u_idx.push(pinv[i]);
-                u_val.push(x[i]);
-            }
-        }
-        if ipiv == NONE || amax <= tol {
-            return Err(Error::SingularMatrix);
-        }
-        if pinv[col] == NONE && x[col].abs() >= pivot_tol * amax && x[col].abs() > tol {
-            ipiv = col;
-        }
-        let pivot = x[ipiv];
         u_idx.push(k);
         u_val.push(pivot);
-        pinv[ipiv] = k;
-        l_idx.push(ipiv);
-        l_val.push(1.0);
-        for &i in &xi[top..] {
-            if pinv[i] == NONE {
-                l_idx.push(i);
-                l_val.push(x[i] / pivot);
-            }
-            x[i] = 0.0;
-        }
+        step_of_row[pivot_row] = k;
+        p.push(pivot_row);
+        l_ptr.push(l_idx.len());
+        u_ptr.push(u_idx.len());
     }
-    l_ptr.push(l_idx.len());
-    u_ptr.push(u_idx.len());
-    // L row indices from rows of A to pivot order.
-    l_idx.iter_mut().for_each(|i| *i = pinv[*i]);
-    let mut p = vec![0; n];
-    for (i, &k) in pinv.iter().enumerate() {
-        p[k] = i;
+
+    // Every row has been pivot row of exactly one step now: renumber L by pivot step.
+    for r in &mut l_idx {
+        *r = step_of_row[*r];
     }
+
     Ok(SparseLu {
         n,
         q: q.to_vec(),
@@ -417,63 +600,6 @@ fn gilbert_peierls(
         row_scale: Vec::new(),
         col_scale: Vec::new(),
     })
-}
-
-/// Pattern of x = L \ A(:, col): the rows reachable from the non-zeros of A(:, col) in the
-/// graph of the finished columns of L, written to `xi[top..n]` in topological order. Returns
-/// `top`. Non-recursive depth-first search (Davis 2006, `cs_reach` and `cs_dfs`).
-#[allow(clippy::too_many_arguments)]
-fn reach(
-    a_rows: &[usize],
-    l_ptr: &[usize],
-    l_idx: &[usize],
-    pinv: &[usize],
-    mark: &mut [usize],
-    gen: usize,
-    xi: &mut [usize],
-    stack: &mut [usize],
-    pstack: &mut [usize],
-) -> usize {
-    let n = xi.len();
-    let mut top = n;
-    for &start in a_rows {
-        if mark[start] == gen {
-            continue;
-        }
-        let mut head = 0;
-        stack[0] = start;
-        loop {
-            let j = stack[head];
-            let col = pinv[j];
-            if mark[j] != gen {
-                mark[j] = gen;
-                pstack[head] = if col == usize::MAX { 0 } else { l_ptr[col] };
-            }
-            let end = if col == usize::MAX { 0 } else { l_ptr[col + 1] };
-            let mut descended = false;
-            let mut p = pstack[head];
-            while p < end {
-                let i = l_idx[p];
-                p += 1;
-                if mark[i] != gen {
-                    pstack[head] = p;
-                    head += 1;
-                    stack[head] = i;
-                    descended = true;
-                    break;
-                }
-            }
-            if !descended {
-                top -= 1;
-                xi[top] = j;
-                if head == 0 {
-                    break;
-                }
-                head -= 1;
-            }
-        }
-    }
-    top
 }
 
 impl SparseLu {
@@ -949,5 +1075,268 @@ mod tests {
                 prop_assert!(((xs[j] - x[j]) * d_c[j]).abs() <= tol, "j = {}: {} vs {}", j, xs[j], x[j]);
             }
         }
+    }
+
+    /// CSC arrays (column pointers, ascending row indices, values) of an n × n matrix from
+    /// distinct (row, column, value) triplets; explicit zeros stay stored entries.
+    fn csc_from_triplets(
+        n: usize,
+        triplets: &[(usize, usize, f64)],
+    ) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+        let mut t = triplets.to_vec();
+        t.sort_by_key(|&(i, j, _)| (j, i));
+        let mut col_ptr = vec![0; n + 1];
+        for &(_, j, _) in &t {
+            col_ptr[j + 1] += 1;
+        }
+        for j in 0..n {
+            col_ptr[j + 1] += col_ptr[j];
+        }
+        (
+            col_ptr,
+            t.iter().map(|e| e.0).collect(),
+            t.iter().map(|e| e.2).collect(),
+        )
+    }
+
+    /// Factorises the triplet matrix directly (no equilibration, no fallback).
+    fn factor_triplets(
+        n: usize,
+        triplets: &[(usize, usize, f64)],
+        q: &[usize],
+        pivot_tol: f64,
+        tol: f64,
+    ) -> Result<SparseLu> {
+        let (col_ptr, row_idx, vals) = csc_from_triplets(n, triplets);
+        let csc = Csc {
+            col_ptr: &col_ptr,
+            row_idx: &row_idx,
+            vals: &vals,
+        };
+        gilbert_peierls(csc, q, pivot_tol, tol, (0, 0))
+    }
+
+    /// Dense row-major L and U (pivot numbering) of the factors, after checking the storage
+    /// layout: p is a permutation, column k of L starts with (k, 1.0) and holds only rows
+    /// > k after it, column k of U ends with row k and holds only rows < k before it.
+    fn dense_factors(f: &SparseLu) -> (Vec<f64>, Vec<f64>) {
+        let n = f.n;
+        let mut seen = vec![false; n];
+        for &r in &f.p {
+            assert!(!seen[r], "p is not a permutation: {:?}", f.p);
+            seen[r] = true;
+        }
+        assert_eq!((f.l_ptr.len(), f.u_ptr.len()), (n + 1, n + 1));
+        let (mut l, mut u) = (vec![0.0; n * n], vec![0.0; n * n]);
+        for k in 0..n {
+            let (l0, l1) = (f.l_ptr[k], f.l_ptr[k + 1]);
+            assert!(l1 > l0, "L column {k} is empty");
+            assert_eq!((f.l_idx[l0], f.l_val[l0]), (k, 1.0), "L diagonal {k} first");
+            for e in l0..l1 {
+                assert!(
+                    e == l0 || f.l_idx[e] > k,
+                    "L({}, {k}) above diagonal",
+                    f.l_idx[e]
+                );
+                l[f.l_idx[e] * n + k] = f.l_val[e];
+            }
+            let (u0, u1) = (f.u_ptr[k], f.u_ptr[k + 1]);
+            assert!(u1 > u0, "U column {k} is empty");
+            assert_eq!(f.u_idx[u1 - 1], k, "U diagonal {k} last");
+            for e in u0..u1 {
+                assert!(
+                    e == u1 - 1 || f.u_idx[e] < k,
+                    "U({}, {k}) below diagonal",
+                    f.u_idx[e]
+                );
+                u[f.u_idx[e] * n + k] = f.u_val[e];
+            }
+        }
+        (l, u)
+    }
+
+    #[test]
+    fn factors_of_a_3x3_match_hand_elimination() {
+        // A = [[0, 2, 1], [1, 1, 0], [2, 0, 3]] with structural zeros (0,0), (1,2), (2,1).
+        // Elimination by hand, natural column order:
+        // pivot_tol 0.1: step 0 candidates rows 1 (1), 2 (2), diagonal row 0 not stored →
+        //   row 2, L(row 1) = 0.5. Step 1: column (2, 1, ·), no pivot row reached; diagonal
+        //   row 1: |1| ≥ 0.1·2 → kept, L(row 0) = 2. Step 2: column (1, ·, 3) reaches row 2
+        //   → row 1 → row 0: x_2 = 3, x_1 = 0 − 0.5·3 = −1.5, x_0 = 1 − 2·(−1.5) = 4.
+        //   p = [2, 1, 0], L = [[1,0,0],[0.5,1,0],[0,2,1]], U = [[2,0,3],[0,1,−1.5],[0,0,4]].
+        // pivot_tol 1.0: step 1 takes row 0 (|2| > |1|), L(row 1) = 0.5. Step 2: x_2 = 3,
+        //   x_0 = 1, x_1 = 0 − 0.5·3 − 0.5·1 = −2.
+        //   p = [2, 0, 1], L = [[1,0,0],[0,1,0],[0.5,0.5,1]], U = [[2,0,3],[0,2,1],[0,0,−2]].
+        let a = [
+            (0, 1, 2.0),
+            (0, 2, 1.0),
+            (1, 0, 1.0),
+            (1, 1, 1.0),
+            (2, 0, 2.0),
+            (2, 2, 3.0),
+        ];
+        let cases = [
+            (
+                0.1,
+                [2, 1, 0],
+                [1.0, 0.0, 0.0, 0.5, 1.0, 0.0, 0.0, 2.0, 1.0],
+                [2.0, 0.0, 3.0, 0.0, 1.0, -1.5, 0.0, 0.0, 4.0],
+            ),
+            (
+                1.0,
+                [2, 0, 1],
+                [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 1.0],
+                [2.0, 0.0, 3.0, 0.0, 2.0, 1.0, 0.0, 0.0, -2.0],
+            ),
+        ];
+        for (pivot_tol, p, l_hand, u_hand) in cases {
+            let f = factor_triplets(3, &a, &[0, 1, 2], pivot_tol, 0.0).unwrap();
+            assert_eq!(f.p, p, "pivot_tol {pivot_tol}");
+            let (l, u) = dense_factors(&f);
+            assert_eq!(l, l_hand, "L, pivot_tol {pivot_tol}");
+            assert_eq!(u, u_hand, "U, pivot_tol {pivot_tol}");
+            assert!(f.row_scale.is_empty() && f.col_scale.is_empty());
+        }
+    }
+
+    #[test]
+    fn factors_rebuild_p_a_q_with_forced_row_exchanges() {
+        // A = rows of B shifted by two (A(i, :) = B((i + 2) mod 6, :)), B strictly diagonally
+        // dominant (so A is regular), plus an explicit zero at (0, 0) and (4, 4) and a tiny
+        // 1e-30 at (2, 2). Most diagonals of A are zero or tiny, so the diagonal preference
+        // must give way to row exchanges; in step 0 of both orders below the diagonal
+        // candidate is 0 resp. 1e-30, so the exchange is forced there.
+        let b_diag = [4.0, -5.0, 3.0, 6.0, -4.0, 5.0];
+        let b_off = [
+            (0, 3, 1.0),
+            (1, 0, -2.0),
+            (1, 4, 1.0),
+            (2, 5, -1.0),
+            (3, 1, 2.0),
+            (3, 2, -1.0),
+            (4, 0, 1.0),
+            (5, 3, 2.0),
+            (5, 4, -1.0),
+        ];
+        let n = 6;
+        let mut dense = vec![0.0; n * n];
+        for (r, &d) in b_diag.iter().enumerate() {
+            dense[((r + n - 2) % n) * n + r] = d;
+        }
+        for &(r, c, v) in &b_off {
+            dense[((r + n - 2) % n) * n + c] = v;
+        }
+        dense[2 * n + 2] = 1e-30;
+        let mut triplets: Vec<(usize, usize, f64)> = (0..n * n)
+            .filter(|&e| dense[e] != 0.0)
+            .map(|e| (e / n, e % n, dense[e]))
+            .collect();
+        triplets.push((0, 0, 0.0));
+        triplets.push((4, 4, 0.0));
+        let a_max = dense.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let tol = n as f64 * f64::EPSILON * a_max;
+
+        for (q, pivot_tol) in [
+            (vec![0, 1, 2, 3, 4, 5], 0.1),
+            (vec![0, 1, 2, 3, 4, 5], 1.0),
+            (vec![2, 5, 0, 3, 1, 4], 0.1),
+            (vec![2, 5, 0, 3, 1, 4], 1.0),
+        ] {
+            let f = factor_triplets(n, &triplets, &q, pivot_tol, tol).unwrap();
+            assert_ne!(f.p[0], q[0], "row exchange in step 0, q = {q:?}");
+            let (l, u) = dense_factors(&f);
+            // Threshold pivoting bounds |L(i, k)| = |x_i|/|x_pivot| by 1/pivot_tol (slack
+            // 1e-12 for the rounding of pivot_tol·amax and of the division).
+            for &v in &l {
+                assert!(v.abs() <= (1.0 + 1e-12) / pivot_tol, "|L| = {v}");
+            }
+            // L·U against P·A·Q, (P·A·Q)(i, k) = A(p[i], q[k]), relative to max|a_ij|.
+            for i in 0..n {
+                for k in 0..n {
+                    let lu: f64 = (0..n).map(|m| l[i * n + m] * u[m * n + k]).sum();
+                    let paq = dense[f.p[i] * n + q[k]];
+                    assert!(
+                        (lu - paq).abs() <= 1e-14 * a_max,
+                        "q = {q:?}, pivot_tol {pivot_tol}, ({i}, {k}): {lu} vs {paq}"
+                    );
+                }
+            }
+            // All structural entries are kept: no step drops a stored entry of A.
+            assert!(f.factor_nnz() >= triplets.len());
+        }
+    }
+
+    #[test]
+    fn deep_chain_is_searched_without_recursion() {
+        // A = I − (sub-diagonal of ones) + e_0·e_(n−1)ᵀ. Natural order: steps 0..n−2 keep the
+        // diagonal (|1| against the candidate −1 below it), L(k + 1, k) = −1. The last column
+        // (1 in rows 0 and n − 1) reaches row 0 → 1 → … → n − 1, a search of depth n, and
+        // forward substitution gives x_k = 1 for k < n − 1 and x_(n−1) = 1 + 1 = 2, so
+        // U(:, n − 1) = (1, …, 1, 2). A recursive search would overflow the stack here.
+        let n = 200_000;
+        let mut triplets = Vec::with_capacity(2 * n);
+        for k in 0..n {
+            triplets.push((k, k, 1.0));
+            if k + 1 < n {
+                triplets.push((k + 1, k, -1.0));
+            }
+        }
+        triplets.push((0, n - 1, 1.0));
+        let q: Vec<usize> = (0..n).collect();
+        let f = factor_triplets(n, &triplets, &q, 0.1, 0.0).unwrap();
+        assert_eq!(f.p, q);
+        assert_eq!(f.factor_nnz(), 4 * n - 2);
+        let last = f.u_ptr[n - 1]..f.u_ptr[n];
+        assert_eq!(last.len(), n);
+        for e in last {
+            let expect = if f.u_idx[e] == n - 1 { 2.0 } else { 1.0 };
+            assert_eq!(f.u_val[e], expect, "U({}, n − 1)", f.u_idx[e]);
+        }
+        assert_eq!(f.u_idx[f.u_ptr[n] - 1], n - 1);
+    }
+
+    #[test]
+    fn trivial_singular_and_overflowing_inputs() {
+        // n = 0: empty factors.
+        let f = factor_triplets(0, &[], &[], 0.1, 0.0).unwrap();
+        assert_eq!(
+            (f.l_ptr.clone(), f.u_ptr.clone(), f.factor_nnz()),
+            (vec![0], vec![0], 0)
+        );
+        // n = 1.
+        let f = factor_triplets(1, &[(0, 0, -3.0)], &[0], 0.1, 0.0).unwrap();
+        assert_eq!(
+            (f.l_val.clone(), f.u_val.clone(), f.p.clone()),
+            (vec![1.0], vec![-3.0], vec![0])
+        );
+        assert_eq!(
+            factor_triplets(1, &[(0, 0, 0.0)], &[0], 0.1, 0.0).unwrap_err(),
+            Error::SingularMatrix
+        );
+        // An empty column: no candidate.
+        assert_eq!(
+            factor_triplets(2, &[(0, 0, 1.0), (1, 0, 1.0)], &[0, 1], 0.1, 0.0).unwrap_err(),
+            Error::SingularMatrix
+        );
+        // Rank one [[1, 2], [2, 4]]: step 1 leaves 2 − 0.5·4 = 0 exactly.
+        let rank1 = [(0, 0, 1.0), (0, 1, 2.0), (1, 0, 2.0), (1, 1, 4.0)];
+        assert_eq!(
+            factor_triplets(2, &rank1, &[0, 1], 0.1, 0.0).unwrap_err(),
+            Error::SingularMatrix
+        );
+        // Candidate at the tolerance (≤ tol is singular): [[1, 0], [0, 1e-12]], tol 1e-12.
+        let tiny = [(0, 0, 1.0), (1, 1, 1e-12)];
+        assert_eq!(
+            factor_triplets(2, &tiny, &[0, 1], 0.1, 1e-12).unwrap_err(),
+            Error::SingularMatrix
+        );
+        assert!(factor_triplets(2, &tiny, &[0, 1], 0.1, 0.9e-12).is_ok());
+        // pivot_tol 1e-300 keeps the 1e-300 diagonal, L(1, 0) = 1e300, and step 1 overflows:
+        // 1 − 1e300·1e10 = −inf. That is an error, not an infinite factor.
+        let blow_up = [(0, 0, 1e-300), (1, 0, 1.0), (0, 1, 1e10), (1, 1, 1.0)];
+        assert!(matches!(
+            factor_triplets(2, &blow_up, &[0, 1], 1e-300, 0.0),
+            Err(Error::NonFinite(_))
+        ));
     }
 }
