@@ -63,10 +63,60 @@ impl Lu {
 
     /// Solves A·x = b with the stored factors. Non-finite results give [`Error::NonFinite`].
     pub(crate) fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
+        #[cfg(test)]
+        {
+            let mut x = match self {
+                Self::Dense(f) => f.solve(b)?,
+                Self::Sparse(f) => f.solve(b)?,
+            };
+            roundoff::apply(&mut x);
+            Ok(x)
+        }
+        #[cfg(not(test))]
         match self {
             Self::Dense(f) => f.solve(b),
             Self::Sparse(f) => f.solve(b),
         }
+    }
+}
+
+/// Test hook (#359): perturbs every solution of [`Lu::solve`] by a few ulp, as a different but
+/// equally backward-stable factorisation would (another summation order, a fused multiply-add).
+/// Unit tests only; the product has no such state.
+#[cfg(test)]
+pub(crate) mod roundoff {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// (xorshift64 state, largest perturbation in units of ε·|x|); state 0 = off.
+        static STATE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    /// Runs `f` with every LU solution on this thread perturbed: each component x becomes
+    /// x·(1 + k·ε) with k uniform in −`ulps`..=`ulps`, drawn from a generator seeded with
+    /// `seed` (reproducible).
+    pub(crate) fn with<R>(seed: u64, ulps: u64, f: impl FnOnce() -> R) -> R {
+        STATE.with(|s| s.set((seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, ulps)));
+        let r = f();
+        STATE.with(|s| s.set((0, 0)));
+        r
+    }
+
+    pub(super) fn apply(x: &mut [f64]) {
+        STATE.with(|s| {
+            let (mut st, ulps) = s.get();
+            if st == 0 {
+                return;
+            }
+            for v in x.iter_mut() {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                let k = (st % (2 * ulps + 1)) as f64 - ulps as f64;
+                *v += k * f64::EPSILON * *v;
+            }
+            s.set((st, ulps));
+        });
     }
 }
 

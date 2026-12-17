@@ -6,7 +6,10 @@
 //! `abs_tol`). An [`ElementKind::Igbt`] is a diode (threshold V_CE0) that may only be on while
 //! its gate is high; a falling gate edge turns it off. A sign change inside a step is located by linear interpolation of the indicator
 //! (current or v_ak − V_F0) and the step is retaken to that instant (up to
-//! [`MAX_EVENT_REFINEMENTS`] times). Only an indicator that is already violated at the step
+//! [`MAX_EVENT_REFINEMENTS`] times); a crossing within max(1e-9·h, h_min) of the step end is
+//! taken at the step end (a retake would be shorter by less than h_min; two diodes that cross
+//! together differ by round-off, and the retakes alternated between them until the
+//! refinements ran out, #359). Only an indicator that is already violated at the step
 //! start is flipped there; a crossing within `max(1e-9·h, h_min, δ_res)` (or the time
 //! resolution) from its start while the indicator is still positive (a diode current of a few
 //! `abs_tol` that reverses steeply) is taken as one step of that minimum length with the state
@@ -34,6 +37,15 @@
 //! capacitor currents and inductor voltages (Vlach & Singhal ch. 13); a BE start step would
 //! instead leave its first-order secant derivative as an undamped trapezoidal alternation.
 //! (Stiff off-state loops are the exception, see below: they are not held but relaxed.)
+//! An off element turns on in the settling only when its forward voltage exceeds both
+//! `abs_tol` and r_off·4ε·max|i|: the off-state voltage is i·r_off, and a current that the
+//! consistent solve gives as zero carries about ε·max|i| of KCL round-off, which r_off turns
+//! into microvolts. With the bare `abs_tol` (1e-9 V), a diode pair turned off at its located
+//! current zero was turned on again by that round-off and its turn-off came a step late, on
+//! one side or the other of the event depending on the last bits of the LU (#359). The step
+//! loop keeps the bare `abs_tol` for the off-state indicator: an element that the settling
+//! leaves off below that round-off level shows as violated at the next step start, where the
+//! settling keeps it off again and a short step follows (the zero-flip path).
 //!
 //! **Ideal elements.** r_on = 0 is exact: the on-state is the branch equation v_a − v_b = V_F0
 //! (no 1/r_on conductance), so "r_on = 0 means ideal switch" needs no tiny substitute value.
@@ -186,6 +198,17 @@
 //! 4/3·|x(two h/2 steps) − x(one h step)| (Richardson extrapolation for order 2; Hairer,
 //! Nørsett & Wanner I, §II.4). A
 //! step is accepted when LTE ≤ `abs_tol + rel_tol·max|x|` (max over the run) for every state.
+//! For a transformer winding k, max|x| is at least the largest current of its transformer
+//! referred to its turns, max_l N_l·|i_l| / N_k: the windings share one core, and the step
+//! solve gives each winding current only relative to the ampere-turns of the transformer
+//! (the inductance matrix L_m·n·nᵀ + diag(L_σ) is nearly singular for L_m ≫ L_σ). A winding
+//! that starts a period without current (the idle secondary half of a push-pull) otherwise
+//! had a limit of abs_tol (1e-9 A) against a round-off of ~1e-6 A, and the error control
+//! shrank the first step after its rectifier turned on until [`Error::StepTooSmall`], or not,
+//! depending on the last bits of the LU (#359). The per-step bound of a winding current is
+//! therefore relative to the referred ampere-turns of its transformer, not to its own
+//! current: a small auxiliary winding current next to large load currents is integrated less
+//! accurately at the same rel_tol (about 10× in a 31 mA auxiliary next to 10 A, #362).
 //! With the trapezoidal rule this bounds the error per step, not the global error: with order 2
 //! the global error grows like C·rel_tol^(2/3) (C about 10 to 1000, depending on run length and
 //! oscillation), unless `dt_max` limits the step.
@@ -286,6 +309,10 @@ pub const MAX_SWITCHING_STEPS: usize = 20_000_000;
 
 /// Maximum number of retakes to locate one diode sign change inside a step.
 pub const MAX_EVENT_REFINEMENTS: usize = 6;
+
+/// Round-off of a current of the consistent solve in units of ε·max|i| (dimensionless): the
+/// KCL of a node sums a few currents, each rounded to ε relative.
+const OFF_CURRENT_ROUNDOFF: f64 = 4.0;
 
 /// Stiff off-state loops (module docs): an inductor or transformer winding whose current can
 /// only flow through off-state switches and diodes is integrated with backward Euler when the
@@ -1395,17 +1422,25 @@ impl Engine<'_> {
 
     /// The diode or IGBT whose state contradicts `sol` the most (the most negative on-state
     /// current, else the largest forward voltage of an off element whose gate allows it),
-    /// beyond the hysteresis `abs_tol`; `None` when all are consistent.
+    /// beyond the hysteresis `abs_tol` (a forward voltage also beyond the round-off
+    /// r_off·4ε·max|i| of its off-state current, module docs); `None` when all are consistent.
     fn violating(&self, t: f64, sol: &Sol, on: &[bool], diodes: &[usize]) -> Option<usize> {
         let (mut off_j, mut off_i) = (None, -self.abs_tol);
-        let (mut on_j, mut on_v) = (None, self.abs_tol);
+        let (mut on_j, mut on_v) = (None, 0.0);
+        // Round-off of the currents of the consistent solve (A): KCL sums them, each rounded
+        // to ε relative, so the off-state current of a diode is known to ε·max|i| at best.
+        let i_res =
+            OFF_CURRENT_ROUNDOFF * f64::EPSILON * sol.i.iter().fold(0.0_f64, |m, i| m.max(i.abs()));
         for &j in diodes {
             let v_f0 = self.forward_drop(j).unwrap_or(0.0);
             if on[j] && sol.i[j] < off_i {
                 (off_j, off_i) = (Some(j), sol.i[j]);
             }
             let over = self.ev(sol, j) - v_f0;
-            if !on[j] && over > on_v && self.gate_allows(t, j) {
+            // The forward voltage of an off element is i·r_off: below r_off·i_res it is the
+            // round-off of a current that is zero, not a forward bias.
+            let min_over = self.abs_tol.max(self.off_resistance(j) * i_res);
+            if !on[j] && over > min_over && over > on_v && self.gate_allows(t, j) {
                 (on_j, on_v) = (Some(j), over);
             }
         }
@@ -1548,6 +1583,14 @@ impl Engine<'_> {
             stiff[j] = g_cut > 0.0 && l * g_cut <= self.tau_stiff;
         }
         stiff
+    }
+
+    /// Off-state resistance r_off (Ω) of a diode or IGBT; 0 for other kinds.
+    fn off_resistance(&self, j: usize) -> f64 {
+        match self.c.elements[j].kind {
+            ElementKind::Diode { r_off, .. } | ElementKind::Igbt { r_off, .. } => r_off,
+            _ => 0.0,
+        }
     }
 
     /// Forward drop (V) of a sign-switched element: `v_f0` of a diode, `v_ce0` of an IGBT;
@@ -2091,6 +2134,15 @@ impl Circuit {
         };
         restart(&sol, &x, &mut hist, &mut seg, &mut d0);
         let mut scale: Vec<f64> = x.iter().map(|v| v.abs()).collect();
+        // Transformer windings: (group, |n_k|) per state, for the error scale of coupled
+        // currents (module docs, "Step control").
+        let winding_ref: Vec<Option<(usize, f64)>> = state_elements
+            .iter()
+            .map(|&j| eng.mag.winding_of[j].map(|(g, w)| (g, eng.mag.groups[g].n[w].abs())))
+            .collect();
+        // Largest current referred to winding 1, max_l N_l·|i_l|/N_1, per transformer (A;
+        // scratch, recomputed per step).
+        let mut group_scale = vec![0.0_f64; eng.mag.groups.len()];
 
         // Factors of the recent step lengths and switch states, also the step-doubling half
         // steps (module docs, "Factor reuse").
@@ -2236,14 +2288,24 @@ impl Circuit {
                 (new, x1, y1, lte, 2.0)
             };
 
-            // Error ratio against the limit abs_tol + rel_tol·max|x|.
+            // Error ratio against the limit abs_tol + rel_tol·max|x|; a winding current is
+            // scaled with the largest current of its transformer, referred to its turns.
+            group_scale.iter_mut().for_each(|v| *v = 0.0);
+            for (k, w) in winding_ref.iter().enumerate() {
+                if let Some((g, n)) = *w {
+                    group_scale[g] = group_scale[g].max(n * scale[k].max(x1[k].abs()));
+                }
+            }
             let mut r: f64 = 0.0;
             for k in 0..ns {
                 if stiff[state_elements[k]] {
                     // Quasi-static (backward Euler, module docs): no error control.
                     continue;
                 }
-                let sc = scale[k].max(x1[k].abs());
+                let mut sc = scale[k].max(x1[k].abs());
+                if let Some((g, n)) = winding_ref[k] {
+                    sc = sc.max(group_scale[g] / n);
+                }
                 r = r.max(lte[k] / (opts.abs_tol + opts.rel_tol * sc));
             }
             let fac = if r > 0.0 {
@@ -2375,8 +2437,15 @@ impl Circuit {
                     // minimum length: change the state at the end of this step.
                     flips.push(j);
                     resolved_in_step = true;
-                } else if refinements < MAX_EVENT_REFINEMENTS && !(at_pending && frac > 1.0 - 1e-9)
-                {
+                } else if (1.0 - frac) * ht <= (1e-9 * ht).max(opts.h_min) {
+                    // Crossing within 1e-9 of the step or h_min before the step end: the
+                    // located instant is reached, change the state at the end of this step. A
+                    // retake would be shorter by less than h_min; near a crossing of two
+                    // diodes at once, whose indicators differ by round-off, the retakes would
+                    // alternate between them until the refinements run out (a late event).
+                    flips.push(j);
+                    resolved_in_step = true;
+                } else if refinements < MAX_EVENT_REFINEMENTS {
                     res.steps_rejected += 1;
                     pending = Some((t + frac * ht, refinements + 1));
                     continue;

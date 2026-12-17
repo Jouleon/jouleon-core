@@ -68,6 +68,8 @@ pub mod coupled;
 pub mod electro_thermal;
 pub mod losses;
 pub(crate) mod lu;
+#[cfg(test)]
+mod roundoff_tests;
 mod shooting;
 pub mod signal_expr;
 pub(crate) mod sparse;

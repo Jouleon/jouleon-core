@@ -480,12 +480,12 @@ fn choose_pivot(
 /// to its floating-point operations plus the number of entries of A(:, q[k]).
 ///
 /// Rounding: the seeds are taken in ascending row order and the edges in storage order, and
-/// each update is one fused multiply-add, so the summation order, and with it the result
-/// bits, is fixed. Any other topological order gives the same factors in exact arithmetic
-/// but different last bits, and the adaptive transient's event location and step control
-/// react to those bits in stiff switched circuits (the push-pull tests in
-/// `tests/flyback_push_pull.rs` and the CLLC test in `tests/circuit_event_resolution.rs`
-/// pass or fail with the order); change this loop only together with those tests.
+/// each update is a plain multiply and subtract, so the summation order, and with it the
+/// result bits, is fixed on every platform. Any other topological order gives the same factors
+/// in exact arithmetic but different last bits. The adaptive transient does not depend on
+/// those bits beyond its tolerances (#359): `circuit::roundoff_tests` perturbs every LU
+/// solution by a few ulp and checks the push-pull and CLLC runs that once passed or failed
+/// with the summation order.
 ///
 /// Output: factors with `p[k]` the row of A that is pivot row k; L column k stores its unit
 /// diagonal first, U column k its diagonal last; all indices are pivot steps. Every entry of
@@ -530,10 +530,9 @@ fn gilbert_peierls(
 
         // 2. Values: x = A(:, q[k]), then forward substitution in topological order. When a
         //    pivot row is reached, no column still to be applied can change it, so x_r is
-        //    final and becomes U(s, k). Each update x_i − L(i, s)·x_r is one fused
-        //    multiply-add (IEEE 754-2008 fusedMultiplyAdd: one rounding instead of two; Rust
-        //    computes `mul_add` fused on every target, so the bits do not depend on the
-        //    platform).
+        //    final and becomes U(s, k). Each update is x_i − L(i, s)·x_r with two roundings
+        //    (Rust never contracts it to a fused multiply-add, so the bits do not depend on the
+        //    platform; `mul_add` would be a library call on baseline x86_64 and wasm32).
         for e in entries {
             x[a.row_idx[e]] = a.vals[e];
         }
@@ -548,7 +547,7 @@ fn gilbert_peierls(
             }
             for e in l_ptr[s] + 1..l_ptr[s + 1] {
                 let i = l_idx[e];
-                x[i] = (-l_val[e]).mul_add(x_r, x[i]);
+                x[i] -= l_val[e] * x_r;
             }
         }
 
