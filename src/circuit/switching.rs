@@ -42,7 +42,10 @@
 //! consistent solve gives as zero carries about ε·max|i| of KCL round-off, which r_off turns
 //! into microvolts. With the bare `abs_tol` (1e-9 V), a diode pair turned off at its located
 //! current zero was turned on again by that round-off and its turn-off came a step late, on
-//! one side or the other of the event depending on the last bits of the LU (#359).
+//! one side or the other of the event depending on the last bits of the LU (#359). The step
+//! loop keeps the bare `abs_tol` for the off-state indicator: an element that the settling
+//! leaves off below that round-off level shows as violated at the next step start, where the
+//! settling keeps it off again and a short step follows (the zero-flip path).
 //!
 //! **Ideal elements.** r_on = 0 is exact: the on-state is the branch equation v_a − v_b = V_F0
 //! (no 1/r_on conductance), so "r_on = 0 means ideal switch" needs no tiny substitute value.
@@ -202,7 +205,10 @@
 //! that starts a period without current (the idle secondary half of a push-pull) otherwise
 //! had a limit of abs_tol (1e-9 A) against a round-off of ~1e-6 A, and the error control
 //! shrank the first step after its rectifier turned on until [`Error::StepTooSmall`], or not,
-//! depending on the last bits of the LU (#359).
+//! depending on the last bits of the LU (#359). The per-step bound of a winding current is
+//! therefore relative to the referred ampere-turns of its transformer, not to its own
+//! current: a small auxiliary winding current next to large load currents is integrated less
+//! accurately at the same rel_tol (about 10× in a 31 mA auxiliary next to 10 A, #362).
 //! With the trapezoidal rule this bounds the error per step, not the global error: with order 2
 //! the global error grows like C·rel_tol^(2/3) (C about 10 to 1000, depending on run length and
 //! oscillation), unless `dt_max` limits the step.
