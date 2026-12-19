@@ -1,17 +1,18 @@
 [package]
 name = "jouleon-core"
 description = "Jouleon core: network solver, loss models and electro-thermal coupling (no I/O)"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
+version = "3.0.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/jouleon/jouleon-core"
+homepage = "https://github.com/jouleon/jouleon"
+rust-version = "1.95"
 readme = "README.md"
 keywords = ["power-electronics", "electro-thermal", "simulation", "mna", "losses"]
 categories = ["science", "simulation"]
 
 [dependencies]
-serde = { workspace = true }
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 # Property tests (P1-VER-03). MIT OR Apache-2.0. Default features (fork, timeout) are off
