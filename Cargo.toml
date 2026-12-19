@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+readme = "README.md"
+keywords = ["power-electronics", "electro-thermal", "simulation", "mna", "losses"]
+categories = ["science", "simulation"]
 
 [dependencies]
 serde = { workspace = true }
