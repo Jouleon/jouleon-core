@@ -21,8 +21,13 @@
 //! Inverse problems: the turns for a target L are `N = √(L·R)` (rounded up, so the integer
 //! winding reaches at least the target), the gap for a target L with given turns solves
 //! `R_core(l_g) + R_gap(l_g) = N²/L`; without fringing this is linear in l_g,
-//! `l_g = (N²/L − l_e/(μ0·μ_r·A_e)) · μ0·A_e / (1 − 1/μ_r)`, with fringing l_g/F(l_g) is
-//! strictly increasing (d(l_g/F)/dl_g = (1 + l_g/√A_e)/F² > 0), so bisection finds the root.
+//! `l_g = (N²/L − l_e/(μ0·μ_r·A_e)) · μ0·A_e / (1 − 1/μ_r)`. With fringing,
+//! dR/dl_g = [(1 + l_g/√A_e)/F² − 1/μ_r]/(μ0·A_e): l_g/F(l_g) rises, the core path shrinks.
+//! R rises with l_g while (1 + l_g/√A_e)/F² > 1/μ_r, which holds for ferrite and powder cores
+//! at practical gaps; bisection then finds the root. For a low μ_r with a very long window
+//! (large F) L(l_g) can stop falling; the bisection still ends, and when L at the largest gap
+//! is above the target it returns an error, but in that corner the reluctance model with
+//! McLyman's F is outside its range anyway.
 //!
 //! # Inductance factor
 //!

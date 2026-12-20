@@ -12,7 +12,8 @@
 //! ```
 //!
 //! Valid for d ≪ √A: the fringing field at the plate edges is neglected (the relative error is
-//! of the order d/√A).
+//! of the order d/√A). This range is not checked (see the conductor module, "Validity ranges
+//! are not enforced").
 //!
 //! # DC-bias derating of class-2 ceramics
 //!

@@ -56,8 +56,17 @@
 //! ```
 //!
 //! L' does not depend on ε_r (Z_0·√ε_e is the impedance of the same strip in air). Valid for a
-//! thin strip (thickness ≪ W), a wide ground plane and frequencies where the line is quasi-TEM;
-//! the fits are accurate to about 1 % (Hammerstad 1975) for 0.05 ≤ W/h ≤ 20.
+//! thin strip (thickness ≪ W), a wide ground plane and frequencies where the line is quasi-TEM,
+//! for about 0.05 ≤ W/h ≤ 20. Pozar's ε_e drops Hammerstad's term 0.04·(1 − W/h)² for
+//! W/h < 1, so for narrow strips ε_e and C' can be up to about 2 % low (W/h = 0.05) and Z_0
+//! about 1 % high; L' is unaffected. The two Z_0 branches differ by 0.5 % at W/h = 1.
+//!
+//! # Validity ranges are not enforced
+//!
+//! The functions here reject only geometry that is impossible (non-positive sizes, wires that
+//! overlap, a shield inside the conductor); a geometry outside the stated validity range
+//! (e.g. a wire shorter than 10 radii, W/h outside 0.05–20, a plate gap not small against
+//! √A) still returns the formula's value. The caller checks the range where it matters.
 
 use std::f64::consts::PI;
 

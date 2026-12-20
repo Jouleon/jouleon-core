@@ -205,6 +205,40 @@ fn rolloff_inductance_closed_form() {
     assert!(rn.b < 0.0 && rn.h < 0.0);
 }
 
+/// Current dependence with gap and fringing: pick the core field H, compute the current from
+/// Ampère's law with the gap by hand, i = (H·(l_e − l_g) + B(H)·l_g/(μ0·F))/N, and check that
+/// the solver returns H; L_Δ against a central difference of the flux linkage N·A_e·B(i).
+#[test]
+fn rolloff_inductance_with_gap_and_fringing() {
+    let p = MagneticPath {
+        a_e: 100e-6,
+        l_e: 0.1,
+        mu_r: 2000.0,
+        l_g: 1e-3,
+        fringing_window: Some(20e-3),
+    };
+    let bias = PermeabilityBias::Rolloff {
+        h_half: 300.0,
+        exponent: 2.0,
+    };
+    // McLyman: F = 1 + (1e-3/0.01)·ln(40e-3/1e-3) = 1 + 0.1·ln 40.
+    let f = 1.0 + 0.1 * 40.0_f64.ln();
+    for h in [50.0, 300.0, 1500.0] {
+        let b = MU_0 * 2000.0 * 300.0 * (h / 300.0_f64).atan();
+        let i = (h * 0.099 + b * 1e-3 / (MU_0 * f)) / 30.0;
+        let r = p.inductance_at_current(30, &bias, i).unwrap();
+        assert_close(r.h, h, 1e-9, 0.0);
+        assert_close(r.b, b, 1e-9, 0.0);
+        assert_close(r.l_secant, 30.0 * 100e-6 * b / i, 1e-9, 0.0);
+        let mu = MU_0 * 2000.0 / (1.0 + (h / 300.0).powi(2));
+        let l_inc = 900.0 * 100e-6 * mu / (0.099 + 1e-3 * mu / (MU_0 * f));
+        assert_close(r.l_incremental, l_inc, 1e-9, 0.0);
+        let di = 1e-4 * i;
+        let psi = |x: f64| 30.0 * 100e-6 * p.inductance_at_current(30, &bias, x).unwrap().b;
+        assert_close((psi(i + di) - psi(i - di)) / (2.0 * di), l_inc, 1e-6, 0.0);
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Part 3: converter topologies
 // ---------------------------------------------------------------------------------------
@@ -221,11 +255,22 @@ fn buck_output_capacitance() {
     };
     assert_close(op.output_capacitance(0.01).unwrap(), 250e-6, 1e-12, 0.0);
     assert_close(op.output_voltage_ripple(250e-6).unwrap(), 0.01, 1e-12, 0.0);
-    let flat = BuckOperatingPoint {
-        i_ripple: 0.0,
-        ..op
-    };
-    assert!(flat.output_capacitance(0.01).is_err());
+    // No ripple: no capacitor current, an error for any operating point (not a round-off
+    // capacitance of 1e-18 F).
+    for (v_in, v_out, i_out, f_sw) in [
+        (78.81, 54.11, 27.84, 192.46e3),
+        (48.0, 12.0, 20.0, 200e3),
+        (13.7, 3.3, 0.37, 1.13e6),
+    ] {
+        let flat = BuckOperatingPoint {
+            v_in,
+            v_out,
+            i_out,
+            i_ripple: 0.0,
+            f_sw,
+        };
+        assert!(flat.output_capacitance(0.01).is_err());
+    }
 }
 
 /// Buck from an inductance input: a given L wins over the core model; the core model alone
@@ -402,6 +447,18 @@ fn full_bridge_output_filter_with_leakage() {
     assert_close(with.output_capacitance(0.05).unwrap(), dq / 0.05, 1e-6, 0.0);
     // L_o too small for CCM at this load.
     assert!(op.with_output_inductance(1e-7).is_err());
+    // Large leakage (ΔD = 4·L_lk·f·I/(n·V_in) = 0.12): the model has no solution at
+    // ΔI = 2·I_out, but a normal L_o still maps to its ripple.
+    let big = FullBridgeOperatingPoint { l_lk: 60e-6, ..op };
+    for l_o in [1e-6, 10e-6, 1e-3] {
+        let w = big
+            .with_output_inductance(l_o)
+            .unwrap()
+            .waveforms()
+            .unwrap();
+        assert_close(w.l_out.unwrap(), l_o, 1e-9, 0.0);
+    }
+    assert!(big.with_output_inductance(1e-8).is_err());
 }
 
 fn flyback(i_out: f64, l_m: f64, l_lk: f64) -> FlybackOperatingPoint {
@@ -445,6 +502,13 @@ fn flyback_magnetizing_inductance_from_ripple_and_boundary() {
 fn flyback_with_leakage_inverse_and_boundary() {
     let op = flyback(4.0, 1.0, 2e-6);
     let l_m = op.magnetizing_inductance_for_ripple(1.0).unwrap();
+    // By hand: S = (48·24·1e-5 + 48·2e-6)/72 = 161.333 µH, L_m = S − 2 µH = 159.333 µH.
+    assert_close(
+        l_m,
+        (48.0 * 24.0 * 1e-5 + 48.0 * 2e-6) / 72.0 - 2e-6,
+        1e-12,
+        0.0,
+    );
     let w = flyback(4.0, l_m, 2e-6).waveforms().unwrap();
     assert_eq!(w.mode, FlybackMode::Continuous);
     assert_close(w.i_peak - w.i_valley, 1.0, 1e-9, 0.0);
@@ -461,6 +525,13 @@ fn flyback_with_leakage_inverse_and_boundary() {
         .critical_magnetizing_inductance()
         .unwrap();
     assert!((crit / l_0 - 1.0).abs() < 0.2, "{crit} vs {l_0}");
+    // Large leakage with a low clamp: below the CCM range the model has no solution (negative
+    // discriminant), so there is no DCM side and no boundary; an error, not that edge.
+    let edge = FlybackOperatingPoint {
+        v_clamp: 30.0,
+        ..flyback(1.0, 1.0, 10e-6)
+    };
+    assert!(edge.critical_magnetizing_inductance().is_err());
 }
 
 /// Flyback output capacitance: CCM without leakage, n·I_min = 5 A ≥ I_out = 4 A, so

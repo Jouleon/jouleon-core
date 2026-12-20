@@ -13,7 +13,7 @@ use crate::{Error, Result};
 /// Peak-to-peak charge ΔQ in C (≥ 0) over one period of the current given by the corner
 /// `points` (t in s, i in A): t non-decreasing from the first to the last point, which spans
 /// one period (last t − first t > 0), linear between the points; two points at the same t
-/// form a jump.
+/// form a jump. A swing within the round-off of the mean (16·ε·max|i|·period) is returned as 0.
 pub(crate) fn charge_swing(points: &[(f64, f64)]) -> Result<f64> {
     let bad = |m: &str| Err(Error::InvalidParameter(format!("ripple waveform: {m}")));
     if points.len() < 2 {
@@ -53,8 +53,11 @@ pub(crate) fn charge_swing(points: &[(f64, f64)]) -> Result<f64> {
         q_max = q_max.max(q);
     }
     let dq = q_max - q_min;
+    // A flat current leaves only the round-off of the mean (a few ulp of max|i|·period).
+    let i_max = points.iter().fold(0.0_f64, |m, p| m.max(p.1.abs()));
+    let round_off = 16.0 * f64::EPSILON * i_max * period;
     if dq.is_finite() {
-        Ok(dq)
+        Ok(if dq <= round_off { 0.0 } else { dq })
     } else {
         Err(Error::NonFinite("ripple charge (C)".into()))
     }
@@ -97,6 +100,18 @@ mod tests {
         // supplies 2.5 A for 0.75 s: ΔQ = 1.875 C.
         let dq = charge_swing(&[(0.0, 10.0), (0.25, 10.0), (0.25, 0.0), (1.0, 0.0)]).unwrap();
         assert!((dq - 1.875).abs() < 1e-15, "{dq}");
+    }
+
+    #[test]
+    fn flat_current_has_no_swing() {
+        // Values whose mean area/period is not exact in binary.
+        for i in [27.84, 0.1, 1e3 / 3.0, 54.11] {
+            let t = 1.0 / 192.46e3;
+            assert_eq!(
+                charge_swing(&[(0.0, i), (0.3 * t, i), (t, i)]).unwrap(),
+                0.0
+            );
+        }
     }
 
     #[test]

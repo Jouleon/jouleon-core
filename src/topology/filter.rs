@@ -303,7 +303,8 @@ impl FullBridgeOperatingPoint {
     ///
     /// [`Error::InvalidParameter`] for an invalid inductance or operating point, for I_out = 0
     /// (only ΔI = 0, an infinite L_o, keeps CCM) or when L_o is so small that the inductor
-    /// would enter DCM (ΔI > 2·I_out).
+    /// would enter DCM (ΔI > 2·I_out) or the duty-cycle loss of the leakage leaves no
+    /// operating point.
     pub fn with_output_inductance(&self, l_o: f64) -> Result<Self> {
         crate::passives::check_positive("output inductance L_o (H)", l_o)?;
         let base = Self {
@@ -333,27 +334,36 @@ impl FullBridgeOperatingPoint {
             op.validate()?;
             return Ok(op);
         }
+        // L_o(ΔI) falls strictly with ΔI where the model has a solution; above some ΔI (large
+        // L_lk) the duty-cycle loss leaves none. The predicate "solvable and L_o(ΔI) > target"
+        // is true below the root and false above it, so bisection on (0, 2·I_out] finds the
+        // root, and the check at the end rejects a target outside the solvable range.
         let di_max = 2.0 * base.i_out;
-        if l_of(di_max)? > l_o {
-            return Err(Error::InvalidParameter(format!(
-                "full-bridge: L_o = {l_o} H gives a ripple above 2·I_out = {di_max} A (DCM, not \
-                 modelled)"
-            )));
-        }
-        // L_o(ΔI) falls strictly with ΔI: bisection on (0, ΔI_max].
+        let below_root = |di: f64| matches!(l_of(di), Ok(l) if l > l_o);
         let (mut lo, mut hi) = (0.0, di_max);
         for _ in 0..MAX_BISECTIONS {
             let mid = 0.5 * (lo + hi);
             if mid <= lo || mid >= hi {
                 break;
             }
-            if l_of(mid)? > l_o {
+            if below_root(mid) {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        let op = with(0.5 * (lo + hi));
+        let di = 0.5 * (lo + hi);
+        match l_of(di) {
+            Ok(l) if (l - l_o).abs() <= 1e-9 * l_o => {}
+            _ => {
+                return Err(Error::InvalidParameter(format!(
+                    "full-bridge: L_o = {l_o} H is too small: the model has no CCM operating \
+                     point with it (ΔI would exceed 2·I_out = {di_max} A or the largest ripple \
+                     the duty-cycle loss allows)"
+                )))
+            }
+        }
+        let op = with(di);
         op.validate()?;
         Ok(op)
     }
@@ -443,8 +453,9 @@ impl FlybackOperatingPoint {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidParameter`] for invalid fields or I_out = 0 (no boundary: DCM for every
-    /// L_m); [`Error::NoConvergence`] when no bracket is found.
+    /// [`Error::InvalidParameter`] for invalid fields, I_out = 0 (no boundary: DCM for every
+    /// L_m), or when the exact model has no solution next to its CCM range (large leakage,
+    /// low clamp), so that no DCM operating point borders it.
     pub fn critical_magnetizing_inductance(&self) -> Result<f64> {
         let probe = Self { l_m: 1.0, ..*self };
         probe.validate()?;
@@ -460,42 +471,57 @@ impl FlybackOperatingPoint {
         if self.l_lk == 0.0 {
             return Ok(l_0);
         }
-        // CCM at L_m: the mode of the exact model; an operating point the model rejects at a
-        // small L_m (the reset diverts all the energy) counts as DCM.
-        let ccm = |l_m: f64| {
+        // Mode of the exact model at L_m: Some(true) CCM, Some(false) DCM, None no solution
+        // (e.g. a negative discriminant of the CCM charge balance with a large leakage and a
+        // low clamp). A boundary needs DCM just below and CCM just above.
+        let mode = |l_m: f64| {
             Self { l_m, ..*self }
                 .waveforms()
+                .ok()
                 .map(|w| w.mode == FlybackMode::Continuous)
-                .unwrap_or(false)
         };
-        let (mut lo, mut hi) = (l_0, l_0);
+        let no_boundary = |why: &str| {
+            Error::InvalidParameter(format!(
+                "flyback: no CCM/DCM boundary inside the model's range ({why})"
+            ))
+        };
+        let mut hi = l_0;
         let mut found = false;
         for _ in 0..MAX_BISECTIONS {
-            if !ccm(hi) {
-                lo = hi;
-                hi *= 2.0;
-            } else if ccm(lo) {
-                hi = lo;
-                lo *= 0.5;
-            } else {
+            if mode(hi) == Some(true) {
                 found = true;
                 break;
             }
+            hi *= 2.0;
         }
         if !found {
-            return Err(Error::NoConvergence {
-                iterations: MAX_BISECTIONS,
-            });
+            return Err(no_boundary("no CCM operating point for any L_m"));
+        }
+        let mut lo = hi;
+        found = false;
+        for _ in 0..MAX_BISECTIONS {
+            lo *= 0.5;
+            match mode(lo) {
+                Some(true) => hi = lo,
+                Some(false) => {
+                    found = true;
+                    break;
+                }
+                None => return Err(no_boundary("below the CCM range the model has no solution")),
+            }
+        }
+        if !found {
+            return Err(no_boundary("CCM down to the smallest L_m tried"));
         }
         for _ in 0..MAX_BISECTIONS {
             let mid = 0.5 * (lo + hi);
             if mid <= lo || mid >= hi {
                 break;
             }
-            if ccm(mid) {
-                hi = mid;
-            } else {
-                lo = mid;
+            match mode(mid) {
+                Some(true) => hi = mid,
+                Some(false) => lo = mid,
+                None => return Err(no_boundary("the model has no solution between DCM and CCM")),
             }
         }
         Ok(0.5 * (lo + hi))
