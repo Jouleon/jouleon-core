@@ -82,11 +82,12 @@ use super::magnetics::{
     CurrentSpectrum, SteinmetzParams, WindingResistance, MU_0,
 };
 use super::magnetics_design::{
-    fringing_factor, mclyman_surface_coefficient, AirGap, Conductor, CoreGeometry, DesignMaterial,
-    DesignWarning, DESIGN_HARMONICS, MCLYMAN_DELTA_T_MAX, MCLYMAN_EXPONENT,
+    mclyman_surface_coefficient, AirGap, Conductor, CoreGeometry, DesignMaterial, DesignWarning,
+    DESIGN_HARMONICS, MCLYMAN_DELTA_T_MAX, MCLYMAN_EXPONENT,
 };
 use super::validity::{saturation_warning, LossWarning, SteinmetzFitRange};
 use super::waveform::periodic_current_spectrum;
+use crate::passives::{magnetizing_inductance, MagneticPath};
 use crate::{Error, Result};
 
 /// Temperature above which the fixed point is reported as thermal runaway, in °C.
@@ -545,20 +546,23 @@ impl TransformerDesign {
         finite("leakage inductance (H)", MU_0 / self.core.h_w * sum)
     }
 
+    /// Magnetising inductance seen from winding 0 in H (linear reluctance model,
+    /// [`crate::passives::magnetizing_inductance`] of the core, material μ_r and gap) without
+    /// evaluating the rest of the design.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid design ([`Self::validate`]);
+    /// [`Error::NonFinite`] on overflow.
+    pub fn magnetizing_inductance(&self) -> Result<f64> {
+        self.validate()?;
+        self.l_m()
+    }
+
     /// Magnetising inductance seen from winding 0 in H (linear reluctance model).
     fn l_m(&self) -> Result<f64> {
-        let (c, g) = (&self.core, &self.gap);
-        let r_core = (c.l_e - g.l_g) / (MU_0 * self.material.mu_r * c.a_e);
-        let f = if g.l_g > 0.0 && g.fringing {
-            fringing_factor(g.l_g, c.a_e, c.h_w)?
-        } else {
-            1.0
-        };
-        let r_gap = g.l_g / (MU_0 * f * c.a_e);
-        finite(
-            "magnetising inductance (H)",
-            f64::from(self.windings[0].turns).powi(2) / (r_core + r_gap),
-        )
+        let path = MagneticPath::from_core(&self.core, self.material.mu_r, &self.gap);
+        magnetizing_inductance(&path, self.windings[0].turns)
     }
 
     /// Evaluates the design at ambient `t_ambient` in °C (module documentation); `fit_range`

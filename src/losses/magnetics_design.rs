@@ -1544,21 +1544,7 @@ impl FluxCurve<'_> {
         let l_core = d.core.l_e - d.gap.l_g;
         let gap = d.gap.l_g / (MU_0 * self.fringing);
         let nis = f64::from(d.winding.turns) * i.abs();
-        let mmf = |h: f64| h * l_core + bias.b(mu_r, h) * gap;
-        // mmf is strictly increasing in h ≥ 0 and mmf(h) ≥ h·l_core, so h ∈ [0, NI/l_core].
-        let (mut lo, mut hi) = (0.0, nis / l_core);
-        for _ in 0..200 {
-            let mid = 0.5 * (lo + hi);
-            if mid <= lo || mid >= hi {
-                break;
-            }
-            if mmf(mid) > nis {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        let h = 0.5 * (lo + hi) * i.signum();
+        let h = core_field_strength(bias, mu_r, l_core, gap, nis) * i.signum();
         Ok((
             finite("flux density (T)", bias.b(mu_r, h))?,
             finite("core field strength (A/m)", h)?,
@@ -1587,6 +1573,34 @@ impl FluxCurve<'_> {
         let dh_di = n / (l_core + d.gap.l_g * mu / (MU_0 * self.fringing));
         Ok(self.n_ae() * mu * dh_di)
     }
+}
+
+/// Core field strength H ≥ 0 in A/m of a gapped core with roll-off at the magnetomotive force
+/// `nis` = N·|i| ≥ 0 in A: the root of `N·|i| = H·l_core + B(H)·gap` (module documentation,
+/// "Permeability roll-off") by bisection, with the core path `l_core` = l_e − l_g in m (> 0)
+/// and `gap` = l_g/(μ0·F) in m²/H (B·gap is the gap's share of the ampere turns).
+pub(crate) fn core_field_strength(
+    bias: &PermeabilityBias,
+    mu_r: f64,
+    l_core: f64,
+    gap: f64,
+    nis: f64,
+) -> f64 {
+    let mmf = |h: f64| h * l_core + bias.b(mu_r, h) * gap;
+    // mmf is strictly increasing in h ≥ 0 and mmf(h) ≥ h·l_core, so h ∈ [0, NI/l_core].
+    let (mut lo, mut hi) = (0.0, nis / l_core);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        if mmf(mid) > nis {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    0.5 * (lo + hi)
 }
 
 /// Thermal runaway of the McLyman fixed point: temperature `t` in °C and total loss `p` in W of
