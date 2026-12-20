@@ -21,6 +21,9 @@
 //!   Nelder–Mead, integer enumeration) over caller-supplied objective closures.
 //! - [`measurement`]: measurement-chain blocks (sensor with pole, noise and clamping; converter
 //!   with sinc filter, decimation and quantisation): what a controller sees of a signal.
+//! - [`passives`]: inductances and capacitances from model parameters (core and gap, A_L,
+//!   plate and multilayer capacitors, DC-bias derating, ESR, conductor parasitics, resonant
+//!   tanks), either given or computed ([`passives::InductanceInput`]).
 //! - [`coupling`]: electro-thermal fixed-point iteration (losses ↔ junction temperature),
 //!   for one device or several devices in one thermal network.
 //!
@@ -33,6 +36,7 @@ pub mod measurement;
 pub mod mission;
 pub mod network;
 pub mod optimize;
+pub mod passives;
 pub mod thermal;
 pub mod topology;
 

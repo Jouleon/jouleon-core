@@ -3,7 +3,9 @@
 //! Each topology lives in its own submodule (e.g. [`buck`], [`half_bridge`]); its public types
 //! are re-exported here so callers use `jouleon_core::topology::<Type>` independent of the file
 //! layout.
-//! New topologies are added as sibling files and re-exported the same way.
+//! New topologies are added as sibling files and re-exported the same way. [`filter`] adds the
+//! output capacitance, output inductance and flyback magnetizing inductance from ripple targets
+//! to the operating points.
 //!
 //! All topologies of v2.3.0 are implemented ([`boost`]: V23-CORE-02, [`dab`] with single
 //! phase shift: V23-CORE-03, [`full_bridge`]: V23-CORE-04, [`flyback`] and [`push_pull`]:
@@ -21,6 +23,7 @@ pub mod buck;
 pub mod cllc;
 pub mod commutation;
 pub mod dab;
+pub mod filter;
 pub mod flyback;
 pub mod full_bridge;
 pub mod half_bridge;
