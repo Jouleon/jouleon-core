@@ -160,6 +160,181 @@ fn constant_duty_reproduces_the_open_loop_run() {
     }
 }
 
+/// A sampling instant closer to a switching edge than the time resolution does not swallow the
+/// edge: with an untouched duty the leg switches as often as the open-loop run and ends at the
+/// same current. The cases put the sample just before and just after an edge, and on it up to
+/// rounding (t_offset = phase + duty). Tolerance: a moved edge changes i by V·Δt/L, at
+/// Δt = 1e-7·T that is 1e-6 A per edge.
+#[test]
+fn a_sample_next_to_an_edge_does_not_swallow_it() {
+    let (f, t) = (100e3, 1e-5);
+    let cases = [
+        (0.0, 0.25, 0.25 - 5e-8),
+        (0.0, 0.25, 0.25 + 5e-8),
+        (0.0, 0.25, 0.25 - 2e-7),
+        (0.2, 0.3, 0.5),
+        (0.37, 0.45, 0.82),
+        (0.1, 0.2, 0.3),
+        (0.3, 0.3, 0.6),
+        (0.15, 0.6, 0.75),
+        (0.7, 0.1, 0.8),
+    ];
+    for (phase, duty, offset) in cases {
+        let pwm = Pwm {
+            phase,
+            ..Pwm::new(f, duty)
+        };
+        let c = leg(48.0, 48.0 * duty, 47e-6, &pwm);
+        let opts = SwitchingOptions::new(50.5 * t, t / 20.0);
+        let open = c.switching_transient(&opts, None).unwrap();
+        let mut l = current_loop(t, t);
+        l.t_offset = offset * t;
+        let mut ctl = |_: &ControlSample, _: &mut [f64]| -> Result<()> { Ok(()) };
+        let r = c
+            .switching_transient_controlled(&opts, None, &l, &mut ctl, &mut go)
+            .unwrap()
+            .waveforms;
+        let what = format!("phase {phase}, duty {duty}, offset {offset}");
+        assert_eq!(r.events.len(), open.events.len(), "{what}");
+        for (a, b) in r.final_state.iter().zip(&open.final_state) {
+            assert!((a - b).abs() < 1e-4, "{what}: {a} A, open loop {b} A");
+        }
+    }
+}
+
+/// The same for a gate the loop does not control: S3 (duty 0.4) turns off at 0.4 T of every
+/// period although a sample of the loop of S1 lies 5e-10·T before that edge.
+#[test]
+fn a_sample_next_to_an_edge_of_another_gate_does_not_swallow_it() {
+    let (f, t) = (100e3, 1e-5);
+    let mut c = Circuit::new();
+    let (a, b, d) = (c.add_node("a"), c.add_node("b"), c.add_node("d"));
+    c.voltage_source("V", a, G, Waveform::Dc { value: 10.0 })
+        .inductor("L", a, G, 1e-3, 0.0)
+        .switch("S1", a, b, 0.0, R_OFF, Pwm::new(f, 0.7))
+        .resistor("R1", b, G, 10.0)
+        .switch("S3", a, d, 0.0, R_OFF, Pwm::new(f, 0.4))
+        .resistor("R3", d, G, 10.0);
+    let mut l = ControlLoop::new(t);
+    l.t_offset = (0.4 - 5e-10) * t;
+    l.outputs = vec![DutyOutput {
+        gates: vec!["S1".into()],
+        initial: None,
+    }];
+    let mut ctl = |_: &ControlSample, _: &mut [f64]| -> Result<()> { Ok(()) };
+    let r = c
+        .switching_transient_controlled(
+            &SwitchingOptions::new(3.5 * t, t / 10.0),
+            None,
+            &l,
+            &mut ctl,
+            &mut go,
+        )
+        .unwrap()
+        .waveforms;
+    let s3 = c.elements.iter().position(|e| e.name == "S3").unwrap();
+    let off: Vec<f64> = r
+        .events
+        .iter()
+        .filter(|e| e.element == s3 && !e.on)
+        .map(|e| e.t / t)
+        .collect();
+    assert_eq!(off.len(), 4, "{off:?}");
+    for (k, e) in off.iter().enumerate() {
+        assert_close(*e, k as f64 + 0.4, 0.0, 1e-7);
+    }
+}
+
+/// Voltage control of a buck converter, a second-order plant: PI controller, sample at the
+/// period start, one period of delay, start from zero, 200 periods.
+///
+/// Expected: the exact solution of the piecewise affine circuit. Between two edges x = (i, v)
+/// follows x' = A·x + b with A = [[−r/L, −1/L], [1/C, −1/(R·C)]] and b = (V/L, 0), V = V_in or
+/// 0, so x(t) = x∞ + e^(A·t)·(x(0) − x∞) with x∞ = V/(R + r)·(1, R); the matrix exponential is
+/// that of a 2×2 matrix with complex eigenvalues α ± jβ:
+/// e^(A·t) = e^(α·t)·(cos βt·I + sin βt/β·(A − α·I)). The controller is written again here.
+/// Tolerance: the trapezoidal rule is of second order in h_max, so a four times smaller step has
+/// to reduce the deviation at least by 8 (exact: 16).
+#[test]
+fn buck_with_pi_voltage_control_converges_to_the_exact_solution() {
+    let (v_in, r_on, l, cap, r_load, f) = (48.0_f64, 10e-3, 47e-6, 100e-6, 2.0, 100e3);
+    let t = 1.0 / f;
+    let pi = |v: f64, integral: &mut f64| -> f64 {
+        let e = 12.0 - v;
+        *integral = (*integral + 20.0 * t * e).clamp(0.0, 0.9);
+        (*integral + 2e-3 * e).clamp(0.0, 0.9)
+    };
+
+    // Exact samples of v at k·T.
+    let (a11, a12, a21, a22): (f64, f64, f64, f64) =
+        (-r_on / l, -1.0 / l, 1.0 / cap, -1.0 / (r_load * cap));
+    let alpha = 0.5 * (a11 + a22);
+    let beta: f64 = (a11 * a22 - a12 * a21 - alpha * alpha).sqrt();
+    let advance = |x: [f64; 2], v: f64, dt: f64| -> [f64; 2] {
+        let i_end = v / (r_load + r_on);
+        let end = [i_end, i_end * r_load];
+        let d = [x[0] - end[0], x[1] - end[1]];
+        let (g, c, s) = (
+            (alpha * dt).exp(),
+            (beta * dt).cos(),
+            (beta * dt).sin() / beta,
+        );
+        [
+            end[0] + g * (c * d[0] + s * ((a11 - alpha) * d[0] + a12 * d[1])),
+            end[1] + g * (c * d[1] + s * (a21 * d[0] + (a22 - alpha) * d[1])),
+        ]
+    };
+    let (mut x, mut integral, mut duty) = ([0.0, 0.0], 0.0, 0.0);
+    let mut exact = Vec::new();
+    for _ in 0..200 {
+        exact.push(x[1]);
+        let next = pi(x[1], &mut integral);
+        x = advance(x, v_in, duty * t);
+        x = advance(x, 0.0, (1.0 - duty) * t);
+        duty = next;
+    }
+
+    let mut c = Circuit::new();
+    let (n_in, sw, out) = (c.add_node("in"), c.add_node("sw"), c.add_node("out"));
+    let pwm = Pwm::new(f, 0.5);
+    c.voltage_source("Vin", n_in, G, Waveform::Dc { value: v_in })
+        .switch("HS", n_in, sw, r_on, 1e9, pwm.clone())
+        .switch("LS", sw, G, r_on, 1e9, pwm.complement())
+        .inductor("L", sw, out, l, 0.0)
+        .capacitor("C", out, G, cap, 0.0)
+        .resistor("R", out, G, r_load);
+    let mut spec = ControlLoop::new(t);
+    spec.inputs = vec![ControlSignal::Voltage { a: out, b: G }];
+    spec.outputs = vec![DutyOutput {
+        gates: vec!["HS".into(), "LS".into()],
+        initial: Some(0.0),
+    }];
+    let deviation = |h_max: f64| -> f64 {
+        let mut integral = 0.0;
+        let mut ctl = |s: &ControlSample, d: &mut [f64]| -> Result<()> {
+            d[0] = pi(s.inputs[0], &mut integral);
+            Ok(())
+        };
+        let opts = SwitchingOptions {
+            // Loose, so that h_max alone sets the step.
+            rel_tol: 1e-2,
+            ..SwitchingOptions::new(199.5 * t, h_max)
+        };
+        let r = c
+            .switching_transient_controlled(&opts, None, &spec, &mut ctl, &mut go)
+            .unwrap();
+        let v = &r.trace.inputs[0];
+        assert_eq!(v.len(), exact.len());
+        v.iter()
+            .zip(&exact)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max)
+    };
+    let (coarse, fine) = (deviation(t / 20.0), deviation(t / 80.0));
+    assert!(coarse < 5e-5, "{coarse} V at h = T/20");
+    assert!(fine < coarse / 8.0, "{fine} V at T/80, {coarse} V at T/20");
+}
+
 /// Timing: the sample at t_k = t_off + k·T_s is the linear ramp i(t) = V·t/L at that instant,
 /// sampling slower than the carrier holds the duty, and a result acts from the first period
 /// start at or after t_k + t_delay. The controller returns 0.2 + 0.1·k, so each pulse width
@@ -279,7 +454,7 @@ fn saturated_duty_keeps_the_leg_in_one_state() {
             x[0] = d;
             Ok(())
         };
-        // Start after the dead time of the first turn-on: from t = 0.05 T on, one state.
+        // After the dead time of the first turn-on (from t = 0.01 T on) there is one state.
         let opts = SwitchingOptions {
             t_start: 0.0,
             ..SwitchingOptions::new(4.0 * t, t / 10.0)

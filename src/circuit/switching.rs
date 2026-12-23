@@ -2631,7 +2631,10 @@ impl Circuit {
             // The control loop reads the solution right before `t`; a gate that starts a new
             // period takes over its duty.
             let new_duty = eng.control(t, false, &sol, &mut controller)?;
-            let gate_event = t == gate_bp || new_duty || (source_jump && eng.gates_differ(t, &on));
+            // The same holds for a step that ends within that resolution before an edge for
+            // another reason, as at a sampling instant of the control loop.
+            let near_edge = source_jump || controller.is_some();
+            let gate_event = t == gate_bp || new_duty || (near_edge && eng.gates_differ(t, &on));
             // A multiple of t_break starts a new period: integrate on exactly as a run that
             // starts there (switch states set and settled from all-off, step h_max, error
             // scale |x|), so that each period of a periodic run is the same function of the

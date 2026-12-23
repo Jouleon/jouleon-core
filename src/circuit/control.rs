@@ -15,7 +15,9 @@
 //!
 //! - **Sampling.** Every t_k is a breakpoint of the step control, so an input is a computed
 //!   point, not an interpolation. When a switching edge falls on t_k, the inputs are the values
-//!   right before the edge (a sample-and-hold that closes before the switch turns on).
+//!   right before the edge (a sample-and-hold that closes before the switch turns on). A sample
+//!   at the start of the run has nothing before it: it reads the settled start solution, with
+//!   the switches already in the states of the first period.
 //! - **Delay.** With `t_delay` = `t_sample` = 1/f_sw the duty computed from the sample at the
 //!   start of one period acts in the next one, the usual one-period delay of a
 //!   microcontroller. `t_delay` = 0 is the ideal controller: a sample at a period start sets the
@@ -94,8 +96,8 @@ pub struct ControlLoop {
     #[serde(default)]
     pub t_offset: f64,
     /// Time from a sample until its result can be taken over by the PWM, in s (0 ≤ t_delay ≤
-    /// [`MAX_DELAY_SAMPLES`]·t_sample).
-    #[serde(default)]
+    /// [`MAX_DELAY_SAMPLES`]·t_sample). 0 is the ideal controller, a real one needs about one
+    /// sampling period ([`Self::new`]).
     pub t_delay: f64,
     /// Signals the controller reads, in the order of [`ControlSample::inputs`].
     pub inputs: Vec<ControlSignal>,
