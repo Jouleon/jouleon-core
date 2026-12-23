@@ -4,6 +4,17 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.0] - 2026-12-23
+
+### Added
+
+- Closed loop: `Circuit::switching_transient_controlled` runs the switching transient with a
+  sampled controller. The caller's `Controller` (a trait, or any closure) reads voltages and
+  currents at the sampling instants of a `ControlLoop` and sets duty cycles, which the gates take
+  over at the start of a carrier period after the computation delay. `ControlledResult` holds the
+  waveforms and the trace of samples and duties (module `circuit::control`). Runs without a
+  controller are unchanged.
+
 ## [3.1.0] - 2026-12-20
 
 ### Added
