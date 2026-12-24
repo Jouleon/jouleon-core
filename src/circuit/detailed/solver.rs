@@ -31,11 +31,14 @@ struct Curve {
 }
 
 impl Curve {
-    fn new(c: &CapacitanceCurve) -> Self {
-        Self {
-            q: c.points.iter().map(|p| c.charge(p.0)).collect(),
+    fn new(c: &CapacitanceCurve) -> Result<Self> {
+        Ok(Self {
+            q: c.points
+                .iter()
+                .map(|p| c.charge(p.0))
+                .collect::<Result<_>>()?,
             points: c.points.clone(),
-        }
+        })
     }
 
     /// Charge (C) and differential capacitance (F) at `v` (V).
@@ -242,8 +245,8 @@ impl<'a> Engine<'a> {
                         None => None,
                     },
                     c_gs: model.c_gs,
-                    c_gd: Some(Curve::new(&model.c_gd)),
-                    c_ds: Some(Curve::new(&model.c_ds)),
+                    c_gd: Some(Curve::new(&model.c_gd)?),
+                    c_ds: Some(Curve::new(&model.c_ds)?),
                 },
                 DeviceKind::Diode {
                     anode,
@@ -260,7 +263,7 @@ impl<'a> Engine<'a> {
                     }),
                     c_gs: 0.0,
                     c_gd: None,
-                    c_ds: model.c_j.as_ref().map(Curve::new),
+                    c_ds: model.c_j.as_ref().map(Curve::new).transpose()?,
                 },
             });
         }

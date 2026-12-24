@@ -100,7 +100,22 @@ impl CapacitanceCurve {
     }
 
     /// Differential capacitance in F at `v` (V).
-    pub fn c(&self, v: f64) -> f64 {
+    ///
+    /// Errors ([`Error::InvalidParameter`]): an invalid curve or `v` not finite.
+    pub fn c(&self, v: f64) -> Result<f64> {
+        self.checked(v, Self::at)
+    }
+
+    /// `f(v)` of a valid curve at a finite voltage; a value that overflows is an error too.
+    fn checked(&self, v: f64, f: impl Fn(&Self, f64) -> f64) -> Result<f64> {
+        self.validate("capacitance curve")?;
+        finite("v", v, "V")?;
+        let y = f(self, v);
+        finite("value of the capacitance curve", y, "")?;
+        Ok(y)
+    }
+
+    fn at(&self, v: f64) -> f64 {
         let p = &self.points;
         let k = p.partition_point(|&(x, _)| x <= v);
         if k == 0 {
@@ -127,21 +142,21 @@ impl CapacitanceCurve {
         let ends = self.points[first..].iter().map(|&(x, _)| x);
         for b in ends.take_while(|&x| x < hi).chain(std::iter::once(hi)) {
             let mid = 0.5 * (a + b);
-            let f = |x: f64| self.c(x) * x.powi(m);
+            let f = |x: f64| self.at(x) * x.powi(m);
             sum += (b - a) / 6.0 * (f(a) + 4.0 * f(mid) + f(b));
             a = b;
         }
         sign * sum
     }
 
-    /// Charge ∫₀^v C dv in C (negative for `v` < 0).
-    pub fn charge(&self, v: f64) -> f64 {
-        self.integral(v, 0)
+    /// Charge ∫₀^v C dv in C (negative for `v` < 0). Errors as [`CapacitanceCurve::c`].
+    pub fn charge(&self, v: f64) -> Result<f64> {
+        self.checked(v, |c, v| c.integral(v, 0))
     }
 
-    /// Stored energy ∫₀^v C·v dv in J (≥ 0).
-    pub fn energy(&self, v: f64) -> f64 {
-        self.integral(v, 1)
+    /// Stored energy ∫₀^v C·v dv in J (≥ 0). Errors as [`CapacitanceCurve::c`].
+    pub fn energy(&self, v: f64) -> Result<f64> {
+        self.checked(v, |c, v| c.integral(v, 1))
     }
 }
 
@@ -302,7 +317,9 @@ impl DiodeModel {
     /// (°C).
     pub fn static_current(&self, v: f64, t_j: f64) -> Result<f64> {
         finite("v", v, "V")?;
-        Ok(self.at(t_j)?.static_iv(v).0)
+        let i = self.at(t_j)?.static_iv(v).0;
+        finite("diode current", i, "A")?;
+        Ok(i)
     }
 
     /// Static forward voltage in V at forward current `i` (A, > 0) and junction temperature
@@ -529,7 +546,9 @@ impl MosfetModel {
     /// temperature `t_j` (°C).
     pub fn channel_current(&self, v_gs: f64, v_ds: f64, t_j: f64) -> Result<f64> {
         finite("v_gs", v_gs, "V").and(finite("v_ds", v_ds, "V"))?;
-        Ok(self.channel(t_j)?.current(v_gs, v_ds).i)
+        let i = self.channel(t_j)?.current(v_gs, v_ds).i;
+        finite("channel current", i, "A")?;
+        Ok(i)
     }
 
     /// Static drain-source voltage in V at which the device (channel and body diode) carries the
@@ -572,15 +591,15 @@ impl MosfetModel {
     }
 
     /// Output charge Q_oss = ∫₀^v (C_GD + C_DS) dv in C at V_GS = 0 and drain-source voltage `v`
-    /// (V).
-    pub fn q_oss(&self, v: f64) -> f64 {
-        self.c_gd.charge(v) + self.c_ds.charge(v)
+    /// (V). Errors as [`CapacitanceCurve::c`].
+    pub fn q_oss(&self, v: f64) -> Result<f64> {
+        Ok(self.c_gd.charge(v)? + self.c_ds.charge(v)?)
     }
 
     /// Energy E_oss = ∫₀^v (C_GD + C_DS)·v dv in J stored in the output capacitance at V_GS = 0
-    /// and drain-source voltage `v` (V).
-    pub fn e_oss(&self, v: f64) -> f64 {
-        self.c_gd.energy(v) + self.c_ds.energy(v)
+    /// and drain-source voltage `v` (V). Errors as [`CapacitanceCurve::c`].
+    pub fn e_oss(&self, v: f64) -> Result<f64> {
+        Ok(self.c_gd.energy(v)? + self.c_ds.energy(v)?)
     }
 }
 

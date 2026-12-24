@@ -135,20 +135,29 @@ fn transfer_points_are_met() {
 fn capacitance_curve_integrals() {
     // C falls linearly from 1 nF at 0 V to 0.2 nF at 10 V, then constant.
     let c = curve(1e-9, 0.2e-9, 10.0);
-    close(c.c(5.0), 0.6e-9, 1e-12, "C");
+    close(c.c(5.0).unwrap(), 0.6e-9, 1e-12, "C");
     // Trapezoid 0…10 V plus a rectangle 10…50 V; below 0 V the first value holds.
-    close(c.charge(50.0), 6e-9 + 8e-9, 1e-12, "Q");
-    close(c.charge(-5.0), -5e-9, 1e-12, "Q < 0");
+    close(c.charge(50.0).unwrap(), 6e-9 + 8e-9, 1e-12, "Q");
+    close(c.charge(-5.0).unwrap(), -5e-9, 1e-12, "Q < 0");
     // ∫ v·(1 − 0.08·v) dv nF over 0…10 = 50 − 80/3; + 0.1·(2500 − 100).
     close(
-        c.energy(50.0),
+        c.energy(50.0).unwrap(),
         (50.0 - 80.0 / 3.0 + 240.0) * 1e-9,
         1e-12,
         "E",
     );
-    close(c.energy(-5.0), 12.5e-9, 1e-12, "E < 0");
+    close(c.energy(-5.0).unwrap(), 12.5e-9, 1e-12, "E < 0");
     let empty = CapacitanceCurve { points: vec![] };
     assert!(empty.validate("c").is_err());
+    // No panic and no NaN on bad input.
+    assert!(empty.c(1.0).is_err() && empty.charge(1.0).is_err() && empty.energy(1.0).is_err());
+    assert!(c.c(f64::NAN).is_err() && c.charge(f64::INFINITY).is_err());
+    assert!(c.energy(1e200).is_err());
+    let mut m = reference_mosfet();
+    assert!(m.channel_current(1e200, 1e200, 25.0).is_err());
+    assert!(m.e_oss(f64::NAN).is_err());
+    m.c_ds = empty;
+    assert!(m.q_oss(1.0).is_err() && m.e_oss(1.0).is_err());
 }
 
 #[test]
@@ -163,10 +172,10 @@ fn datasheet_capacitances_are_split() {
     m.set_datasheet_capacitances(&[row(0.0, 3e-9, 2e-9, 1e-9), row(100.0, 2.5e-9, 3e-10, 1e-10)])
         .unwrap();
     close(m.c_gs, 2.4e-9, 1e-12, "C_GS");
-    close(m.c_gd.c(0.0), 1e-9, 1e-12, "C_GD");
-    close(m.c_ds.c(100.0), 2e-10, 1e-12, "C_DS");
+    close(m.c_gd.c(0.0).unwrap(), 1e-9, 1e-12, "C_GD");
+    close(m.c_ds.c(100.0).unwrap(), 2e-10, 1e-12, "C_DS");
     // Q_oss = ∫ C_oss of the linear curve = (2 + 0.3)/2 nF·100 V.
-    close(m.q_oss(100.0), 1.15e-7, 1e-12, "Q_oss");
+    close(m.q_oss(100.0).unwrap(), 1.15e-7, 1e-12, "Q_oss");
     assert!(m
         .set_datasheet_capacitances(&[row(0.0, 3e-9, 1e-9, 2e-9)])
         .is_err());
@@ -271,14 +280,14 @@ fn constant_current_charges_the_output_capacitance() {
     for t in [10e-9, 30e-9, 60e-9, 100e-9] {
         let v_t = res.value_at(v, t);
         // 1e-3: the gate moves by up to 20 mV through C_GD, plus linear interpolation.
-        close(m.q_oss(v_t), 2.0 * t, 1e-3, "Q_oss(v(t)) = I·t");
+        close(m.q_oss(v_t).unwrap(), 2.0 * t, 1e-3, "Q_oss(v(t)) = I·t");
     }
     // The charging current is no heat; all energy is in the capacitance.
     let last = |y: &[f64]| y[y.len() - 1];
     assert!(last(&res.devices[0].e_heat).abs() < 1e-12);
     close(
         last(&res.devices[0].e_terminal),
-        m.e_oss(last(v)),
+        m.e_oss(last(v)).unwrap(),
         1e-3,
         "E_oss",
     );
@@ -522,11 +531,11 @@ fn turn_on_heat_contains_the_stored_energy() {
     // v_ds before the edge: bus + diode drop + loop resistance; C_GD sees v_ds − v_gs, which
     // changes from v_ds + 4 V to v_on − 15 V.
     let v0 = 400.0 + 2.5 + 0.02 * 30.0 + 0.1 * 30.0;
-    let want = m.c_ds.energy(v0);
+    let want = m.c_ds.energy(v0).unwrap();
     let diff = r.on.heat - r.on.energy;
     let gd = 0.02e-9 * 0.5 * v0 * v0; // C_GD at its high-voltage value: a lower bound
     assert!(
-        diff > want + gd - 2e-7 && diff < want + m.c_gd.energy(v0 + 4.0) + 2e-7,
+        diff > want + gd - 2e-7 && diff < want + m.c_gd.energy(v0 + 4.0).unwrap() + 2e-7,
         "{diff:e} vs {want:e} + {gd:e}"
     );
 }
@@ -583,8 +592,8 @@ fn energy_is_conserved() {
         for d in &res.devices {
             heat += d.e_heat[n];
             let e = |k: usize| {
-                m.c_ds.energy(d.v_ds[k])
-                    + m.c_gd.energy(d.v_ds[k] - d.v_gs[k])
+                m.c_ds.energy(d.v_ds[k]).unwrap()
+                    + m.c_gd.energy(d.v_ds[k] - d.v_gs[k]).unwrap()
                     + 0.5 * m.c_gs * d.v_gs[k].powi(2)
             };
             stored += e(n) - e(0);
