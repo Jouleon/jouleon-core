@@ -42,11 +42,19 @@
 //! converter with little resistance would get almost no integral part, because its output voltage
 //! hardly depends on the load.
 //!
+//! A resonance peak of the loop gain above the crossover is kept below 0.9, or it has to keep the
+//! phase margin and the largest crossover frequency itself. Otherwise the best design would often
+//! sit exactly where the peak touches 1, and a slightly larger loop gain would add a crossover
+//! with a much smaller phase margin.
+//!
 //! # Limits
 //!
 //! Continuous conduction (or a synchronous rectifier), trailing-edge PWM with the sample at the
 //! start of a PWM period, no dead time, a resistive load, and small signals: a duty cycle at its
-//! limit during a large load step is not part of the model. Check the result with
+//! limit during a large load step is not part of the model. The switching ripple has to be small: when
+//! the output voltage at the sampling instants is more than 10 % away from `v_out`, the functions
+//! return an error. Whether the converter is in continuous conduction is not checked; compare the
+//! smallest load with [`ControlPlant::i_out_ccm`] when it has a diode. Check the result with
 //! [`super::Circuit::switching_transient_controlled`].
 
 use serde::{Deserialize, Serialize};
@@ -65,6 +73,18 @@ const WHOLE: f64 = 1e-6;
 
 /// Longest simulated recovery after the load step (samples).
 const MAX_STEPS: usize = 20_000;
+
+/// Largest deviation of the output voltage at the sampling instants from `v_out` in the steady
+/// state, relative to `v_out` (dimensionless): beyond it the ripple is not small and the duty
+/// cycle of the average balance is not the operating point.
+const MAX_RIPPLE: f64 = 0.1;
+
+/// Logarithmically spaced frequencies for the margins: in the search and for the figures (count).
+const COARSE: usize = 300;
+const FINE: usize = 3000;
+
+/// Loop gain from which on a resonance peak counts as a crossover in the design (dimensionless).
+const NEAR_CROSSOVER: f64 = 0.9;
 
 /// Power stage of a [`ControlPlant`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,7 +168,8 @@ pub struct DesignTarget {
     /// Largest maximum sensitivity max|1/(1 + L)| (dimensionless, > 1).
     pub m_s_max: f64,
     /// Smallest load current in A (0 ≤ i ≤ [`ControlPlant::i_out`]). The margins hold there
-    /// too: with less load the output filter is damped less.
+    /// too: with less load the output filter is damped less. With a diode instead of a synchronous
+    /// rectifier the design does not hold below [`ControlPlant::i_out_ccm`]; this is not checked.
     pub i_out_min: f64,
     /// Time constant of the derivative filter in s (≥ 0) of a PID controller.
     pub t_f: f64,
@@ -191,6 +212,18 @@ impl DesignTarget {
         }
         Ok(())
     }
+
+    /// Whether the margins of a stable loop keep this target, also at a resonance peak just
+    /// below the crossover.
+    fn kept(&self, m: &Margins) -> bool {
+        m.m_s <= self.m_s_max
+            && m.f_crossover.is_some_and(|f| f <= self.f_c_max)
+            && m.phase.is_some_and(|x| x >= self.phase_margin_deg)
+            && m.gain.is_none_or(|x| x >= self.gain_margin)
+            && m.near
+                .iter()
+                .all(|&(f, phase)| f <= self.f_c_max && phase >= self.phase_margin_deg)
+    }
 }
 
 /// Stability and speed of a control loop, for small signals around one operating point.
@@ -200,9 +233,11 @@ pub struct LoopFigures {
     /// Load current of the operating point in A.
     pub i_out: f64,
     /// Whether all poles of the closed loop are inside the unit circle. The figures below only
-    /// mean something for a stable loop.
+    /// mean something for a stable loop. A pole on the unit circle, within the rounding error,
+    /// counts as unstable.
     pub stable: bool,
-    /// Highest frequency in Hz where the loop gain is 1; `None`: below 1 everywhere.
+    /// Highest frequency in Hz where the loop gain is 1; `None`: no such frequency below half the
+    /// sampling frequency.
     pub f_crossover: Option<f64>,
     /// Smallest distance of the phase from −180° in ° over all crossovers; `None` without one.
     pub phase_margin_deg: Option<f64>,
@@ -213,9 +248,11 @@ pub struct LoopFigures {
     /// of the loop gain from −1.
     pub m_s: f64,
     /// Largest deviation of the output voltage at the sampling instants after a step of the load
-    /// current, per ampere of the step, in V/A. `None` for an unstable loop.
+    /// current, per ampere of the step, in V/A, as a magnitude: more load gives a dip, less load
+    /// a peak. `None` for an unstable loop.
     pub deviation_per_ampere: Option<f64>,
-    /// Time after that step until the deviation stays below 10 % of its largest value, in s.
+    /// Time after that step until the deviation stays below 10 % of its largest value, in s, up
+    /// to the next sampling instant.
     /// `None` when it does not within the simulated time, or for an unstable loop.
     pub t_recovery: Option<f64>,
 }
@@ -535,6 +572,15 @@ impl ControlPlant {
             (m[1][1] * whole.g[0] - m[0][1] * whole.g[1]) / det,
             (m[0][0] * whole.g[1] - m[1][0] * whole.g[0]) / det,
         ];
+        let ripple = dot(off.c, x0) / self.v_out - 1.0;
+        if ripple.is_nan() || ripple.abs() > MAX_RIPPLE {
+            return Err(Error::InvalidParameter(format!(
+                "the voltage ripple is too large for this design: in the steady state the output \
+                 voltage at the sampling instants is {:.1} % away from v_out; check l, c, r_esr \
+                 and f_sw",
+                100.0 * ripple
+            )));
+        }
         let edge = add(mul_vec(&s_on.f, x0), s_on.g);
         let slope = |i: &Interval| add(mul_vec(&i.a, edge), i.b);
         let (p, q) = (slope(&on), slope(&off));
@@ -640,30 +686,40 @@ impl ControlPlant {
         if target.i_out_min < self.i_out {
             plants.push(self.sampled(target.i_out_min)?);
         }
-        let gains = search(&plants, self.i_out, law, target).ok_or_else(|| {
-            Error::InvalidParameter(format!(
-                "no {} controller keeps a phase margin of {}° and a gain margin of {} here; {}",
-                match law {
-                    ControlLaw::Pi => "PI",
-                    ControlLaw::Pid => "PID",
-                },
-                target.phase_margin_deg,
-                target.gain_margin,
-                match law {
-                    ControlLaw::Pi =>
-                        "use a PID controller, a smaller margin, more damping of the output \
-                         filter or a larger smallest load",
-                    ControlLaw::Pid =>
-                        "use a smaller margin, a shorter delay or sampling period, or a larger \
-                         smallest load",
-                }
-            ))
-        })?;
-        Ok(ControlDesign {
-            gains,
-            full_load: self.analyse(&gains, self.i_out)?,
-            min_load: self.analyse(&gains, target.i_out_min)?,
-        })
+        // The coarse grid of the search can miss a detail of a loop gain. The figures of the result
+        // decide; if they miss the target, the search runs again with the fine grid.
+        for points in [COARSE, FINE] {
+            let Some(gains) = search(&plants, self.i_out, law, target, points) else {
+                continue;
+            };
+            let kept = plants
+                .iter()
+                .all(|p| target.kept(&OpenLoop::new(p, &gains).margins(&p.grid(&gains, FINE))));
+            if kept {
+                return Ok(ControlDesign {
+                    gains,
+                    full_load: self.analyse(&gains, self.i_out)?,
+                    min_load: self.analyse(&gains, target.i_out_min)?,
+                });
+            }
+        }
+        Err(Error::InvalidParameter(format!(
+            "no {} controller keeps a phase margin of {}° and a gain margin of {} here; {}",
+            match law {
+                ControlLaw::Pi => "PI",
+                ControlLaw::Pid => "PID",
+            },
+            target.phase_margin_deg,
+            target.gain_margin,
+            match law {
+                ControlLaw::Pi =>
+                    "use a PID controller, a smaller margin, more damping of the output filter or \
+                     a larger smallest load",
+                ControlLaw::Pid =>
+                    "use a smaller margin, a shorter delay or sampling period, or a larger \
+                     smallest load",
+            }
+        )))
     }
 
     /// Stability margins and recovery of the loop with given gains at the load current `i_out`
@@ -688,7 +744,7 @@ impl ControlPlant {
         }
         let plant = self.sampled(i_out)?;
         let open = OpenLoop::new(&plant, gains);
-        let margins = open.margins(&plant.grid(gains, 3000));
+        let margins = open.margins(&plant.grid(gains, FINE));
         let stable = open.stable();
         let recovery =
             stable.then(|| plant.recovery(gains, (1.0, 0.0), 4 * plant.settle, f64::INFINITY));
@@ -756,6 +812,9 @@ struct Margins {
     phase: Option<f64>,
     gain: Option<f64>,
     m_s: f64,
+    /// Resonance peaks of the loop gain between [`NEAR_CROSSOVER`] and 1: frequency in Hz and
+    /// distance of the phase from −180° in °.
+    near: Vec<(f64, f64)>,
 }
 
 impl OpenLoop {
@@ -807,22 +866,49 @@ impl OpenLoop {
         true
     }
 
-    /// |1/(1 + L)| at the frequency `f` (Hz).
-    fn sensitivity(&self, f: f64) -> f64 {
-        let l = self.at(f);
-        1.0 / (1.0 + l.0).hypot(l.1)
-    }
-
-    /// Margins from the sorted frequencies `grid` (Hz); crossings and the peak of the
-    /// sensitivity are refined between the neighbouring points.
+    /// Margins from the sorted frequencies `grid` (Hz). Crossings are refined between the
+    /// neighbouring points, and so are the extrema of the loop gain and of the sensitivity: a
+    /// resonance peak can exceed 1 between two points of the grid.
     fn margins(&self, grid: &[f64]) -> Margins {
+        let abs = |l: C64| l.0.hypot(l.1);
+        let sensitivity = |l: C64| 1.0 / (1.0 + l.0).hypot(l.1);
+        // Angle between L and −1 in °.
+        let phase = |l: C64| (-l.1).atan2(-l.0).to_degrees().abs();
         let mut m = Margins {
             f_crossover: None,
             phase: None,
             gain: None,
             m_s: 0.0,
+            near: Vec::new(),
         };
-        let abs = |l: C64| l.0.hypot(l.1);
+        let mut points: Vec<(f64, C64)> = grid.iter().map(|&f| (f, self.at(f))).collect();
+        let mut extrema = Vec::new();
+        for w in points.windows(3) {
+            let (a, b) = (w[0].0, w[2].0);
+            let local_max = |y: &dyn Fn(C64) -> f64| {
+                let v = y(w[1].1);
+                v > y(w[0].1) && v >= y(w[2].1)
+            };
+            if local_max(&sensitivity) {
+                m.m_s = m.m_s.max(self.maximum(a, b, &sensitivity).1);
+            }
+            if abs(w[1].1) <= 1.0 {
+                if local_max(&abs) {
+                    let (f, top) = self.maximum(a, b, &abs);
+                    extrema.push(f);
+                    if (NEAR_CROSSOVER..=1.0).contains(&top) {
+                        m.near.push((f, phase(self.at(f))));
+                    }
+                }
+            } else if local_max(&|l| -abs(l)) {
+                extrema.push(self.maximum(a, b, &|l| -abs(l)).0);
+            }
+        }
+        if !extrema.is_empty() {
+            points.extend(extrema.iter().map(|&f| (f, self.at(f))));
+            points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+
         let root = |mut a: f64, mut b: f64, side: &dyn Fn(C64) -> bool| {
             let left = side(self.at(a));
             for _ in 0..40 {
@@ -835,48 +921,42 @@ impl OpenLoop {
             }
             0.5 * (a + b)
         };
-        let mut last: Option<(f64, C64)> = None;
-        let mut peak = 0;
-        for (i, &f) in grid.iter().enumerate() {
-            let l = self.at(f);
-            let s = 1.0 / (1.0 + l.0).hypot(l.1);
-            if s > m.m_s {
-                (m.m_s, peak) = (s, i);
-            }
-            if let Some((f_0, l_0)) = last {
-                if (abs(l_0) > 1.0) != (abs(l) > 1.0) {
-                    let f_c = root(f_0, f, &|x| abs(x) > 1.0);
-                    let x = self.at(f_c);
-                    // Angle between L and −1.
-                    let phase = (-x.1).atan2(-x.0).to_degrees().abs();
-                    m.phase = Some(m.phase.map_or(phase, |p| p.min(phase)));
-                    m.f_crossover = Some(f_c);
-                }
-                if (l_0.1 > 0.0) != (l.1 > 0.0) && l_0.0.min(l.0) < 0.0 {
-                    let x = self.at(root(f_0, f, &|x| x.1 > 0.0));
-                    m.add_gain(x.0);
-                }
-            }
-            last = Some((f, l));
+        for &(_, l) in &points {
+            m.m_s = m.m_s.max(sensitivity(l));
         }
-        // Largest sensitivity: ternary search between the neighbours of the largest point.
-        let mut a = grid[peak.saturating_sub(1)];
-        let mut b = grid[(peak + 1).min(grid.len() - 1)];
-        for _ in 0..30 {
+        for w in points.windows(2) {
+            let ((f_0, l_0), (f, l)) = (w[0], w[1]);
+            if (abs(l_0) > 1.0) != (abs(l) > 1.0) {
+                let f_c = root(f_0, f, &|x| abs(x) > 1.0);
+                let distance = phase(self.at(f_c));
+                m.phase = Some(m.phase.map_or(distance, |p| p.min(distance)));
+                m.f_crossover = Some(f_c);
+            }
+            if (l_0.1 > 0.0) != (l.1 > 0.0) && l_0.0.min(l.0) < 0.0 {
+                let x = self.at(root(f_0, f, &|x| x.1 > 0.0));
+                m.add_gain(x.0);
+            }
+        }
+        // At half the sampling frequency the loop gain is real.
+        if let Some((_, l)) = points.last() {
+            m.add_gain(l.0);
+        }
+        m
+    }
+
+    /// Largest value of `y` of the loop gain between the frequencies `a` and `b` (Hz), with one
+    /// maximum in between, and its frequency (ternary search).
+    fn maximum(&self, mut a: f64, mut b: f64, y: &dyn Fn(C64) -> f64) -> (f64, f64) {
+        for _ in 0..25 {
             let (c, d) = (a + (b - a) / 3.0, b - (b - a) / 3.0);
-            let (s_c, s_d) = (self.sensitivity(c), self.sensitivity(d));
-            m.m_s = m.m_s.max(s_c).max(s_d);
-            if s_c < s_d {
+            if y(self.at(c)) < y(self.at(d)) {
                 a = c;
             } else {
                 b = d;
             }
         }
-        // At half the sampling frequency the loop gain is real.
-        if let Some((_, l)) = last {
-            m.add_gain(l.0);
-        }
-        m
+        let f = 0.5 * (a + b);
+        (f, y(self.at(f)))
     }
 }
 
@@ -967,11 +1047,13 @@ fn round3(x: f64) -> f64 {
 
 /// Pattern search over the logarithms of the gains: a coarse grid over the whole useful range,
 /// then steps along all axes and diagonals around the best point, halved when none is better.
+/// `points`: size of the frequency grid.
 fn search(
     plants: &[Sampled],
     i_out: f64,
     law: ControlLaw,
     target: &DesignTarget,
+    points: usize,
 ) -> Option<ControlGains> {
     let p = &plants[0];
     let gains = |x: &[f64; 3]| ControlGains {
@@ -994,12 +1076,8 @@ fn search(
             if !open.stable() {
                 return f64::INFINITY;
             }
-            let m = open.margins(&p.grid(&g, 300));
-            let ok = m.m_s <= target.m_s_max
-                && m.f_crossover.is_some_and(|f| f <= target.f_c_max)
-                && m.phase.is_some_and(|x| x >= target.phase_margin_deg)
-                && m.gain.is_none_or(|x| x >= target.gain_margin);
-            if !ok {
+            let m = open.margins(&p.grid(&g, points));
+            if !target.kept(&m) {
                 return f64::INFINITY;
             }
         }

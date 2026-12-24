@@ -202,6 +202,9 @@ fn simulate(p: &ControlPlant, g: &ControlGains, i_step: f64, t_step: f64, t: f64
 fn load_step_of_the_switched_converter_follows_the_prediction() {
     let mut two = buck(20.0);
     (two.t_sample, two.t_delay) = (1e-5, 5e-6);
+    // Two PWM periods per sample and a delay that is no whole number of periods: 1.7 act as 2.
+    let mut between = boost(5.0);
+    (between.t_sample, between.t_delay) = (2e-5, 1.7e-5);
     let mut ideal = boost(5.0);
     ideal.t_delay = 0.0;
     for (p, g) in [
@@ -209,6 +212,7 @@ fn load_step_of_the_switched_converter_follows_the_prediction() {
         (two, gains(3e-3, 200.0, 5e-7, 2.5e-6)),
         (boost(5.0), gains(6e-3, 50.0, 2e-6, 5e-6)),
         (ideal, gains(6e-3, 50.0, 2e-6, 5e-6)),
+        (between, gains(3e-3, 25.0, 1e-6, 5e-6)),
     ] {
         let expected = p.analyse(&g, p.i_out).unwrap();
         // Long enough for the start of the run to die away.
@@ -321,10 +325,10 @@ fn designs_keep_their_targets(kind: PlantKind) {
                     let d = p.design(law, &t).unwrap();
                     for f in [&d.full_load, &d.min_load] {
                         assert!(f.stable, "{p:?} {d:?}");
-                        assert!(f.phase_margin_deg.unwrap() >= 50.0 * (1.0 - 1e-3));
-                        assert!(f.gain_margin.is_none_or(|g| g >= 2.0 * (1.0 - 1e-3)));
-                        assert!(f.m_s <= 2.0 * (1.0 + 1e-3), "{p:?} {law:?} {f:?}");
-                        assert!(f.f_crossover.unwrap() <= t.f_c_max * (1.0 + 1e-3));
+                        assert!(f.phase_margin_deg.unwrap() >= 50.0);
+                        assert!(f.gain_margin.is_none_or(|g| g >= 2.0));
+                        assert!(f.m_s <= 2.0, "{p:?} {law:?} {f:?}");
+                        assert!(f.f_crossover.unwrap() <= t.f_c_max);
                     }
                     assert_eq!(d.full_load, p.analyse(&d.gains, i_out).unwrap());
                     assert_eq!(d.gains.kd > 0.0, law == ControlLaw::Pid);
@@ -337,10 +341,9 @@ fn designs_keep_their_targets(kind: PlantKind) {
 }
 
 /// The derivative part damps the output filter: the PID design recovers from a load step with a
-/// smaller deviation and faster than the PI design, and a larger allowed crossover or a smaller
-/// margin never makes the optimum worse.
+/// smaller deviation and faster than the PI design, and a smaller allowed crossover costs speed.
 #[test]
-fn pid_beats_pi_and_looser_targets_are_not_slower() {
+fn pid_beats_pi_and_a_slower_loop_deviates_more() {
     let p = buck(20.0);
     let t = DesignTarget::new(&p);
     let pi = p.design(ControlLaw::Pi, &t).unwrap().full_load;
@@ -352,10 +355,77 @@ fn pid_beats_pi_and_looser_targets_are_not_slower() {
     assert!(pid.t_recovery.unwrap() < 0.5 * pi.t_recovery.unwrap());
     let mut slow = t.clone();
     slow.f_c_max = 0.4 * pid.f_crossover.unwrap();
-    let slow = p.design(ControlLaw::Pid, &slow);
-    if let Ok(s) = slow {
-        assert!(s.full_load.deviation_per_ampere.unwrap() > pid.deviation_per_ampere.unwrap());
+    let slow = p.design(ControlLaw::Pid, &slow).unwrap();
+    assert!(slow.full_load.deviation_per_ampere.unwrap() > pid.deviation_per_ampere.unwrap());
+}
+
+/// The figures of the design for `p` keep `t` at both loads.
+fn figures_keep(p: &ControlPlant, t: &DesignTarget, law: ControlLaw) {
+    let d = p.design(law, t).unwrap();
+    for f in [&d.full_load, &d.min_load] {
+        assert!(f.stable, "{f:?}");
+        assert!(f.phase_margin_deg.unwrap() >= t.phase_margin_deg, "{f:?}");
+        assert!(f.gain_margin.is_none_or(|g| g >= t.gain_margin), "{f:?}");
+        assert!(f.m_s <= t.m_s_max, "{f:?}");
+        assert!(f.f_crossover.unwrap() <= t.f_c_max, "{f:?}");
     }
+}
+
+/// Two boost converters with a sharp resonance peak just at the loop gain 1 (found by a review
+/// with random converters): the peak lies between the points of a frequency grid. The figures of
+/// given gains see it, and a design keeps its targets.
+#[test]
+fn a_resonance_peak_between_the_grid_points_counts() {
+    let mut p = ControlPlant::new(
+        PlantKind::Boost,
+        366.4085630623882,
+        772.1457983886579,
+        60.911077802242296,
+        0.00031187720377341796,
+        0.024031172759498443,
+        14922.837549497686,
+    );
+    p.r_esr = 0.008985144139773684;
+    p.t_sample = 2.0 / p.f_sw;
+    p.t_delay = 0.0002479421214448954;
+    // |L| > 1 from 27.4747 Hz to 27.5481 Hz with 67.9° (checked point by point on a dense grid).
+    let f = p
+        .analyse(&gains(5.44e-5, 0.00423, 0.0, 0.0), p.i_out)
+        .unwrap();
+    assert!(f.stable);
+    assert_close(f.f_crossover.unwrap(), 27.5481, 1e-4, 0.0);
+    assert_close(f.phase_margin_deg.unwrap(), 67.9, 2e-3, 0.0);
+    let mut t = DesignTarget::new(&p);
+    (t.phase_margin_deg, t.gain_margin, t.m_s_max) = (75.0, 1.5, 3.0);
+    figures_keep(&p, &t, ControlLaw::Pi);
+
+    let mut p = ControlPlant::new(
+        PlantKind::Boost,
+        381.9311213044519,
+        803.9305067999244,
+        1.2072643531307918,
+        0.12165488697525799,
+        1.764192097921003e-5,
+        9082.404100350515,
+    );
+    (p.r_l, p.r_esr) = (0.4679264925358749, 0.0931565127083137);
+    p.t_sample = 4.0 / p.f_sw;
+    p.t_delay = 0.00011010300675362014;
+    let mut t = DesignTarget::new(&p);
+    (t.phase_margin_deg, t.f_c_max) = (45.0, 2.270601025087629);
+    figures_keep(&p, &t, ControlLaw::Pid);
+}
+
+/// The design is for a small switching ripple. Far below the resonance of the output filter the
+/// output voltage is not `v_out` at all.
+#[test]
+fn a_large_ripple_is_an_error() {
+    let p = ControlPlant::new(PlantKind::Buck, 48.0, 12.0, 20.0, 1e-7, 1e-4, 100.0);
+    let e = p
+        .design(ControlLaw::Pid, &DesignTarget::new(&p))
+        .unwrap_err();
+    assert!(e.to_string().contains("ripple"), "{e}");
+    assert!(p.analyse(&gains(1e-3, 1.0, 0.0, 0.0), 20.0).is_err());
 }
 
 /// Closed forms: duty cycle with the drop at r_l and the CCM boundary of ideal converters
