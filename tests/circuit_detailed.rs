@@ -1,0 +1,797 @@
+//! Verification of the detailed transient (`circuit::detailed`): closed forms for the device
+//! models and the integration, charge and energy balances, and the double-pulse edges of the
+//! same bridge in ngspice (`tests/ngspice/double_pulse.py`).
+
+use jouleon_core::circuit::detailed::{
+    transfer_from_points, CapacitanceCurve, CapacitancePoint, DetailWindow, DetailedCircuit,
+    DetailedOptions, DeviceStart, DiodeModel, DoublePulse, Freewheel, GateDrive, GateSignal,
+    MosfetModel, Package, Recovery, RecoveryPoint, WindowDevice, WindowDeviceKind,
+};
+use jouleon_core::circuit::{
+    Circuit, Control, ElementKind, NodeId, Pwm, SwitchingOptions, SwitchingResult, Waveform,
+};
+use jouleon_core::Error;
+
+const GND: NodeId = NodeId::GROUND;
+
+fn close(got: f64, want: f64, rel: f64, what: &str) {
+    assert!(
+        (got - want).abs() <= rel * want.abs(),
+        "{what}: got {got:e}, want {want:e} (rel {rel:e})"
+    );
+}
+
+fn dc(value: f64) -> Waveform {
+    Waveform::Dc { value }
+}
+
+fn curve(c0: f64, c1: f64, v1: f64) -> CapacitanceCurve {
+    CapacitanceCurve {
+        points: vec![(0.0, c0), (v1, c1)],
+    }
+}
+
+/// The 40 mΩ device of `tests/ngspice/double_pulse.py` (invented round values).
+fn reference_mosfet() -> MosfetModel {
+    MosfetModel {
+        v_th: 5.0,
+        v_th_tc: -0.008,
+        k: 6.0,
+        alpha: 1.6,
+        mobility_exp: 0.5,
+        lambda: 0.003,
+        v_smooth: 0.2,
+        v_gs_on: 15.0,
+        r_ds_on_25: 0.040,
+        r_ds_on_tc: 0.005,
+        c_gs: 2e-9,
+        c_gd: curve(0.4e-9, 0.02e-9, 60.0),
+        c_ds: curve(1.5e-9, 0.15e-9, 100.0),
+        r_g_int: 2.0,
+        body: Some(DiodeModel {
+            v_f0: 2.5,
+            v_f0_tc: -0.002,
+            r_f: 0.02,
+            r_f_tc: 0.0,
+            v_smooth: 0.05,
+            c_j: None,
+            recovery: Some(Recovery {
+                tau: 20e-9,
+                t_m: 12e-9,
+            }),
+        }),
+    }
+}
+
+fn reference_bridge() -> DoublePulse {
+    let package = Package {
+        l_d: 3e-9,
+        l_s: 5e-9,
+        l_g: 4e-9,
+        kelvin_source: true,
+    };
+    let drive = GateDrive {
+        v_on: 15.0,
+        v_off: -4.0,
+        r_g_on: 10.0,
+        r_g_off: 10.0,
+        t_edge: 5e-9,
+    };
+    let m = reference_mosfet();
+    DoublePulse {
+        v_bus: 400.0,
+        i_load: 30.0,
+        t_j: 25.0,
+        dut: m.clone(),
+        package,
+        drive,
+        freewheel: Freewheel::Mosfet {
+            model: Box::new(m),
+            package,
+            drive,
+        },
+        l_loop: 12e-9,
+        r_loop: 0.1,
+        c_load: 0.0,
+        t_window: 400e-9,
+        rel_tol: 1e-5,
+    }
+}
+
+// --- device models ---
+
+#[test]
+fn channel_has_the_datasheet_on_resistance_and_saturation_current() {
+    let m = reference_mosfet();
+    for t_j in [-40.0, 25.0, 150.0] {
+        let r = 0.040 * (1.0 + 0.005 * (t_j - 25.0));
+        for v in [1e-6, -1e-6] {
+            let i = m.channel_current(15.0, v, t_j).unwrap();
+            // Terms of order λ·v and v/V_DSsat: far below 1e-6 at 1 µV.
+            close(v / i, r, 1e-6, "R_DS(on)");
+        }
+    }
+    // Saturation: I = k·(V_GS − V_th)^α·(1 + λ·V_DS); the soft-plus adds e^(−25)·0.2 V at 5 V
+    // overdrive, i.e. nothing.
+    let i = m.channel_current(10.0, 100.0, 25.0).unwrap();
+    close(i, 6.0 * 5f64.powf(1.6) * 1.3, 1e-9, "saturation current");
+    // Third quadrant: drain and source change roles, I(V_GS, V_DS) = −I(V_GD, V_SD).
+    let a = m.channel_current(6.0, -3.0, 25.0).unwrap();
+    let b = m.channel_current(9.0, 3.0, 25.0).unwrap();
+    close(-a, b, 1e-12, "role change");
+}
+
+#[test]
+fn transfer_points_are_met() {
+    // Square law: √I is linear in V_GS; (6 V, 9 A), (8 V, 25 A) → √I = 3, 5: V_th = 3 V, k = 1.
+    let (v_th, k) = transfer_from_points(2.0, (6.0, 9.0), (8.0, 25.0)).unwrap();
+    close(v_th, 3.0, 1e-12, "V_th");
+    close(k, 1.0, 1e-12, "k");
+    assert!(transfer_from_points(2.0, (8.0, 25.0), (6.0, 9.0)).is_err());
+    assert!(transfer_from_points(2.5, (6.0, 9.0), (8.0, 25.0)).is_err());
+}
+
+#[test]
+fn capacitance_curve_integrals() {
+    // C falls linearly from 1 nF at 0 V to 0.2 nF at 10 V, then constant.
+    let c = curve(1e-9, 0.2e-9, 10.0);
+    close(c.c(5.0), 0.6e-9, 1e-12, "C");
+    // Trapezoid 0…10 V plus a rectangle 10…50 V; below 0 V the first value holds.
+    close(c.charge(50.0), 6e-9 + 8e-9, 1e-12, "Q");
+    close(c.charge(-5.0), -5e-9, 1e-12, "Q < 0");
+    // ∫ v·(1 − 0.08·v) dv nF over 0…10 = 50 − 80/3; + 0.1·(2500 − 100).
+    close(
+        c.energy(50.0),
+        (50.0 - 80.0 / 3.0 + 240.0) * 1e-9,
+        1e-12,
+        "E",
+    );
+    close(c.energy(-5.0), 12.5e-9, 1e-12, "E < 0");
+    let empty = CapacitanceCurve { points: vec![] };
+    assert!(empty.validate("c").is_err());
+}
+
+#[test]
+fn datasheet_capacitances_are_split() {
+    let mut m = reference_mosfet();
+    let row = |v_ds, c_iss, c_oss, c_rss| CapacitancePoint {
+        v_ds,
+        c_iss,
+        c_oss,
+        c_rss,
+    };
+    m.set_datasheet_capacitances(&[row(0.0, 3e-9, 2e-9, 1e-9), row(100.0, 2.5e-9, 3e-10, 1e-10)])
+        .unwrap();
+    close(m.c_gs, 2.4e-9, 1e-12, "C_GS");
+    close(m.c_gd.c(0.0), 1e-9, 1e-12, "C_GD");
+    close(m.c_ds.c(100.0), 2e-10, 1e-12, "C_DS");
+    // Q_oss = ∫ C_oss of the linear curve = (2 + 0.3)/2 nF·100 V.
+    close(m.q_oss(100.0), 1.15e-7, 1e-12, "Q_oss");
+    assert!(m
+        .set_datasheet_capacitances(&[row(0.0, 3e-9, 1e-9, 2e-9)])
+        .is_err());
+    assert!(m.set_datasheet_capacitances(&[]).is_err());
+}
+
+#[test]
+fn static_voltage_inverts_the_characteristics() {
+    let m = reference_mosfet();
+    let (v, i_b) = m.static_v_ds(30.0, 15.0, 100.0).unwrap();
+    close(
+        m.channel_current(15.0, v, 100.0).unwrap(),
+        30.0,
+        1e-9,
+        "forward",
+    );
+    assert!(i_b < 1e-12, "{i_b}");
+    // Gate off: the body diode carries everything, v = V_F0 + r_F·i (corner far below).
+    let (v, i_b) = m.static_v_ds(-30.0, -4.0, 25.0).unwrap();
+    close(-v, 2.5 + 0.02 * 30.0, 1e-6, "body diode");
+    close(i_b, 30.0, 1e-9, "body diode current");
+    // Gate on in reverse: the channel takes the current.
+    let (v, i_b) = m.static_v_ds(-10.0, 15.0, 25.0).unwrap();
+    assert!(-v < 0.41 && i_b < 1e-9, "{v} {i_b}");
+    assert!(m.static_v_ds(1000.0, 7.0, 25.0).is_err() || m.lambda > 0.0);
+    let mut hemt = reference_mosfet();
+    (hemt.body, hemt.lambda) = (None, 0.0);
+    assert!(hemt.static_v_ds(1000.0, 7.0, 25.0).is_err());
+    // Without a body diode the off device conducts in reverse once V_GD passes the threshold:
+    // −v ≈ V_th − V_GS plus the overdrive.
+    let (v, i_b) = hemt.static_v_ds(-10.0, -4.0, 25.0).unwrap();
+    assert!(-v > 9.0 && -v < 11.0 && i_b == 0.0, "{v}");
+}
+
+// --- integration ---
+
+/// Series RLC discharge: closed form of the damped oscillation, and the order of the method.
+#[test]
+fn rlc_ringdown_matches_the_closed_form() {
+    let (r, l, c, v0) = (0.5f64, 20e-9f64, 200e-12f64, 100.0f64);
+    let mut ckt = Circuit::new();
+    let a = ckt.add_node("a");
+    let b = ckt.add_node("b");
+    ckt.capacitor("C", a, GND, c, v0)
+        .inductor("L", a, b, l, 0.0)
+        .resistor("R", b, GND, r);
+    let t_stop = 100e-9;
+    let (alpha, w0) = (r / (2.0 * l), 1.0 / (l * c).sqrt());
+    let wd = (w0 * w0 - alpha * alpha).sqrt();
+    let exact = |t: f64| v0 * (-alpha * t).exp() * ((wd * t).cos() + alpha / wd * (wd * t).sin());
+    let error = |rel_tol: f64| {
+        let mut o = DetailedOptions::new(0.0, t_stop);
+        (o.rel_tol, o.abs_tol_v, o.abs_tol_i) = (rel_tol, 1e-9, 1e-9);
+        let res = DetailedCircuit::new(ckt.clone()).run(&o).unwrap();
+        let e = res
+            .times
+            .iter()
+            .zip(&res.node_voltages[0])
+            .skip(1)
+            .map(|(t, v)| (v - exact(*t)).abs())
+            .fold(0.0, f64::max);
+        (e, res.steps_accepted as f64)
+    };
+    let (e1, n1) = error(1e-5);
+    let (e2, n2) = error(1e-7);
+    assert!(e2 < 2e-2, "error {e2} V of 100 V at rel_tol 1e-7");
+    // Order 2 of TR-BDF2: the error falls with the square of the step count.
+    let order = (e1 / e2).ln() / (n2 / n1).ln();
+    assert!((1.8..2.2).contains(&order), "order {order}");
+}
+
+/// A constant current into the output capacitance: t(v) = Q_oss(v)/I exactly, for any C(v).
+#[test]
+fn constant_current_charges_the_output_capacitance() {
+    let mut m = reference_mosfet();
+    m.c_gs = 1e-6; // holds the gate at 0 V, so C_GD sees V_DS (C_GD/C_GS < 4e-4)
+    let mut c = Circuit::new();
+    let d = c.add_node("d");
+    c.current_source("I", GND, d, dc(2.0));
+    let mut dut = DetailedCircuit::new(c);
+    let drive = GateDrive {
+        v_on: 15.0,
+        v_off: 0.0,
+        r_g_on: 1.0,
+        r_g_off: 1.0,
+        t_edge: 1e-9,
+    };
+    dut.mosfet(
+        "Q",
+        d,
+        GND,
+        &m,
+        &Package::default(),
+        &drive,
+        &GateSignal::constant(false),
+        25.0,
+        DeviceStart::default(),
+    )
+    .unwrap();
+    let res = dut.run(&DetailedOptions::new(0.0, 100e-9)).unwrap();
+    let v = &res.devices[0].v_ds;
+    for t in [10e-9, 30e-9, 60e-9, 100e-9] {
+        let v_t = res.value_at(v, t);
+        // 1e-3: the gate moves by up to 20 mV through C_GD, plus linear interpolation.
+        close(m.q_oss(v_t), 2.0 * t, 1e-3, "Q_oss(v(t)) = I·t");
+    }
+    // The charging current is no heat; all energy is in the capacitance.
+    let last = |y: &[f64]| y[y.len() - 1];
+    assert!(last(&res.devices[0].e_heat).abs() < 1e-12);
+    close(
+        last(&res.devices[0].e_terminal),
+        m.e_oss(last(v)),
+        1e-3,
+        "E_oss",
+    );
+}
+
+/// Miller plateau of the turn-on with a constant load current and a constant C_GD. While v_ds
+/// falls in saturation the gate stays at V_pl = V_th + (I/k)^(1/α), and the whole gate current
+/// (V_drive − V_pl)/R_G flows through C_GD: dv_ds/dt = −(V_drive − V_pl)/(R_G·C_GD).
+#[test]
+fn miller_plateau_slope() {
+    let mut m = reference_mosfet();
+    (m.lambda, m.body) = (0.0, None);
+    m.c_gd = CapacitanceCurve::constant(50e-12);
+    m.c_ds = CapacitanceCurve::constant(1e-15);
+    let (i, r_g) = (20.0, 100.0);
+    let mut c = Circuit::new();
+    let d = c.add_node("d");
+    c.current_source("I", GND, d, dc(i));
+    // Holds v_ds at 400 V like an ideal freewheeling diode until the channel takes the current.
+    let bus = c.add_node("bus");
+    c.voltage_source("V", bus, GND, dc(400.0));
+    let clamp = DiodeModel {
+        v_f0: 0.0,
+        v_f0_tc: 0.0,
+        r_f: 1e-3,
+        r_f_tc: 0.0,
+        v_smooth: 0.01,
+        c_j: None,
+        recovery: None,
+    };
+    let mut dc = DetailedCircuit::new(c);
+    let on = DeviceStart {
+        v_ds: -0.02,
+        i_d: -i,
+        i_body: i,
+    };
+    dc.diode("D", d, bus, &clamp, 25.0, on).unwrap();
+    let drive = GateDrive {
+        v_on: 15.0,
+        v_off: 0.0,
+        r_g_on: r_g - m.r_g_int,
+        r_g_off: r_g - m.r_g_int,
+        t_edge: 1e-9,
+    };
+    let signal = GateSignal {
+        start_on: false,
+        edges: vec![(5e-9, true)],
+    };
+    let start = DeviceStart {
+        v_ds: 400.02,
+        ..DeviceStart::default()
+    };
+    dc.mosfet(
+        "Q",
+        d,
+        GND,
+        &m,
+        &Package::default(),
+        &drive,
+        &signal,
+        25.0,
+        start,
+    )
+    .unwrap();
+    let res = dc.run(&DetailedOptions::new(0.0, 800e-9)).unwrap();
+    let q = res.device("Q").unwrap();
+    let at = |y: &[f64], level: f64| {
+        let k = y.iter().position(|v| *v <= level).unwrap();
+        res.times[k - 1]
+            + (res.times[k] - res.times[k - 1]) * (y[k - 1] - level) / (y[k - 1] - y[k])
+    };
+    // The discharge current of C_GD itself (0.09 A of 20 A) adds to the channel current.
+    let v_pl = 5.0 + (i / 6.0f64).powf(1.0 / 1.6);
+    let slope = (15.0 - v_pl) / (r_g * 50e-12);
+    let (t1, t2) = (at(&q.v_ds, 300.0), at(&q.v_ds, 100.0));
+    close(res.value_at(&q.v_gs, 0.5 * (t1 + t2)), v_pl, 2e-3, "V_pl");
+    close(200.0 / (t2 - t1), slope, 2e-3, "dv/dt");
+}
+
+/// The fitted recovery parameters give back the datasheet's I_RM and Q_rr when the diode is
+/// commutated with the datasheet's di/dt.
+#[test]
+fn recovery_reproduces_its_test_point() {
+    let p = RecoveryPoint {
+        i_f: 50.0,
+        di_dt: 1e9,
+        q_rr: 400e-9,
+        i_rm: 14.0,
+    };
+    let rec = Recovery::from_datasheet(&p).unwrap();
+    let d = DiodeModel {
+        v_f0: 1.0,
+        v_f0_tc: 0.0,
+        r_f: 0.005,
+        r_f_tc: 0.0,
+        v_smooth: 0.02,
+        c_j: None,
+        recovery: Some(rec),
+    };
+    // A stiff reverse voltage behind an inductance forces di/dt = V/L until the diode blocks.
+    let (v_r, l) = (1000.0, 1000.0 / 1e9);
+    let mut c = Circuit::new();
+    let bus = c.add_node("bus");
+    let k = c.add_node("k");
+    c.voltage_source("V", bus, GND, dc(v_r))
+        .inductor("L", bus, k, l, -p.i_f)
+        // Takes the inductor current when the diode blocks (2 V while the diode conducts).
+        .resistor("R", k, GND, 1e4);
+    let mut ckt = DetailedCircuit::new(c);
+    let start = DeviceStart {
+        v_ds: -1.25,
+        i_d: -p.i_f,
+        i_body: p.i_f,
+    };
+    ckt.diode("D", GND, k, &d, 25.0, start).unwrap();
+    let mut o = DetailedOptions::new(0.0, 0.3e-6);
+    o.h_max = 0.1e-9;
+    let res = ckt.run(&o).unwrap();
+    let i = &res.device("D").unwrap().i_body;
+    // The peak: the diode starts to block when i reaches −I_RM. di/dt falls by the diode drop
+    // (1 V of 1000 V).
+    let i_min = i.iter().copied().fold(f64::INFINITY, f64::min);
+    close(-i_min, p.i_rm, 1e-2, "I_RM");
+    let k0 = i.iter().position(|x| *x <= 0.0).unwrap();
+    let k_min = i.iter().position(|x| *x == i_min).unwrap();
+    // Triangle up to the peak; the tail is exponential with τ_rr only for a diode that is
+    // clamped, here the inductance and the 10 kΩ keep part of the current: check the triangle
+    // and τ_rr·I_RM separately.
+    let q1: f64 = (k0 + 1..=k_min)
+        .map(|k| -0.5 * (i[k] + i[k - 1]) * (res.times[k] - res.times[k - 1]))
+        .sum();
+    let tau_rr = rec.tau * rec.t_m / (rec.tau + rec.t_m);
+    close(q1 + tau_rr * p.i_rm, p.q_rr, 1e-2, "Q_rr");
+    // The four values must belong together.
+    assert!(Recovery::from_datasheet(&RecoveryPoint { q_rr: 90e-9, ..p }).is_err());
+}
+
+// --- double pulse ---
+
+/// Same bridge, same equations, other program: ngspice 42 (`tests/ngspice/double_pulse.py`).
+/// ngspice moves by < 2e-5 when its largest step is halved. The tolerances cover the local
+/// error control here (rel_tol 1e-5) and the linear interpolation of the limits.
+#[test]
+fn double_pulse_agrees_with_ngspice() {
+    let r = reference_bridge().run().unwrap();
+    close(r.on.energy, 1.97262e-4, 5e-4, "E_on");
+    close(r.on.t_start, 5.3925e-9, 2e-3, "start of E_on");
+    close(r.on.t_end, 5.7469e-8, 1e-3, "end of E_on");
+    close(r.on.dv_dt, 1.42060e10, 1e-3, "dv/dt on");
+    close(r.on.i_d_peak, 88.075, 5e-4, "I_D peak");
+    close(r.freewheel_v_peak, 636.74, 5e-4, "freewheel peak");
+    close(r.freewheel_v_gs_peak.unwrap(), 6.1979, 5e-4, "Miller bump");
+    close(r.off.energy, 9.0604e-5, 1e-3, "E_off");
+    close(r.off.t_end, 4.9727e-8, 1e-3, "end of E_off");
+    close(r.off.dv_dt, 2.55781e10, 1e-3, "dv/dt off");
+    close(r.off.v_ds_peak, 526.33, 5e-4, "V_DS peak");
+}
+
+/// The heat of a turn-on exceeds the measured E_on by the energy that was stored in the output
+/// capacitance (closed-form integral of the C(v) curves).
+#[test]
+fn turn_on_heat_contains_the_stored_energy() {
+    let bridge = reference_bridge();
+    let r = bridge.run().unwrap();
+    let m = &bridge.dut;
+    // v_ds before the edge: bus + diode drop + loop resistance; C_GD sees v_ds − v_gs, which
+    // changes from v_ds + 4 V to v_on − 15 V.
+    let v0 = 400.0 + 2.5 + 0.02 * 30.0 + 0.1 * 30.0;
+    let want = m.c_ds.energy(v0);
+    let diff = r.on.heat - r.on.energy;
+    let gd = 0.02e-9 * 0.5 * v0 * v0; // C_GD at its high-voltage value: a lower bound
+    assert!(
+        diff > want + gd - 2e-7 && diff < want + m.c_gd.energy(v0 + 4.0) + 2e-7,
+        "{diff:e} vs {want:e} + {gd:e}"
+    );
+}
+
+/// Energy balance of a whole run: sources = heat + resistor + change of the stored energies.
+#[test]
+fn energy_is_conserved() {
+    // Common source inductance and a parallel load capacitance, to have every element in.
+    let mut bridge = reference_bridge();
+    bridge.package.kelvin_source = false;
+    bridge.package.l_s = 1e-9;
+    bridge.c_load = 50e-12;
+    bridge.rel_tol = 1e-6;
+    let r = bridge.run().unwrap();
+    let m = &bridge.dut;
+    for res in [&r.turn_on, &r.turn_off] {
+        // ∫ over the accepted points by the trapezoidal rule.
+        let int = |f: &dyn Fn(usize) -> f64| -> f64 {
+            (1..res.times.len())
+                .map(|k| 0.5 * (f(k) + f(k - 1)) * (res.times[k] - res.times[k - 1]))
+                .sum()
+        };
+        let n = res.times.len() - 1;
+        let v_sw = &res.node_voltages[1];
+        // Elements in the order of the template: V_bus, I_load, R_loop, L_loop, C_load.
+        let (i_bus, i_r, i_l) = (
+            &res.element_currents[0],
+            &res.element_currents[2],
+            &res.element_currents[3],
+        );
+        // The load current, and the gate current that returns through the source inductance of
+        // the tested device (its power at the chip is taken off the heat below).
+        // Nodes: bus, sw, p, loop, dut.d, dut.s.
+        let v_ls = &res.node_voltages[5];
+        let i_g = &res.devices[0].i_g;
+        let supplied = int(&|k| -400.0 * i_bus[k] - (400.0 - v_sw[k]) * 30.0 + v_ls[k] * i_g[k]);
+        let r_loop = int(&|k| 0.1 * i_r[k] * i_r[k]);
+        let i_load_cap = |k: usize| 0.5 * 50e-12 * (400.0 - v_sw[k]).powi(2);
+        let mut stored = i_load_cap(n) - i_load_cap(0);
+        stored += 0.5 * 12e-9 * (i_l[n].powi(2) - i_l[0].powi(2));
+        // Package inductances of both devices follow in the element list: l_d, l_s, l_g.
+        for (j, l) in [
+            (5, 3e-9),
+            (6, 1e-9),
+            (7, 4e-9),
+            (8, 3e-9),
+            (9, 5e-9),
+            (10, 4e-9),
+        ] {
+            let i = &res.element_currents[j];
+            stored += 0.5 * l * (i[n].powi(2) - i[0].powi(2));
+        }
+        let mut heat = 0.0;
+        for d in &res.devices {
+            heat += d.e_heat[n];
+            let e = |k: usize| {
+                m.c_ds.energy(d.v_ds[k])
+                    + m.c_gd.energy(d.v_ds[k] - d.v_gs[k])
+                    + 0.5 * m.c_gs * d.v_gs[k].powi(2)
+            };
+            stored += e(n) - e(0);
+            // The gate terminal absorbs v_gs·i_g (from the driver).
+            heat -= int(&|k| d.v_gs[k] * d.i_g[k]);
+        }
+        let residual = supplied - r_loop - stored - heat;
+        // 2e-5 of the turned-over energy: the quadrature over the accepted points.
+        assert!(
+            residual.abs() < 2e-5 * (supplied.abs() + stored.abs() + heat.abs()),
+            "residual {residual:e}: supplied {supplied:e}, stored {stored:e}, heat {heat:e}, loop {r_loop:e}"
+        );
+    }
+}
+
+/// Ringing after the turn-off: the loop inductance with the output capacitance of the device
+/// that has turned off (the other one conducts), f = 1/(2π·√(L·C)).
+#[test]
+fn turn_off_rings_at_the_loop_resonance() {
+    let mut bridge = reference_bridge();
+    bridge.dut.c_ds = CapacitanceCurve::constant(180e-12);
+    bridge.dut.c_gd = CapacitanceCurve::constant(20e-12);
+    // Gate held stiffly, so that C_GD lies parallel to C_DS.
+    (bridge.drive.r_g_off, bridge.dut.r_g_int, bridge.package.l_g) = (0.1, 0.0, 0.0);
+    (bridge.r_loop, bridge.t_window) = (0.02, 200e-9);
+    let r = bridge.run().unwrap();
+    let v = &r.turn_off.device("dut").unwrap().v_ds;
+    // Rising crossings of the final value, late in the run.
+    let t = &r.turn_off.times;
+    let mean = 400.0 + 2.5 + 0.02 * 30.0 + 0.02 * 30.0;
+    let up: Vec<f64> = (1..t.len())
+        .filter(|&k| t[k] > 60e-9 && v[k - 1] < mean && v[k] >= mean)
+        .map(|k| t[k - 1] + (mean - v[k - 1]) / (v[k] - v[k - 1]) * (t[k] - t[k - 1]))
+        .collect();
+    let f = (up.len() - 1) as f64 / (up[up.len() - 1] - up[0]);
+    // L = loop + drain and source inductance of both devices, C = C_DS + C_GD.
+    let l = 12e-9 + 2.0 * (3e-9 + 5e-9);
+    let want = 1.0 / (2.0 * std::f64::consts::PI * (l * 200e-12f64).sqrt());
+    assert!(up.len() > 4, "{} periods", up.len());
+    close(f, want, 1e-2, "ringing frequency");
+}
+
+/// A common source inductance slows the current rise, a larger gate resistor the whole edge.
+#[test]
+fn gate_drive_and_package_act_in_the_right_direction() {
+    let base = reference_bridge();
+    let e = |b: &DoublePulse| {
+        let r = b.run().unwrap();
+        (r.on.energy + r.off.energy, r.on.di_dt)
+    };
+    let (e0, di0) = e(&base);
+    let mut slow = base.clone();
+    (slow.drive.r_g_on, slow.drive.r_g_off) = (20.0, 20.0);
+    assert!(e(&slow).0 > 1.3 * e0);
+    let mut common = base.clone();
+    common.package.kelvin_source = false;
+    let (e1, di1) = e(&common);
+    assert!(e1 > e0 && di1 < 0.8 * di0, "{e1:e} {e0:e} {di1:e} {di0:e}");
+}
+
+#[test]
+fn schottky_diode_has_no_recovery_loss() {
+    let mut bridge = reference_bridge();
+    bridge.freewheel = Freewheel::Diode(DiodeModel {
+        v_f0: 0.9,
+        v_f0_tc: 0.0,
+        r_f: 0.03,
+        r_f_tc: 0.0,
+        v_smooth: 0.05,
+        c_j: Some(curve(1e-9, 0.1e-9, 100.0)),
+        recovery: None,
+    });
+    let r = bridge.run().unwrap();
+    let with_recovery = reference_bridge().run().unwrap();
+    assert!(r.e_rec.abs() < 1e-7, "{:e}", r.e_rec);
+    assert!(r.on.energy < with_recovery.on.energy);
+    assert!(r.freewheel_v_gs_peak.is_none());
+}
+
+#[test]
+fn tables_hold_the_single_runs() {
+    let mut bridge = reference_bridge();
+    bridge.rel_tol = 1e-3;
+    let mut calls = 0;
+    let t = bridge
+        .tables(
+            &[10.0, 30.0],
+            &[300.0, 400.0],
+            &[25.0, 125.0],
+            &mut |k, n| {
+                calls += 1;
+                assert_eq!((k, n), (calls, 8));
+                Control::Continue
+            },
+        )
+        .unwrap();
+    (bridge.v_bus, bridge.t_j) = (300.0, 125.0);
+    let r = bridge.run().unwrap();
+    assert_eq!(
+        t.e_on.energy(30.0, 300.0, 125.0).unwrap().value,
+        r.on.energy
+    );
+    assert_eq!(
+        t.e_off.energy(30.0, 300.0, 125.0).unwrap().value,
+        r.off.energy
+    );
+    assert_eq!(t.e_rec.energy(30.0, 300.0, 125.0).unwrap().value, r.e_rec);
+    let stop = bridge.tables(&[10.0], &[400.0], &[25.0], &mut |_, _| Control::Stop);
+    assert_eq!(stop.unwrap_err(), Error::Cancelled);
+}
+
+// --- window into an ideal run ---
+
+/// Boost half bridge 200 V → 400 V, 100 kHz, with dead time.
+fn ideal_boost(t_dead: f64) -> (Circuit, SwitchingResult) {
+    let mut gate = Pwm::new(100e3, 0.5);
+    gate.t_dead = t_dead;
+    let mut c = Circuit::new();
+    let vin = c.add_node("in");
+    let sw = c.add_node("sw");
+    let bus = c.add_node("bus");
+    c.voltage_source("V_in", vin, GND, dc(200.0))
+        .inductor("L", vin, sw, 200e-6, 27.5)
+        .capacitor("C_bus", bus, GND, 50e-6, 400.0)
+        .resistor("R_load", bus, GND, 400.0 / 15.0)
+        .mosfet("Q1", sw, GND, 0.04, 1e8, gate.clone(), 0.02, 2.5)
+        .mosfet("Q2", bus, sw, 0.04, 1e8, gate.complement(), 0.02, 2.5);
+    let run = c
+        .switching_transient(&SwitchingOptions::new(40e-6, 0.1e-6), None)
+        .unwrap();
+    (c, run)
+}
+
+fn window(t_start: f64, t_stop: f64) -> DetailWindow {
+    let device = |element: &str| WindowDevice {
+        element: element.into(),
+        t_j: 25.0,
+        kind: WindowDeviceKind::Mosfet {
+            body: Some(format!("{element}.body")),
+            model: Box::new(reference_mosfet()),
+            package: reference_bridge().package,
+            drive: reference_bridge().drive,
+        },
+    };
+    DetailWindow {
+        t_start,
+        t_stop,
+        t_dead: 0.0,
+        devices: vec![device("Q1"), device("Q2")],
+    }
+}
+
+/// The window around a turn-on of the low-side switch shows the edge of the double-pulse test
+/// at the same current and voltage, between the states of the ideal run.
+#[test]
+fn window_shows_the_real_edge_of_an_ideal_run() {
+    let (c, run) = ideal_boost(200e-9);
+    // Second turn-on of Q1: period start 10 µs plus the dead time.
+    let t_on = 10.2e-6;
+    let res = window(t_on - 150e-9, t_on + 400e-9).run(&c, &run).unwrap();
+    let q1 = res.device("Q1").unwrap();
+    let at = |y: &[f64], t: f64| res.value_at(y, t);
+    // Before the edge Q1 blocks the bus plus a diode drop, after it it conducts like in the
+    // ideal run.
+    assert!(at(&q1.v_ds, t_on) > 400.0 && at(&q1.v_gs, t_on) < -3.9);
+    // Nothing damps the ringing of the package inductances with C_oss but the devices: compare
+    // the mean over many periods (about 10 ns each) with the ideal run at the middle.
+    let (a, b) = (t_on + 200e-9, t_on + 400e-9);
+    let mean = |y: &[f64]| {
+        let n = 4000;
+        (0..n)
+            .map(|k| at(y, a + (b - a) * (k as f64 + 0.5) / n as f64))
+            .sum::<f64>()
+            / n as f64
+    };
+    let j = c.elements.iter().position(|e| e.name == "Q1").unwrap();
+    let i_ideal = run.value_at(&run.element_currents[j], 0.5 * (a + b));
+    close(mean(&q1.i_d), i_ideal, 0.02, "current after the edge");
+    close(mean(&q1.v_ds), 0.04 * i_ideal, 0.03, "on-state voltage");
+    // E_on of the double pulse at this current, bus voltage and without the loop inductance and
+    // resistance (the bus capacitor sits right at the bridge here).
+    let i_l = run.value_at(run.current(&c, "L").unwrap(), t_on);
+    let v_bus = run.value_at(&run.node_voltages[2], t_on);
+    let mut dp = reference_bridge();
+    (dp.i_load, dp.v_bus, dp.l_loop, dp.r_loop) = (i_l, v_bus, 1e-12, 0.0);
+    let r = dp.run().unwrap();
+    let e = at(&q1.e_terminal, t_on + r.on.t_end) - at(&q1.e_terminal, t_on + r.on.t_start);
+    close(e, r.on.energy, 5e-3, "E_on in the window");
+}
+
+/// The gates follow the recorded edges; `t_dead` delays turn-on edges only, and an on-pulse
+/// that it swallows disappears.
+#[test]
+fn window_gates_follow_the_run() {
+    let (c, run) = ideal_boost(0.0);
+    // Edge pair at 15 µs: Q1 off, Q2 on at the same instant.
+    let mut w = window(14.8e-6, 15.4e-6);
+    let shoot = w.run(&c, &run).unwrap();
+    w.t_dead = 100e-9;
+    let safe = w.run(&c, &run).unwrap();
+    let peak = |r: &jouleon_core::circuit::detailed::DetailedResult| {
+        r.device("Q2")
+            .unwrap()
+            .i_d
+            .iter()
+            .copied()
+            .fold(0.0, f64::max)
+    };
+    assert!(
+        peak(&shoot) > peak(&safe) + 1.0,
+        "{} {}",
+        peak(&shoot),
+        peak(&safe)
+    );
+    let q2 = safe.device("Q2").unwrap();
+    assert!(safe.value_at(&q2.v_gs, 15.09e-6) < 0.0);
+    assert!(safe.value_at(&q2.v_gs, 15.35e-6) > 14.0);
+    // A start inside the delay: the turn-on is still ahead.
+    let mut late = window(15.05e-6, 15.4e-6);
+    late.t_dead = 100e-9;
+    let r = late.run(&c, &run).unwrap();
+    let q2 = r.device("Q2").unwrap();
+    assert!(q2.v_gs[0] < -3.9 && r.value_at(&q2.v_gs, 15.35e-6) > 14.0);
+}
+
+// --- bad input ---
+
+#[test]
+fn bad_input_is_an_error() {
+    let (c, run) = ideal_boost(200e-9);
+    let is_invalid = |r: Result<_, Error>| match r {
+        Err(Error::InvalidParameter(m)) => m,
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("accepted"),
+    };
+    // Outside the run, unknown name, missing model, wrong kind.
+    is_invalid(window(39e-6, 41e-6).circuit(&c, &run));
+    let mut w = window(10e-6, 11e-6);
+    w.devices[0].element = "Q9".into();
+    is_invalid(w.circuit(&c, &run));
+    let mut w = window(10e-6, 11e-6);
+    w.devices.pop();
+    assert!(is_invalid(w.circuit(&c, &run)).contains("Q2"));
+    let mut w = window(10e-6, 11e-6);
+    w.devices[0].element = "Q1.body".into();
+    is_invalid(w.circuit(&c, &run));
+    let mut w = window(10e-6, 11e-6);
+    w.t_dead = f64::NAN;
+    is_invalid(w.circuit(&c, &run));
+    // An ideal switch in the linear part, a jumping source.
+    let o = DetailedOptions::new(0.0, 1e-6);
+    assert!(matches!(
+        DetailedCircuit::new(c).run(&o),
+        Err(Error::Unsupported(_))
+    ));
+    let mut jump = Circuit::new();
+    let a = jump.add_node("a");
+    let step = Waveform::Step {
+        v0: 0.0,
+        v1: 1.0,
+        t0: 0.5e-6,
+    };
+    jump.add("V", a, GND, ElementKind::VoltageSource(step));
+    let jump = DetailedCircuit::new(jump);
+    assert!(matches!(jump.run(&o), Err(Error::InvalidParameter(_))));
+    // Double pulse: window too short, load current beyond the saturation current, bad values.
+    let mut short = reference_bridge();
+    short.t_window = 20e-9;
+    assert!(matches!(short.run(), Err(Error::InvalidParameter(_))));
+    let mut weak = reference_bridge();
+    (weak.dut.lambda, weak.i_load) = (0.0, 1e4);
+    assert!(matches!(weak.run(), Err(Error::InvalidParameter(_))));
+    for v in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let mut b = reference_bridge();
+        b.v_bus = v;
+        assert!(matches!(b.run(), Err(Error::InvalidParameter(_))));
+        let mut b = reference_bridge();
+        b.dut.r_ds_on_25 = v;
+        assert!(matches!(b.run(), Err(Error::InvalidParameter(_))));
+    }
+    // No gate resistance at all.
+    let mut b = reference_bridge();
+    (b.drive.r_g_on, b.dut.r_g_int) = (0.0, 0.0);
+    assert!(matches!(b.run(), Err(Error::InvalidParameter(_))));
+}

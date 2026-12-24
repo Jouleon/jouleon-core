@@ -4,6 +4,21 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Detailed transient (module `circuit::detailed`): real switching edges next to the ideal
+  switches of the switching transient. `MosfetModel` has a channel current that depends on V_GS
+  and V_DS, voltage-dependent capacitances and a body diode with reverse recovery, all from
+  datasheet values; `DetailedCircuit` solves it with gate drivers and package inductances
+  (variable-step TR-BDF2, Newton in every step).
+- `DoublePulse`: turn-on and turn-off of a half bridge at one current, voltage and temperature
+  with E_on, E_off, E_rec, slopes and peaks; `DoublePulse::tables` gives the energies as
+  `SwitchingEnergyTable`s for the fast simulation.
+- `DetailWindow`: a short window of a `SwitchingResult` again with the real devices, started
+  from the currents and voltages of the ideal run.
+
 ## [3.3.0] - 2026-12-24
 
 ### Added

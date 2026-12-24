@@ -70,6 +70,7 @@ mod analysis;
 pub mod control;
 pub mod control_design;
 pub mod coupled;
+pub mod detailed;
 pub mod electro_thermal;
 pub mod losses;
 pub(crate) mod lu;

@@ -1,0 +1,402 @@
+//! Double-pulse test of a half bridge with the detailed device models.
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    bad, DetailedCircuit, DetailedOptions, DetailedResult, DeviceStart, DeviceTrace, DiodeModel,
+    GateDrive, GateSignal, MosfetModel, Package,
+};
+use crate::circuit::{Circuit, Control, NodeId, Waveform};
+use crate::losses::SwitchingEnergyTable;
+use crate::{Error, Result};
+
+/// End of E_on: v_ds has fallen to this fraction of the bus voltage above its on-state value
+/// (dimensionless).
+pub const VOLTAGE_LIMIT: f64 = 0.02;
+/// End of E_off: i_d has fallen to this fraction of the load current (dimensionless).
+pub const CURRENT_LIMIT: f64 = 0.02;
+/// Time before the gate command, as a fraction of the window (dimensionless).
+const LEAD_FRACTION: f64 = 0.05;
+
+/// Device that carries the load current while the tested device is off.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Freewheel {
+    /// A MOSFET held off by its driver (synchronous half bridge during the dead time).
+    Mosfet {
+        /// Device model.
+        model: Box<MosfetModel>,
+        /// Package inductances.
+        package: Package,
+        /// Gate drive; the gate stays at `v_off` behind `r_g_off`.
+        drive: GateDrive,
+    },
+    /// A diode.
+    Diode(DiodeModel),
+}
+
+/// Double-pulse test: a half bridge on a stiff bus with the tested device (`dut`) at the low
+/// side, the freewheeling device at the high side and an inductive load from the bus to the
+/// switching node. This is also the commutation of a boost converter (tested device = low-side
+/// switch) and, mirrored, of a buck converter.
+///
+/// The load inductor of a real test is large, so its current is constant during an edge: it is
+/// a current source here. The turn-off at the end of the first pulse and the turn-on at the
+/// start of the second then happen at exactly `i_load`, and each edge is a run of its own that
+/// starts from the static state before it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DoublePulse {
+    /// Bus voltage in V (> 0).
+    pub v_bus: f64,
+    /// Load current in A (> 0).
+    pub i_load: f64,
+    /// Junction temperature of both devices in °C.
+    pub t_j: f64,
+    /// Tested device.
+    pub dut: MosfetModel,
+    /// Package of the tested device.
+    pub package: Package,
+    /// Gate drive of the tested device.
+    pub drive: GateDrive,
+    /// Freewheeling device.
+    pub freewheel: Freewheel,
+    /// Stray inductance of the commutation loop without the packages in H (> 0).
+    pub l_loop: f64,
+    /// Resistance of the commutation loop in Ω (≥ 0), damps the ringing.
+    pub r_loop: f64,
+    /// Parallel capacitance of the load inductor in F (≥ 0).
+    pub c_load: f64,
+    /// Simulated time after the gate command per edge in s (> 0).
+    pub t_window: f64,
+    /// Relative tolerance of the solver ([`DetailedOptions::rel_tol`], > 0).
+    pub rel_tol: f64,
+}
+
+/// Figures of one edge of the tested device. Times are relative to the gate command.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EdgeFigures {
+    /// Start of the energy integral in s: v_gs has made 10 % of its swing.
+    pub t_start: f64,
+    /// End of the energy integral in s ([`VOLTAGE_LIMIT`], [`CURRENT_LIMIT`]).
+    pub t_end: f64,
+    /// ∫ v_ds·i_d dt between these times in J: E_on or E_off as a double-pulse test measures it
+    /// ([`DeviceTrace::e_terminal`]).
+    pub energy: f64,
+    /// Heat in the chip between these times in J ([`DeviceTrace::e_heat`]). At turn-on it is
+    /// larger than `energy` by the energy stored in the output capacitance, at turn-off
+    /// smaller; the sums over both edges agree.
+    pub heat: f64,
+    /// Mean slope |dv_ds/dt| between 10 % and 90 % of the bus voltage in V/s.
+    pub dv_dt: f64,
+    /// Mean slope |di_d/dt| between 10 % and 90 % of the load current in A/s.
+    pub di_dt: f64,
+    /// Largest v_ds of the tested device in V.
+    pub v_ds_peak: f64,
+    /// Largest i_d of the tested device in A.
+    pub i_d_peak: f64,
+}
+
+/// Result of [`DoublePulse::run`]. The tested device is called `dut` in the waveforms, the
+/// freewheeling one `freewheel`; t = 0 is the gate command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DoublePulseResult {
+    /// Waveforms of the turn-on.
+    pub turn_on: DetailedResult,
+    /// Waveforms of the turn-off.
+    pub turn_off: DetailedResult,
+    /// Figures of the turn-on.
+    pub on: EdgeFigures,
+    /// Figures of the turn-off.
+    pub off: EdgeFigures,
+    /// Heat in the freewheeling device in J from the zero crossing of its current at the
+    /// turn-on of the tested device to the end of the window (reverse recovery).
+    pub e_rec: f64,
+    /// Largest voltage of the freewheeling device at the turn-on in V.
+    pub freewheel_v_peak: f64,
+    /// Largest gate voltage of the freewheeling MOSFET at the turn-on in V (`None` for a
+    /// diode). Above its threshold the bridge has a parasitic turn-on.
+    pub freewheel_v_gs_peak: Option<f64>,
+}
+
+/// Switching energies on a grid, result of [`DoublePulse::tables`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchingTables {
+    /// Turn-on energy of the tested device in J.
+    pub e_on: SwitchingEnergyTable,
+    /// Turn-off energy of the tested device in J.
+    pub e_off: SwitchingEnergyTable,
+    /// Recovery energy of the freewheeling device in J.
+    pub e_rec: SwitchingEnergyTable,
+}
+
+/// First time at or after `t_from` at which `y` crosses `level` in the direction `rising`
+/// (or is already beyond it), linear between the points.
+fn crossing(t: &[f64], y: &[f64], t_from: f64, level: f64, rising: bool) -> Option<f64> {
+    let beyond = |v: f64| if rising { v >= level } else { v <= level };
+    let k = (0..t.len()).find(|&k| t[k] >= t_from && beyond(y[k]))?;
+    if k == 0 || beyond(y[k - 1]) {
+        return Some(t[k]);
+    }
+    let f = (level - y[k - 1]) / (y[k] - y[k - 1]);
+    Some((t[k - 1] + f * (t[k] - t[k - 1])).max(t_from))
+}
+
+fn maximum(y: &[f64]) -> f64 {
+    y.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+}
+
+impl DoublePulse {
+    /// Checks the ranges documented on the fields ([`Error::InvalidParameter`]).
+    pub fn validate(&self) -> Result<()> {
+        let pos = [
+            ("v_bus (V)", self.v_bus),
+            ("i_load (A)", self.i_load),
+            ("l_loop (H)", self.l_loop),
+            ("t_window (s)", self.t_window),
+            ("rel_tol", self.rel_tol),
+        ];
+        for (n, v) in pos {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(bad(format!("double pulse: {n} must be finite and > 0")));
+            }
+        }
+        for (n, v) in [("r_loop (Ω)", self.r_loop), ("c_load (F)", self.c_load)] {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(bad(format!("double pulse: {n} must be finite and >= 0")));
+            }
+        }
+        Ok(())
+    }
+
+    /// The circuit before the edge to the state `on` of the tested device, commanded at t = 0.
+    fn circuit(&self, on: bool) -> Result<DetailedCircuit> {
+        let i = self.i_load;
+        // Before the turn-on the freewheeling device carries the load current.
+        let i_hs = if on { -i } else { 0.0 };
+        let i_ls = i + i_hs;
+        let mut c = Circuit::new();
+        let bus = c.add_node("bus");
+        let sw = c.add_node("sw");
+        let p = c.add_node("p");
+        let v_p = self.v_bus - self.r_loop * i_hs;
+        c.voltage_source(
+            "V_bus",
+            bus,
+            NodeId::GROUND,
+            Waveform::Dc { value: self.v_bus },
+        );
+        c.current_source("I_load", bus, sw, Waveform::Dc { value: i });
+        if self.r_loop > 0.0 {
+            let m = c.add_node("loop");
+            c.resistor("R_loop", bus, m, self.r_loop);
+            c.inductor("L_loop", m, p, self.l_loop, i_hs);
+        } else {
+            c.inductor("L_loop", bus, p, self.l_loop, i_hs);
+        }
+        // Static voltages before the edge.
+        let (v_hs, i_body, v_ls) = if on {
+            let (v, i_body) = match &self.freewheel {
+                Freewheel::Mosfet { model, drive, .. } => {
+                    model.static_v_ds(-i, drive.v_off, self.t_j)?
+                }
+                Freewheel::Diode(d) => (-d.static_voltage(i, self.t_j)?, i),
+            };
+            (v, i_body, v_p - v)
+        } else {
+            let (v, _) = self.dut.static_v_ds(i, self.drive.v_on, self.t_j)?;
+            (v_p - v, 0.0, v)
+        };
+        if self.c_load > 0.0 {
+            c.capacitor("C_load", bus, sw, self.c_load, self.v_bus - v_ls);
+        }
+        let mut dc = DetailedCircuit::new(c);
+        dc.mosfet(
+            "dut",
+            sw,
+            NodeId::GROUND,
+            &self.dut,
+            &self.package,
+            &self.drive,
+            &GateSignal {
+                start_on: !on,
+                edges: vec![(0.0, on)],
+            },
+            self.t_j,
+            DeviceStart {
+                v_ds: v_ls,
+                i_d: i_ls,
+                i_body: 0.0,
+            },
+        )?;
+        let start = DeviceStart {
+            v_ds: v_hs,
+            i_d: i_hs,
+            i_body,
+        };
+        match &self.freewheel {
+            Freewheel::Mosfet {
+                model,
+                package,
+                drive,
+            } => dc.mosfet(
+                "freewheel",
+                p,
+                sw,
+                model,
+                package,
+                drive,
+                &GateSignal::constant(false),
+                self.t_j,
+                start,
+            )?,
+            Freewheel::Diode(d) => dc.diode("freewheel", sw, p, d, self.t_j, start)?,
+        }
+        Ok(dc)
+    }
+
+    fn options(&self) -> DetailedOptions {
+        DetailedOptions {
+            rel_tol: self.rel_tol,
+            ..DetailedOptions::new(-LEAD_FRACTION * self.t_window, self.t_window)
+        }
+    }
+
+    fn figures(&self, r: &DetailedResult, on: bool) -> Result<EdgeFigures> {
+        let d = &r.devices[0];
+        let t = &r.times;
+        let find = |y: &[f64], from: f64, level: f64, rising: bool, what: &str| {
+            crossing(t, y, from, level, rising).ok_or_else(|| {
+                bad(format!(
+                    "double pulse: {what} not reached within t_window = {} s after the gate \
+                     command; the window is too short or the gate drive too weak",
+                    self.t_window
+                ))
+            })
+        };
+        let (g, vb, i) = (&self.drive, self.v_bus, self.i_load);
+        let swing = g.v_on - g.v_off;
+        let (t_start, t_end, dv, di);
+        if on {
+            t_start = find(&d.v_gs, 0.0, g.v_off + 0.1 * swing, true, "10 % of V_GS")?;
+            let (v_on, _) = self.dut.static_v_ds(i, g.v_on, self.t_j)?;
+            let v_end = v_on + VOLTAGE_LIMIT * vb;
+            t_end = find(&d.v_ds, t_start, v_end, false, "the on-state voltage")?;
+            let i10 = find(&d.i_d, 0.0, 0.1 * i, true, "10 % of the load current")?;
+            di = find(&d.i_d, i10, 0.9 * i, true, "90 % of the load current")? - i10;
+            let v90 = find(&d.v_ds, 0.0, 0.9 * vb, false, "90 % of the bus voltage")?;
+            dv = find(&d.v_ds, v90, 0.1 * vb, false, "10 % of the bus voltage")? - v90;
+        } else {
+            t_start = find(&d.v_gs, 0.0, g.v_off + 0.9 * swing, false, "90 % of V_GS")?;
+            let v10 = find(&d.v_ds, 0.0, 0.1 * vb, true, "10 % of the bus voltage")?;
+            let v90 = find(&d.v_ds, v10, 0.9 * vb, true, "90 % of the bus voltage")?;
+            dv = v90 - v10;
+            let i90 = find(&d.i_d, v10, 0.9 * i, false, "90 % of the load current")?;
+            di = find(&d.i_d, i90, 0.1 * i, false, "10 % of the load current")? - i90;
+            t_end = find(
+                &d.i_d,
+                v90,
+                CURRENT_LIMIT * i,
+                false,
+                "the end of the current",
+            )?;
+        }
+        let between = |e: &[f64]| r.value_at(e, t_end) - r.value_at(e, t_start);
+        Ok(EdgeFigures {
+            t_start,
+            t_end,
+            energy: between(&d.e_terminal),
+            heat: between(&d.e_heat),
+            dv_dt: 0.8 * vb / dv,
+            di_dt: 0.8 * i / di,
+            v_ds_peak: maximum(&d.v_ds),
+            i_d_peak: maximum(&d.i_d),
+        })
+    }
+
+    /// Simulates both edges and evaluates them.
+    ///
+    /// Energy limits as in the double-pulse test of IGBTs (IEC 60747-9): E_on from 10 % of the
+    /// gate voltage swing to v_ds = on-state value + 2 % of the bus voltage, E_off from 90 % of
+    /// the gate swing to 2 % of the load current. Datasheets of MOSFETs often integrate
+    /// between other limits; the difference is small when the edge is steep.
+    ///
+    /// Errors: parameters out of range, a device that cannot carry `i_load`
+    /// ([`Error::InvalidParameter`]), an edge that does not finish within `t_window`
+    /// ([`Error::InvalidParameter`]), and those of [`DetailedCircuit::run`].
+    pub fn run(&self) -> Result<DoublePulseResult> {
+        self.validate()?;
+        let o = self.options();
+        let turn_on = self.circuit(true)?.run(&o)?;
+        let turn_off = self.circuit(false)?.run(&o)?;
+        let on = self.figures(&turn_on, true)?;
+        let off = self.figures(&turn_off, false)?;
+        let hs: &DeviceTrace = &turn_on.devices[1];
+        let e_rec = match crossing(&turn_on.times, &hs.i_d, 0.0, 0.0, true) {
+            Some(t0) => {
+                turn_on.value_at(&hs.e_heat, f64::INFINITY) - turn_on.value_at(&hs.e_heat, t0)
+            }
+            None => 0.0,
+        };
+        Ok(DoublePulseResult {
+            e_rec,
+            freewheel_v_peak: maximum(&hs.v_ds),
+            freewheel_v_gs_peak: match self.freewheel {
+                Freewheel::Mosfet { .. } => Some(maximum(&hs.v_gs)),
+                Freewheel::Diode(_) => None,
+            },
+            on,
+            off,
+            turn_on,
+            turn_off,
+        })
+    }
+
+    /// Runs the test on the grid `currents` (A) × `voltages` (V) × `temperatures` (°C) and
+    /// returns the energies as tables, which the loss evaluation of the ideal-switch simulation
+    /// interpolates. `progress` is called after every point with the number of finished points
+    /// and of all points; [`Control::Stop`] ends the call with [`Error::Cancelled`].
+    ///
+    /// Errors: those of [`DoublePulse::run`] and of [`SwitchingEnergyTable::new`] (grids
+    /// strictly increasing).
+    pub fn tables(
+        &self,
+        currents: &[f64],
+        voltages: &[f64],
+        temperatures: &[f64],
+        progress: &mut dyn FnMut(usize, usize) -> Control,
+    ) -> Result<SwitchingTables> {
+        let total = currents.len() * voltages.len() * temperatures.len();
+        let mut e: [Vec<f64>; 3] = Default::default();
+        for &t_j in temperatures {
+            for &v_bus in voltages {
+                for &i_load in currents {
+                    let r = Self {
+                        v_bus,
+                        i_load,
+                        t_j,
+                        ..self.clone()
+                    }
+                    .run()?;
+                    e[0].push(r.on.energy);
+                    e[1].push(r.off.energy);
+                    e[2].push(r.e_rec);
+                    if progress(e[0].len(), total) == Control::Stop {
+                        return Err(Error::Cancelled);
+                    }
+                }
+            }
+        }
+        let [e_on, e_off, e_rec] = e.map(|e| {
+            SwitchingEnergyTable::new(
+                currents.to_vec(),
+                voltages.to_vec(),
+                temperatures.to_vec(),
+                e,
+            )
+        });
+        Ok(SwitchingTables {
+            e_on: e_on?,
+            e_off: e_off?,
+            e_rec: e_rec?,
+        })
+    }
+}
