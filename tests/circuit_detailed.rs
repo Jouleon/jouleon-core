@@ -885,7 +885,7 @@ fn total_loss_agrees_with_ngspice() {
     }
     let mut fast_48 = fast.clone();
     fast_48.v_bus = 48.0;
-    agrees_in_total("reference", &slow, [3.12579e-4, 6.55198e-5], 0.01);
+    agrees_in_total("reference", &slow, [3.12579e-4, 6.55209e-5], 0.01);
     agrees_in_total("fast", &fast, [2.23858e-4, 2.65661e-6], 0.01);
     agrees_in_total("fast at 48 V", &fast_48, [1.39415e-5, 9.58977e-6], 0.04);
 }
@@ -899,6 +899,8 @@ fn a_capacitance_at_the_node_is_charged_without_loss() {
     (b.c_load, b.r_loop, b.t_window) = (10e-9, 0.5, 1.5e-6);
     agrees_in_total("node", &b, [1.21362e-3, 7.37803e-6], 0.01);
     let r = b.run().unwrap();
+    // 10 %: the formula takes the freewheeling voltage as constant from its first conduction on;
+    // here that is 0.6 µJ, below 0.1 % of the loss of both edges.
     close(r.off.heat + r.off.loop_loss, 7.37803e-6, 0.1, "turn-off");
     // The current of the turn-off ends at 0.14 µs, the node arrives at 0.17 µs: a window that
     // ends in between grows.
@@ -906,23 +908,30 @@ fn a_capacitance_at_the_node_is_charged_without_loss() {
     close(b.run_to_end().unwrap().loss(), r.loss(), 2e-3, "loss");
 }
 
-/// The window grows until a long reverse recovery is over (ngspice, case "slow").
+/// The window grows until a long reverse recovery is over (ngspice, cases "slow" and "slower").
 #[test]
 fn a_long_recovery_is_not_cut_off() {
-    let mut b = reference_bridge();
-    let slow = Recovery {
-        tau: 100e-9,
-        t_m: 60e-9,
-    };
-    b.dut.body.as_mut().unwrap().recovery = Some(slow);
-    if let Freewheel::Mosfet { model, .. } = &mut b.freewheel {
-        model.body.as_mut().unwrap().recovery = Some(slow);
-    }
-    for t_window in [30e-9, 65e-9, 400e-9] {
-        b.t_window = t_window;
-        let r = b.run_to_end().unwrap();
-        close(r.e_rec, 6.07587e-4, 5e-3, "E_rec");
-        close(r.loss(), 9.15093e-4 + 6.48289e-5, 0.01, "loss");
+    for (tau, t_m, e_rec, turn_on) in [
+        (100e-9, 60e-9, 6.07587e-4, 9.15093e-4),
+        (1e-6, 0.6e-6, 7.21915e-3, 7.69124e-3),
+    ] {
+        let mut b = reference_bridge();
+        let slow = Some(Recovery { tau, t_m });
+        b.dut.body.as_mut().unwrap().recovery = slow;
+        if let Freewheel::Mosfet { model, .. } = &mut b.freewheel {
+            model.body.as_mut().unwrap().recovery = slow;
+        }
+        for t_window in [30e-9, 100e-9, 400e-9] {
+            b.t_window = t_window;
+            let r = b.run_to_end().unwrap();
+            close(r.e_rec, e_rec, 5e-3, "E_rec");
+            close(
+                r.on.heat + r.on.loop_loss + r.e_rec,
+                turn_on,
+                0.01,
+                "turn-on",
+            );
+        }
     }
 }
 

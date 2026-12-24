@@ -59,6 +59,7 @@ FAST48 = FAST | dict(V_BUS=48.0)
 NODE = COLD | dict(C_LOAD=10e-9, R_LOOP=0.5, WINDOW=1.5e-6, STEP=(3e-11, 3e-4))
 # A body diode with a long recovery.
 SLOW = COLD | dict(TAU=100e-9, TM=60e-9, WINDOW=1.5e-6)
+SLOWER = COLD | dict(TAU=1e-6, TM=0.6e-6, WINDOW=5e-6, STEP=(5e-11, 1e-4))
 
 
 def overdrive(c, v_ds=0.0):
@@ -253,6 +254,6 @@ def case(name, values):
 
 
 if __name__ == "__main__":
-    cases = {"cold": COLD, "hot": HOT, "hemt": HEMT, "dibl": DIBL, "fast": FAST, "fast48": FAST48, "node": NODE, "slow": SLOW}
+    cases = {"cold": COLD, "hot": HOT, "hemt": HEMT, "dibl": DIBL, "fast": FAST, "fast48": FAST48, "node": NODE, "slow": SLOW, "slower": SLOWER}
     for n in sys.argv[1:] or cases:
         case(n, cases[n])

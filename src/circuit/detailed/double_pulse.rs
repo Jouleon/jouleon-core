@@ -24,13 +24,12 @@ const LEAKAGE_LIMIT: f64 = 1e-3;
 /// How often [`DoublePulse::run_to_end`] doubles the window for an edge that does not finish (count).
 const MAX_WINDOW_DOUBLINGS: usize = 12;
 
-/// Part of the loss that the last quarter of the recovery may add in
-/// [`DoublePulse::run_to_end`] (dimensionless).
-const RECOVERY_TAIL: f64 = 1e-3;
+/// Length of a reverse recovery in time constants of its decay (dimensionless): e⁻⁸ = 0.03 % of
+/// the charge are left.
+const RECOVERY_LENGTH: f64 = 8.0;
 
-/// Result of the edges of a window with the heat that it may cut off, or the level that an edge
-/// does not reach.
-type Edges = std::result::Result<(DoublePulseResult, Option<f64>), &'static str>;
+/// Result of the edges of a window, or what does not happen in it.
+type Edges = std::result::Result<DoublePulseResult, &'static str>;
 
 /// Device that carries the load current while the tested device is off.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -126,7 +125,9 @@ pub struct EdgeFigures {
     /// turn-on the heat of the freewheeling device is subtracted, because `e_rec` has it.
     ///
     /// Approximations: Q_oss at V_GS = 0, a constant voltage of the freewheeling device during the
-    /// ringing. Against the integrated heat
+    /// ringing (with a capacitance C at the node the turn-off is up to about ½·C·V_F0² too large).
+    /// The heat of the loop resistance and the freewheeling device while the current of the
+    /// turn-off falls, before `t_end`, is not counted: below 1 % of the loss of both edges. Against the integrated heat
     /// (ngspice, `tests/ngspice/double_pulse.py`) that is about a percent of the loss of both edges;
     /// with less damping, 10 mΩ in the loop, and a gate resistance of 1 Ω or less up to 13 %.
     ///
@@ -564,20 +565,33 @@ impl DoublePulse {
     /// carries more than 0.1 % of `i_load` at `v_bus` and `v_off` ([`Error::InvalidParameter`]), an edge that does not finish within `t_window`
     /// ([`Error::InvalidParameter`]), and those of [`DetailedCircuit::run`].
     pub fn run(&self) -> Result<DoublePulseResult> {
-        self.edges()?.map(|(r, _)| r).map_err(|what| {
-            bad(format!(
-                "double pulse: {what} not reached within t_window = {} s after the gate command; \
-                 the window is too short or the gate drive too weak",
-                self.t_window
-            ))
-        })
+        self.edges(false)?.map_err(|what| self.not_reached(what))
     }
 
-    /// Both edges and what the window may have cut off: the heat of the freewheeling device in the
-    /// last quarter of the time since the start of `e_rec` in J, `None` if the freewheeling device
-    /// does not conduct yet at the end of the turn-off. The inner error names the level that an
-    /// edge does not reach in the window.
-    fn edges(&self) -> Result<Edges> {
+    fn not_reached(&self, what: &str) -> Error {
+        bad(format!(
+            "double pulse: {what} not reached within t_window = {} s after the gate command; \
+             the window is too short or the gate drive too weak",
+            self.t_window
+        ))
+    }
+
+    /// Time constant in s with which the recovery current of the blocking freewheeling device
+    /// decays: dq/dt = −q/t_m − q/τ. 0 without recovery.
+    fn recovery_decay(&self) -> f64 {
+        let diode = match &self.freewheel {
+            Freewheel::Mosfet { model, .. } => model.body.as_ref(),
+            Freewheel::Diode(d) => Some(d),
+        };
+        diode
+            .and_then(|d| d.recovery)
+            .map_or(0.0, |r| r.tau * r.t_m / (r.tau + r.t_m))
+    }
+
+    /// Both edges; the inner error names the level that an edge does not reach in the window. With
+    /// `to_end` the reverse recovery must be over, too, and the freewheeling device conduct after
+    /// the turn-off.
+    fn edges(&self, to_end: bool) -> Result<Edges> {
         self.validate()?;
         self.check_blocking()?;
         let v_on = self.v_on_state()?;
@@ -594,15 +608,20 @@ impl DoublePulse {
         };
         let hs: &DeviceTrace = &turn_on.devices[1];
         let t_rec = crossing(&turn_on.times, &hs.i_d, 0.0, 0.0, true).unwrap_or(f64::INFINITY);
-        let t_stop = turn_on.times.last().copied().unwrap_or(t_rec);
-        let late = t_stop - 0.25 * (t_stop - t_rec).max(0.0);
-        let tail = turn_on.value_at(&hs.e_heat, t_stop) - turn_on.value_at(&hs.e_heat, late);
-        let tail = node_arrives(&turn_off, off.t_end).map(|_| tail);
+        if to_end {
+            let end = turn_on.times.last().copied().unwrap_or(0.0);
+            if t_rec.is_finite() && end < t_rec + RECOVERY_LENGTH * self.recovery_decay() {
+                return Ok(Err("the end of the reverse recovery"));
+            }
+            if node_arrives(&turn_off, off.t_end).is_none() {
+                return Ok(Err("the conduction of the freewheeling device"));
+            }
+        }
         let e_rec =
             turn_on.value_at(&hs.e_heat, f64::INFINITY) - turn_on.value_at(&hs.e_heat, t_rec);
         on.loop_loss = self.loop_loss(&turn_on, true, v_on, on.t_end, t_rec)?;
         off.loop_loss = self.loop_loss(&turn_off, false, v_on, off.t_end, t_rec)?;
-        let r = DoublePulseResult {
+        Ok(Ok(DoublePulseResult {
             e_rec,
             freewheel_v_peak: maximum(&hs.v_ds),
             freewheel_v_gs_peak: match self.freewheel {
@@ -613,8 +632,7 @@ impl DoublePulse {
             off,
             turn_on,
             turn_off,
-        };
-        Ok(Ok((r, tail)))
+        }))
     }
 
     /// Runs the test on the grid `currents` (A) × `voltages` (V) × `temperatures` (°C) and
@@ -696,29 +714,19 @@ impl DoublePulse {
     /// turn-off, for callers that do not know how slow an edge is (small current, weak gate
     /// drive, long recovery). The window of the result is the end of its waveforms.
     ///
-    /// The recovery is over when the last quarter of the time since its start adds less than
-    /// 0.1 % of the loss. If a longer window adds more instead of less (leakage, a bridge that
-    /// oscillates for ever), the shorter one counts.
+    /// The recovery is over after 8 time constants τ·t_m/(τ + t_m) of its decay
+    /// ([`Recovery`](super::Recovery)).
     ///
-    /// Errors: those of [`DoublePulse::run`]; an edge that does not finish in 4096 times
-    /// `t_window` is one.
+    /// Errors: those of [`DoublePulse::run`]; an edge or a recovery that does not finish in 4096
+    /// times `t_window` is one.
     pub fn run_to_end(&self) -> Result<DoublePulseResult> {
         let mut test = self.clone();
-        let mut last: Option<(DoublePulseResult, Option<f64>)> = None;
         for _ in 0..MAX_WINDOW_DOUBLINGS {
-            if let Ok((r, tail)) = test.edges()? {
-                if tail.is_some_and(|t| t <= RECOVERY_TAIL * r.loss()) {
-                    return Ok(r);
-                }
-                match last {
-                    Some((old, Some(before))) if tail.is_some_and(|t| t >= before) => {
-                        return Ok(old)
-                    }
-                    _ => last = Some((r, tail)),
-                }
+            if let Ok(r) = test.edges(true)? {
+                return Ok(r);
             }
             test.t_window *= 2.0;
         }
-        last.map_or_else(|| test.run(), |(r, _)| Ok(r))
+        test.edges(true)?.map_err(|what| test.not_reached(what))
     }
 }
