@@ -366,6 +366,8 @@ impl DiodeAt {
 /// - V_DS < V_DSsat: I_D = I_sat·(2 − V_DS/V_DSsat)·(V_DS/V_DSsat)·(1 + λ·V_DS),
 /// - V_DS ≥ V_DSsat: I_D = I_sat·(1 + λ·V_DS).
 ///
+/// With `dibl` = σ > 0 the threshold falls with the drain voltage, V_ov = V_GS − V_th + σ·V_DS.
+///
 /// α = 2 is the square law, smaller values describe short-channel and wide-bandgap devices.
 /// K_v is not an input: it follows from R_DS(on), because the slope at V_DS → 0 is
 /// 2·I_sat/V_DSsat. The model therefore has exactly the datasheet's R_DS(on) at V_GS = `v_gs_on`
@@ -401,6 +403,15 @@ pub struct MosfetModel {
     pub mobility_exp: f64,
     /// Channel-length modulation λ in 1/V (≥ 0).
     pub lambda: f64,
+    /// Fall of the threshold voltage per volt of V_DS in V/V (≥ 0), 0 for none: drain-induced
+    /// barrier lowering, V_th(V_DS) = V_th − σ·V_DS. Short-channel SiC MOSFETs have some mV/V,
+    /// volts at the bus voltage: the gate discharges further before the current falls, which
+    /// raises E_off, the more the larger the gate resistance. `v_th` is the value for V_DS → 0; the
+    /// transfer characteristic of the datasheet at V_DS = 10 V or 20 V is close to it. The
+    /// datasheet does not give σ. The rise of the Miller plateau over the gate charge, divided by
+    /// V_DS, is an upper estimate; better is to fit the E_off of the datasheet at one point.
+    #[serde(default)]
+    pub dibl: f64,
     /// Width of the rounded corner at the threshold in V (> 0), e.g. 0.1.
     pub v_smooth: f64,
     /// Gate voltage at which `r_ds_on_25` is given, in V (> V_th).
@@ -479,6 +490,7 @@ impl MosfetModel {
         check_alpha(self.alpha)?;
         finite("mobility_exp", self.mobility_exp, "")?;
         non_negative("lambda", self.lambda, "1/V")?;
+        non_negative("dibl", self.dibl, "V/V")?;
         positive("v_smooth", self.v_smooth, "V")?;
         finite("v_gs_on", self.v_gs_on, "V")?;
         positive("r_ds_on_25", self.r_ds_on_25, "Ω")?;
@@ -543,6 +555,7 @@ impl MosfetModel {
             k_v: 1.0,
             alpha: self.alpha,
             lambda: self.lambda,
+            dibl: self.dibl,
             s: self.v_smooth,
         };
         if self.v_gs_on - ch.v_th <= 0.0 {
@@ -605,7 +618,8 @@ impl MosfetModel {
         Ok((v, i_body(v)))
     }
 
-    /// Saturation voltage V_DSsat in V of the channel at `v_gs` (V) and `t_j` (°C).
+    /// Saturation voltage V_DSsat in V of the channel at `v_gs` (V) and `t_j` (°C), for V_DS → 0
+    /// (without [`MosfetModel::dibl`], which raises it by a few mV).
     pub(super) fn v_ds_sat(&self, v_gs: f64, t_j: f64) -> Result<f64> {
         Ok(self.channel(t_j)?.saturation(v_gs).v)
     }
@@ -647,6 +661,7 @@ pub(super) struct Channel {
     k_v: f64,
     alpha: f64,
     lambda: f64,
+    dibl: f64,
     s: f64,
 }
 
@@ -670,7 +685,8 @@ impl Channel {
 
     /// Drain current for v_ds ≥ 0.
     fn forward(&self, v_gs: f64, v_ds: f64) -> ChannelCurrent {
-        let sat = self.saturation(v_gs);
+        // V_th − σ·V_DS is the same as V_GS + σ·V_DS.
+        let sat = self.saturation(v_gs + self.dibl * v_ds);
         let m = 1.0 + self.lambda * v_ds;
         let x = v_ds / sat.v;
         let (f, df) = if x < 1.0 {
@@ -681,14 +697,16 @@ impl Channel {
         let i0 = sat.i * f;
         // ∂x/∂V_GS = −x·V_sat′/V_sat; x is only used where df ≠ 0, i.e. x < 1.
         let dx = if df > 0.0 { -x * sat.dv / sat.v } else { 0.0 };
+        let g_m = (sat.di * f + sat.i * df * dx) * m;
+        let g_f = if df > 0.0 {
+            sat.i * df / sat.v * m
+        } else {
+            0.0
+        };
         ChannelCurrent {
             i: i0 * m,
-            g_m: (sat.di * f + sat.i * df * dx) * m,
-            g_ds: if df > 0.0 {
-                sat.i * df / sat.v * m
-            } else {
-                0.0
-            } + i0 * self.lambda,
+            g_m,
+            g_ds: g_f + i0 * self.lambda + self.dibl * g_m,
         }
     }
 

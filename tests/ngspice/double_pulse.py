@@ -30,7 +30,7 @@ COLD = dict(
     V_BUS=400.0, I_LOAD=30.0, V_ON=15.0, V_OFF=-4.0,
     R_G_ON=12.0, R_G_OFF=12.0,  # external plus internal
     L_D=3e-9, L_S=5e-9, L_G=4e-9, KELVIN=True, L_LOOP=12e-9, R_LOOP=0.1,
-    VTH=5.0, K=6.0, ALPHA=1.6, LAM=0.003, SMOOTH=0.2, R_ON=0.040,
+    VTH=5.0, K=6.0, ALPHA=1.6, LAM=0.003, SIGMA=0.0, SMOOTH=0.2, R_ON=0.040,
     CGS=2.0e-9, CGD0=0.4e-9, CGD1=0.02e-9, V1GD=60.0, CDS0=1.5e-9, CDS1=0.15e-9, V1DS=100.0,
     BODY=True, VF0=2.5, RF=0.02, SD=0.05, TAU=20e-9, TM=12e-9,
 )  # fmt: skip
@@ -48,8 +48,12 @@ HEMT = COLD | dict(
 )  # fmt: skip
 
 
-def overdrive(c):
-    return c.SMOOTH * math.log(1 + math.exp((c.V_ON - c.VTH) / c.SMOOTH))
+# Threshold that falls with V_DS by 4 mV/V.
+DIBL = COLD | dict(SIGMA=0.004)
+
+
+def overdrive(c, v_ds=0.0):
+    return c.SMOOTH * math.log(1 + math.exp((c.V_ON + c.SIGMA * v_ds - c.VTH) / c.SMOOTH))
 
 
 def charge(v, c0, c1, v1):
@@ -73,7 +77,8 @@ def mosfet(c, n, d, g, s):
     """Chip of a MOSFET with nodes d, g, s."""
 
     def forward(vgs, vds):
-        ov = f"({c.SMOOTH!r}*ln(1+exp(min(({vgs}-{c.VTH!r})/{c.SMOOTH!r},80))+1e-26))"
+        vov = f"({vgs}+{c.SIGMA!r}*({vds})-{c.VTH!r})"
+        ov = f"({c.SMOOTH!r}*ln(1+exp(min({vov}/{c.SMOOTH!r},80))+1e-26))"
         sat = f"({c.K!r}*pow({ov},{c.ALPHA!r}))"
         x = f"min(({vds})/({c.KV!r}*pow({ov},{c.ALPHA / 2!r})),1)"
         return f"{sat}*{x}*(2-{x})*(1+{c.LAM!r}*({vds}))"
@@ -178,11 +183,11 @@ def integral(t, y, a, b):
 
 def on_state_voltage(c):
     """V_DS at V_ON and I_LOAD: bisection of the channel equation below saturation."""
-    ov = overdrive(c)
-    v_sat = c.KV * ov ** (c.ALPHA / 2)
-    lo, hi = 0.0, v_sat
+    lo, hi = 0.0, c.KV * overdrive(c) ** (c.ALPHA / 2)
     for _ in range(100):
         v = 0.5 * (lo + hi)
+        ov = overdrive(c, v)
+        v_sat = c.KV * ov ** (c.ALPHA / 2)
         i = c.K * ov**c.ALPHA * v / v_sat * (2 - v / v_sat) * (1 + c.LAM * v)
         lo, hi = (v, hi) if i < c.I_LOAD else (lo, v)
     return lo
@@ -220,6 +225,6 @@ def case(name, values):
 
 
 if __name__ == "__main__":
-    cases = {"cold": COLD, "hot": HOT, "hemt": HEMT}
+    cases = {"cold": COLD, "hot": HOT, "hemt": HEMT, "dibl": DIBL}
     for n in sys.argv[1:] or cases:
         case(n, cases[n])

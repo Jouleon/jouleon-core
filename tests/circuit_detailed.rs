@@ -40,6 +40,7 @@ fn reference_mosfet() -> MosfetModel {
         alpha: 1.6,
         mobility_exp: 0.5,
         lambda: 0.003,
+        dibl: 0.0,
         v_smooth: 0.2,
         v_gs_on: 15.0,
         r_ds_on_25: 0.040,
@@ -107,6 +108,7 @@ fn hemt_bridge() -> DoublePulse {
         alpha: 1.4,
         mobility_exp: 0.0,
         lambda: 0.002,
+        dibl: 0.0,
         v_smooth: 0.1,
         v_gs_on: 6.0,
         r_ds_on_25: 0.050,
@@ -162,6 +164,15 @@ fn channel_has_the_datasheet_on_resistance_and_saturation_current() {
     // overdrive, i.e. nothing.
     let i = m.channel_current(10.0, 100.0, 25.0).unwrap();
     close(i, 6.0 * 5f64.powf(1.6) * 1.3, 1e-9, "saturation current");
+    // DIBL: the threshold is 100 V · 4 mV/V lower, the slope at V_DS → 0 stays 1/R_DS(on).
+    let d = MosfetModel {
+        dibl: 0.004,
+        ..m.clone()
+    };
+    let i = d.channel_current(10.0, 100.0, 25.0).unwrap();
+    close(i, 6.0 * 5.4f64.powf(1.6) * 1.3, 1e-9, "current with DIBL");
+    let i = d.channel_current(15.0, 1e-6, 25.0).unwrap();
+    close(1e-6 / i, 0.040, 1e-6, "R_DS(on) with DIBL");
     // Third quadrant: drain and source change roles, I(V_GS, V_DS) = −I(V_GD, V_SD).
     let a = m.channel_current(6.0, -3.0, 25.0).unwrap();
     let b = m.channel_current(9.0, 3.0, 25.0).unwrap();
@@ -686,6 +697,34 @@ fn hot_double_pulse_agrees_with_ngspice() {
     agrees(&bridge, &want, 5e-4);
 }
 
+/// Threshold voltage that falls with V_DS by 4 mV/V, and a bus voltage at which the devices no
+/// longer block with it.
+#[test]
+fn dibl_double_pulse_agrees_with_ngspice() {
+    let want = Spice {
+        on: [
+            2.11510e-4, 2.28112e-4, 5.39255e-9, 5.69446e-8, 1.27855e10, 88.1739,
+        ],
+        freewheel: [516.457, 4.9088, 1.23718e-4],
+        off: [
+            1.37440e-4, 1.13140e-4, 5.93261e-9, 5.62271e-8, 2.08679e10, 505.497,
+        ],
+    };
+    let mut bridge = reference_bridge();
+    bridge.dut.dibl = 0.004;
+    let Freewheel::Mosfet { model, .. } = &mut bridge.freewheel else {
+        unreachable!()
+    };
+    model.dibl = 0.004;
+    agrees(&bridge, &want, 5e-4);
+    // V_th at 1000 V is 5 V − 10 V, below v_off = −4 V.
+    (bridge.v_bus, bridge.dut.dibl) = (1000.0, 0.01);
+    let Err(Error::InvalidParameter(m)) = bridge.run() else {
+        panic!("a device that conducts at v_off must be an error");
+    };
+    assert!(m.contains("does not block"), "{m}");
+}
+
 /// GaN-like HEMT without body diode (reverse conduction of the channel), driver return over the
 /// common source inductance, different gate resistances. ngspice moves by up to 9e-5 when its
 /// largest step is halved.
@@ -785,6 +824,78 @@ fn turn_on_heat_contains_the_stored_energy() {
         diff > want + gd - 2e-7 && diff < want + m.c_gd.energy(v0 + 4.0).unwrap() + 2e-7,
         "{diff:e} vs {want:e} + {gd:e}"
     );
+}
+
+/// The energy of the ringing, a closed form of the state at `t_end`, against the heat that the
+/// devices and the loop resistance turn over after `t_end` until the ringing has died out, less
+/// the static loss. Fast edges of a low-voltage bridge, where it is the largest part of the loss,
+/// and the slower reference; a Schottky diode and a MOSFET without stored charge, whose recovery
+/// would add to the heat of the second device.
+#[test]
+fn ringing_energy_becomes_heat() {
+    let mut m = reference_mosfet();
+    m.body.as_mut().unwrap().recovery = None;
+    let schottky = DiodeModel {
+        v_f0: 0.9,
+        r_f: 0.02,
+        c_j: Some(curve(1.2e-9, 0.1e-9, 100.0)),
+        ..m.body.clone().unwrap()
+    };
+    let slow = DoublePulse {
+        dut: m.clone(),
+        r_loop: 0.5,
+        c_load: 40e-12,
+        t_window: 2e-6,
+        rel_tol: 1e-6,
+        ..reference_bridge()
+    };
+    let mut fast = slow.clone();
+    (fast.drive.r_g_on, fast.drive.r_g_off) = (1.0, 1.0);
+    let mosfet = |b: &DoublePulse| Freewheel::Mosfet {
+        model: Box::new(m.clone()),
+        package: b.package,
+        drive: b.drive,
+    };
+    let cases = [
+        ("slow", mosfet(&slow), slow.clone()),
+        ("fast", mosfet(&fast), fast.clone()),
+        ("diode", Freewheel::Diode(schottky), fast),
+    ];
+    for (name, freewheel, b) in cases {
+        let r = DoublePulse { freewheel, ..b }.run().unwrap();
+        for (edge, res, f) in [("on", &r.turn_on, &r.on), ("off", &r.turn_off, &r.off)] {
+            let (t, i_r) = (&res.times, res.current("R_loop").unwrap());
+            let n = t.len() - 1;
+            // Power of the settled state, from the end of the run.
+            let power = |k: usize| {
+                let p: f64 = res
+                    .devices
+                    .iter()
+                    .map(|d| d.v_ds[k] * (d.i_channel[k] - d.i_body[k]))
+                    .sum();
+                p + 0.5 * i_r[k] * i_r[k]
+            };
+            let settled = power(n);
+            let k0 = t.iter().position(|&x| x >= f.t_end).unwrap();
+            let heat: f64 = (k0 + 1..=n)
+                .map(|k| (0.5 * (power(k) + power(k - 1)) - settled) * (t[k] - t[k - 1]))
+                .sum();
+            // The last 2 % of the voltage at the turn-on and of the current at the turn-off are
+            // heat outside both figures, about 1 % of the edge; the large ringing of the fast
+            // turn-on is met to 5 % of itself.
+            let mut tol = 0.02 * (f.energy + f.ringing);
+            if name != "slow" && edge == "on" {
+                assert!(f.ringing > 0.9 * f.energy, "{name}: ringing is large");
+                tol = 0.05 * f.ringing;
+            }
+            assert!(
+                (heat - f.ringing).abs() < tol,
+                "{name}, {edge}: heat after t_end {heat:e} J, ringing {:e} J, energy {:e} J",
+                f.ringing,
+                f.energy
+            );
+        }
+    }
 }
 
 /// Energy balance of a whole run: sources = heat + resistor + change of the stored energies.
@@ -963,7 +1074,15 @@ fn tables_hold_the_single_runs() {
     );
     assert_eq!(t.e_rec.energy(30.0, 300.0, 125.0).unwrap().value, r.e_rec);
     let heat = t.e_off_heat.energy(30.0, 300.0, 125.0).unwrap().value;
-    assert_eq!(heat, r.off.heat);
+    assert_eq!(heat, r.off.heat + r.off.ringing);
+    let e_ring = t.e_ring.energy(30.0, 300.0, 125.0).unwrap().value;
+    let total = r.on.heat + r.on.ringing + heat;
+    close(
+        e_ring,
+        (total - r.on.energy - r.off.energy).max(0.0),
+        1e-9,
+        "rest of both edges",
+    );
     let stop = bridge.tables(&[10.0], &[400.0], &[25.0], &mut |_, _| Control::Stop);
     assert_eq!(stop.unwrap_err(), Error::Cancelled);
 }
