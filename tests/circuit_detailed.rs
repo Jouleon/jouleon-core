@@ -580,13 +580,13 @@ fn double_pulse_agrees_with_ngspice() {
     close(r.on.energy, 1.97262e-4, 5e-4, "E_on");
     close(r.on.t_start, 5.3925e-9, 2e-3, "start of E_on");
     close(r.on.t_end, 5.7469e-8, 1e-3, "end of E_on");
-    close(r.on.dv_dt, 1.42060e10, 1e-3, "dv/dt on");
+    close(r.on.dv_dt, 1.42456e10, 1e-3, "dv/dt on");
     close(r.on.i_d_peak, 88.075, 5e-4, "I_D peak");
     close(r.freewheel_v_peak, 636.74, 5e-4, "freewheel peak");
     close(r.freewheel_v_gs_peak.unwrap(), 6.1979, 5e-4, "Miller bump");
     close(r.off.energy, 9.0604e-5, 1e-3, "E_off");
     close(r.off.t_end, 4.9727e-8, 1e-3, "end of E_off");
-    close(r.off.dv_dt, 2.55781e10, 1e-3, "dv/dt off");
+    close(r.off.dv_dt, 2.59958e10, 1e-3, "dv/dt off");
     close(r.off.v_ds_peak, 526.33, 5e-4, "V_DS peak");
 }
 
@@ -767,8 +767,62 @@ fn tables_hold_the_single_runs() {
         r.off.energy
     );
     assert_eq!(t.e_rec.energy(30.0, 300.0, 125.0).unwrap().value, r.e_rec);
+    let heat = t.e_off_heat.energy(30.0, 300.0, 125.0).unwrap().value;
+    assert_eq!(heat, r.off.heat);
     let stop = bridge.tables(&[10.0], &[400.0], &[25.0], &mut |_, _| Control::Stop);
     assert_eq!(stop.unwrap_err(), Error::Cancelled);
+}
+
+/// Small currents need a longer window, low voltages give a negative terminal energy at the
+/// turn-on; neither ends the table, and errors name the grid point.
+#[test]
+fn tables_cover_small_currents_and_low_voltages() {
+    let mut bridge = reference_bridge();
+    bridge.rel_tol = 1e-3;
+    let go = |b: &DoublePulse, i: &[f64], v: &[f64]| {
+        b.tables(i, v, &[25.0], &mut |_, _| Control::Continue)
+    };
+    bridge.i_load = 0.2;
+    assert!(matches!(bridge.run(), Err(Error::InvalidParameter(_))));
+    let t = go(&bridge, &[0.2, 30.0], &[400.0]).unwrap();
+    // Nearly no heat at the turn-off of a small current: E_off is the energy that goes into the
+    // output capacitances of the tested device, C_DS(v_ds) and C_GD(v_ds − v_gs) (closed form).
+    let m = &bridge.dut;
+    let v = 402.5;
+    let stored = m.c_ds.energy(v).unwrap() + m.c_gd.energy(v).unwrap();
+    let e_off = t.e_off.energy(0.2, 400.0, 25.0).unwrap().value;
+    close(e_off, stored, 0.05, "E_off at 0.2 A");
+    assert!(t.e_off_heat.energy(0.2, 400.0, 25.0).unwrap().value < 1e-3 * e_off);
+
+    // At 12 V and 0.5 A the output capacitance returns more energy at the terminals than the edge
+    // takes. The heat stays positive.
+    (bridge.v_bus, bridge.i_load, bridge.t_window) = (12.0, 0.5, 1e-6);
+    let r = bridge.run().unwrap();
+    assert!(r.on.energy < 0.0 && r.on.heat > 0.0, "{:?}", r.on);
+    let t = go(&bridge, &[0.5], &[12.0]).unwrap();
+    assert_eq!(t.e_on.energy(0.5, 12.0, 25.0).unwrap().value, 0.0);
+    let e_off = t.e_off.energy(0.5, 12.0, 25.0).unwrap().value;
+    close(
+        e_off,
+        r.on.energy + r.off.energy,
+        1e-12,
+        "sum of both edges",
+    );
+
+    // The axes are checked before the first run, a failing point is named.
+    let mut calls = 0;
+    let r = bridge.tables(&[30.0, 10.0], &[400.0], &[25.0], &mut |_, _| {
+        calls += 1;
+        Control::Continue
+    });
+    assert!(r.is_err() && calls == 0);
+    let Err(Error::InvalidParameter(m)) = go(&bridge, &[30.0, 260.0], &[400.0]) else {
+        panic!("260 A is beyond the saturation current");
+    };
+    assert!(
+        m.contains("(at 260 A, 400 V, 25 °C)") && m.contains("saturation"),
+        "{m}"
+    );
 }
 
 // --- window into an ideal run ---

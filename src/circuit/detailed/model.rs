@@ -596,6 +596,11 @@ impl MosfetModel {
         Ok((v, i_body(v)))
     }
 
+    /// Saturation voltage V_DSsat in V of the channel at `v_gs` (V) and `t_j` (°C).
+    pub(super) fn v_ds_sat(&self, v_gs: f64, t_j: f64) -> Result<f64> {
+        Ok(self.channel(t_j)?.saturation(v_gs).v)
+    }
+
     /// Output charge Q_oss = ∫₀^v (C_GD + C_DS) dv in C at V_GS = 0 and drain-source voltage `v`
     /// (V). Errors as [`CapacitanceCurve::c`].
     pub fn q_oss(&self, v: f64) -> Result<f64> {
