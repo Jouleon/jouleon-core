@@ -588,7 +588,7 @@ fn stored_charge_controls_the_step() {
     let sine = Waveform::Sine {
         offset: 0.0,
         amplitude: u0,
-        f: f,
+        f,
         phase: 0.0,
     };
     c.voltage_source("V", a, GND, sine).resistor("R", k, GND, r);

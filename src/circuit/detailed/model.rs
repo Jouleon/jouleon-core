@@ -182,6 +182,10 @@ pub struct RecoveryPoint {
 /// with the stored charge q_M and the static characteristic i_dc(v). In steady state i = i_dc
 /// and q_M = τ·i. After a commutation (q_E = 0) the current decays with the time constant
 /// τ_rr = τ·T_M/(τ + T_M).
+///
+/// τ and T_M do not depend on the junction temperature. Q_rr of silicon and SiC body diodes
+/// rises with it, often to twice the value from 25 to 150 °C: take the test point at the
+/// temperature of interest, else E_on and E_rec are too low at a hot junction.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Recovery {
     /// Carrier lifetime τ in s (> 0).
@@ -365,7 +369,9 @@ impl DiodeAt {
 /// α = 2 is the square law, smaller values describe short-channel and wide-bandgap devices.
 /// K_v is not an input: it follows from R_DS(on), because the slope at V_DS → 0 is
 /// 2·I_sat/V_DSsat. The model therefore has exactly the datasheet's R_DS(on) at V_GS = `v_gs_on`
-/// and at every junction temperature. V_ov is rounded at the threshold with a soft-plus of
+/// and at every junction temperature. The whole resistance is in the channel: with a large
+/// share of the drift region (high-voltage silicon) R_DS(on) at other gate voltages and V_DSsat
+/// are approximate. V_ov is rounded at the threshold with a soft-plus of
 /// width `v_smooth` (subthreshold region). For V_DS < 0 drain and source change roles (third
 /// quadrant: V_GD controls the channel), which also gives the reverse conduction of a GaN HEMT
 /// without body diode.
@@ -433,6 +439,9 @@ pub struct CapacitancePoint {
 /// Threshold voltage V_th (V) and transfer coefficient k (A/V^α) of [`MosfetModel`] from two
 /// points (V_GS in V, I_D in A) of the transfer characteristic in saturation and a given α:
 /// (I₂/I₁)^(1/α) = (V₂ − V_th)/(V₁ − V_th).
+///
+/// With λ > 0 divide the currents by (1 + λ·V_DS) of the measurement first; else k is too large
+/// by that factor (6 % at λ = 0.003 1/V and 20 V).
 ///
 /// Errors ([`Error::InvalidParameter`]): α outside [1, 2], currents not > 0, or the points not
 /// strictly increasing in both values.

@@ -15,7 +15,7 @@ All notable changes to `jouleon-core` are listed here. The format follows
   (variable-step TR-BDF2, Newton in every step).
 - `DoublePulse`: turn-on and turn-off of a half bridge at one current, voltage and temperature
   with E_on, E_off, E_rec, slopes and peaks; `DoublePulse::tables` gives the energies as
-  `SwitchingEnergyTable`s for the fast simulation.
+  `SwitchingEnergyTable`s, for hard and for zero-voltage switching.
 - `DetailWindow`: a short window of a `SwitchingResult` again with the real devices, started
   from the currents and voltages of the ideal run.
 

@@ -49,6 +49,10 @@ pub struct WindowDevice {
 /// on-state voltages to their own. The window is meant for a few edges: a whole period of a
 /// bridge that rings takes some 10 000 steps, and [`DetailedOptions::max_steps`] ends a window
 /// over many periods with an error.
+///
+/// The window adds the package inductances only. The stray inductance of the commutation loop
+/// must be part of the ideal circuit, e.g. in series with the bus capacitor, else the overshoot
+/// is too low.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DetailWindow {
     /// Start in s, inside the ideal run.

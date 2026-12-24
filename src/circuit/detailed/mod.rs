@@ -10,8 +10,9 @@
 //!
 //! - [`DoublePulse`]: double-pulse test of a half bridge ([`DoublePulse::run`]), and
 //!   [`DoublePulse::tables`] for the energies on a grid of current, voltage and junction
-//!   temperature as [`crate::losses::SwitchingEnergyTable`], the loss data of the ideal-switch
-//!   simulation;
+//!   temperature as [`crate::losses::SwitchingEnergyTable`]. The loss evaluation of the
+//!   ideal-switch run ([`super::losses::circuit_losses`]) does not read such tables yet: it scales one
+//!   reference energy; a caller interpolates the tables itself;
 //! - [`DetailWindow`]: a closer look at an edge of an ideal-switch run. It takes over the
 //!   voltages, currents and gate edges of the run at an instant, replaces the ideal switches
 //!   by [`MosfetModel`]s and simulates a short window.
@@ -40,7 +41,9 @@
 //! **Limits.** No transformers and no ideal switches in the circuit; sources with finite edges
 //! only (no [`super::Waveform::Step`] or [`super::Waveform::Pulse`] edge inside the run);
 //! constant junction temperature; no avalanche breakdown (a voltage above the rating is
-//! computed, not limited); C_GS does not depend on V_GS.
+//! computed, not limited); C_GS does not depend on V_GS; the recovery parameters do not depend
+//! on the temperature ([`Recovery`]). A run that starts from a static state which is unstable
+//! (small gate resistance with common source inductance) stays there until an edge disturbs it.
 
 mod double_pulse;
 mod model;

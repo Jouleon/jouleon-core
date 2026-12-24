@@ -82,11 +82,14 @@ pub struct EdgeFigures {
     /// End of the energy integral in s ([`VOLTAGE_LIMIT`], [`CURRENT_LIMIT`]).
     pub t_end: f64,
     /// ∫ v_ds·i_d dt between these times in J: E_on or E_off as a double-pulse test measures it
-    /// ([`DeviceTrace::e_terminal`]).
+    /// ([`DeviceTrace::e_terminal`]), but with the voltage at the chip. A probe at the package
+    /// terminals adds ½·(L_D + L_S)·I² at turn-on and loses it at turn-off.
     pub energy: f64,
     /// Heat in the chip between these times in J ([`DeviceTrace::e_heat`]). At turn-on it is
     /// larger than `energy` by the energy stored in the output capacitance, at turn-off
-    /// smaller; the sums over both edges agree.
+    /// smaller. The sums over both edges differ by a few percent: at `t_end` of the turn-off
+    /// v_ds is still at its overshoot, and the energy above E_oss(v_bus) becomes heat in the
+    /// ringing after it.
     pub heat: f64,
     /// Mean slope |dv_ds/dt| in V/s between 10 % and 90 % of the way from the on-state voltage to
     /// the bus voltage. At turn-on this contains the inductive drop while the current rises.
@@ -112,7 +115,10 @@ pub struct DoublePulseResult {
     /// Figures of the turn-off.
     pub off: EdgeFigures,
     /// Heat in the freewheeling device in J from the zero crossing of its current at the
-    /// turn-on of the tested device to the end of the window (reverse recovery).
+    /// turn-on of the tested device to the end of the window: the reverse recovery, and the loss
+    /// of a parasitic turn-on if there is one ([`Self::freewheel_v_gs_peak`]). The E_rr of a
+    /// datasheet is a terminal energy and contains the energy stored in the output capacitance
+    /// too; here that is part of E_on.
     pub e_rec: f64,
     /// Largest voltage of the freewheeling device at the turn-on in V.
     pub freewheel_v_peak: f64,
@@ -129,7 +135,7 @@ pub struct DoublePulseResult {
 ///
 /// **Zero-voltage switching**: the circuit takes E_oss back before the turn-on. Use
 /// `e_off_heat` alone; `e_off` is far too large (e.g. at small currents, where nearly all of it
-/// is E_oss). Do not add a separate C_oss loss (`crate::circuit::DeviceSpec::c_oss`) to `e_off`.
+/// is E_oss). Do not add a separate C_oss loss ([`crate::circuit::losses::DeviceSpec::c_oss`]) to `e_off`.
 ///
 /// The edges end where [`DoublePulse::run`] says; the ringing after that is not in the tables.
 /// It adds a percent with a low-inductive loop and some 10 % with 100 nH or at 48 V.
@@ -425,6 +431,10 @@ impl DoublePulse {
     ///
     /// Errors: those of [`DoublePulse::run`], with the grid point, and [`Error::InvalidParameter`]
     /// for an axis that is empty or not strictly increasing.
+    ///
+    /// Over `temperatures` the channel and the diode voltage change, the recovery does not
+    /// ([`Recovery`](super::Recovery)). For the hot values of a device with recovery set the
+    /// parameters of the hot test point and compute one table per temperature.
     pub fn tables(
         &self,
         currents: &[f64],
