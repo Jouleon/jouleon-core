@@ -1136,6 +1136,81 @@ fn window_gates_follow_the_run() {
     ));
 }
 
+/// Boost with a freewheeling diode and a low-side switch without body diode: the diode's current
+/// and stored charge go into the window, and the energies are those of the double pulse.
+#[test]
+fn window_takes_a_diode_and_a_switch_without_body_diode() {
+    let mut c = Circuit::new();
+    let vin = c.add_node("in");
+    let sw = c.add_node("sw");
+    let bus = c.add_node("bus");
+    let body = reference_mosfet().body.unwrap();
+    c.voltage_source("V_in", vin, GND, dc(200.0))
+        .inductor("L", vin, sw, 200e-6, 27.5)
+        .capacitor("C_bus", bus, GND, 50e-6, 400.0)
+        .resistor("R_load", bus, GND, 400.0 / 15.0)
+        .switch("S", sw, GND, 0.04, 1e8, Pwm::new(100e3, 0.5))
+        .diode("D", sw, bus, 0.02, 1e8, 2.5);
+    let run = c
+        .switching_transient(&SwitchingOptions::new(20e-6, 0.1e-6), None)
+        .unwrap();
+    let t_on = 10e-6;
+    let mut diode = body.clone();
+    diode.c_j = Some(curve(1e-9, 0.1e-9, 100.0));
+    let mut hemt = reference_mosfet();
+    hemt.body = None;
+    let bridge = reference_bridge();
+    let w = DetailWindow {
+        t_start: t_on - 100e-9,
+        t_stop: t_on + 300e-9,
+        t_dead: 0.0,
+        devices: vec![
+            WindowDevice {
+                element: "S".into(),
+                t_j: 25.0,
+                kind: WindowDeviceKind::Mosfet {
+                    body: None,
+                    model: Box::new(hemt.clone()),
+                    package: bridge.package,
+                    drive: bridge.drive,
+                },
+            },
+            WindowDevice {
+                element: "D".into(),
+                t_j: 25.0,
+                kind: WindowDeviceKind::Diode(diode.clone()),
+            },
+        ],
+    };
+    let res = w.run(&c, &run).unwrap();
+    let (s, d) = (res.device("S").unwrap(), res.device("D").unwrap());
+    let i_l = run.value_at(run.current(&c, "L").unwrap(), w.t_start);
+    close(d.i_body[0], i_l, 1e-3, "diode current at the start");
+    close(
+        res.current("S.l_d").unwrap()[0] + i_l,
+        i_l,
+        1e-6,
+        "S is off",
+    );
+    let mut dp = DoublePulse {
+        dut: hemt,
+        freewheel: Freewheel::Diode(diode),
+        i_load: run.value_at(run.current(&c, "L").unwrap(), t_on),
+        v_bus: run.value_at(&run.voltage(bus), t_on),
+        l_loop: 1e-12,
+        r_loop: 0.0,
+        ..bridge
+    };
+    dp.rel_tol = 1e-4;
+    let r = dp.run().unwrap();
+    let e = |t: f64| res.value_at(&s.e_terminal, t_on + t);
+    close(e(r.on.t_end) - e(r.on.t_start), r.on.energy, 5e-3, "E_on");
+    let i_rm = d.i_d.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let want = r.turn_on.device("freewheel").unwrap();
+    let want = want.i_d.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    close(i_rm, want, 5e-3, "I_RM with the junction charge");
+}
+
 // --- bad input ---
 
 #[test]
