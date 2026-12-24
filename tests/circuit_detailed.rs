@@ -833,12 +833,14 @@ fn agrees_in_total(name: &str, b: &DoublePulse, want: [f64; 2], tol: f64) {
     let r = b.run().unwrap();
     let on = r.on.heat + r.on.loop_loss + r.e_rec;
     let off = r.off.heat + r.off.loop_loss;
-    println!(
-        "{name}: {on:e} {off:e} | {:?} {:?} {:e}",
-        r.on, r.off, r.e_rec
-    );
-    close(on, want[0], tol, &format!("{name}, turn-on"));
-    close(off, want[1], tol, &format!("{name}, turn-off"));
+    // Every edge within `tol` of the loss of both.
+    let limit = tol * (want[0] + want[1]);
+    for (edge, got, want) in [("turn-on", on, want[0]), ("turn-off", off, want[1])] {
+        assert!(
+            (got - want).abs() < limit,
+            "{name}, {edge}: got {got:e} J, want {want:e} J"
+        );
+    }
     // The tables add up to the same.
     let t = b
         .tables(&[b.i_load], &[b.v_bus], &[b.t_j], &mut |_, _| {
@@ -852,6 +854,8 @@ fn agrees_in_total(name: &str, b: &DoublePulse, want: [f64; 2], tol: f64) {
     close(sum, want[0] + want[1], tol, &format!("{name}, tables"));
 }
 
+/// With recovery and a parasitic turn-on, at 400 V and at 48 V with 1 Ω, where 0.5 Ω in the loop
+/// (15 V at the load current) is far from the constant voltages that the formula assumes: 4 %.
 #[test]
 fn total_loss_agrees_with_ngspice() {
     let slow = reference_bridge();
@@ -863,9 +867,9 @@ fn total_loss_agrees_with_ngspice() {
     }
     let mut fast_48 = fast.clone();
     fast_48.v_bus = 48.0;
-    agrees_in_total("reference", &slow, [1.0, 1.0], 1e9);
-    agrees_in_total("fast", &fast, [1.0, 1.0], 1e9);
-    agrees_in_total("fast at 48 V", &fast_48, [1.0, 1.0], 1e9);
+    agrees_in_total("reference", &slow, [3.12579e-4, 6.55198e-5], 0.01);
+    agrees_in_total("fast", &fast, [2.23858e-4, 1.76457e-6], 0.01);
+    agrees_in_total("fast at 48 V", &fast_48, [1.39415e-5, 9.42010e-6], 0.04);
 }
 
 /// Energy balance of a whole run: sources = heat + resistor + change of the stored energies.
