@@ -406,7 +406,9 @@ pub struct MosfetModel {
     /// Fall of the threshold voltage per volt of V_DS in V/V (≥ 0), 0 for none: drain-induced
     /// barrier lowering, V_th(V_DS) = V_th − σ·V_DS. Short-channel SiC MOSFETs have some mV/V,
     /// volts at the bus voltage: the gate discharges further before the current falls, which
-    /// raises E_off, the more the larger the gate resistance. `v_th` is the value for V_DS → 0; the
+    /// raises E_off, the more the larger the gate resistance. It also makes a parasitic turn-on
+    /// of the blocking device likelier, which raises E_rec. The law is linear without a limit,
+    /// while real devices flatten at high V_DS: choose σ for the bus voltage of interest. `v_th` is the value for V_DS → 0; the
     /// transfer characteristic of the datasheet at V_DS = 10 V or 20 V is close to it. The
     /// datasheet does not give σ. The rise of the Miller plateau over the gate charge, divided by
     /// V_DS, is an upper estimate; better is to fit the E_off of the datasheet at one point.

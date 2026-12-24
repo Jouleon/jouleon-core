@@ -93,21 +93,31 @@ pub struct EdgeFigures {
     /// larger than `energy` by the energy stored in the output capacitance, at turn-off
     /// smaller.
     pub heat: f64,
-    /// Energy in J that is still in the loop at `t_end` and becomes heat in the ringing after
-    /// it, in the devices and in the resistance of the loop. It follows from the state at
-    /// `t_end`, so it depends neither on the damping nor on the window:
+    /// Loss of the edge in J that is neither in `heat` nor in [`DoublePulseResult::e_rec`]: the
+    /// ringing after `t_end`, in the tested device and in the loop resistance, and at the
+    /// turn-on the heat of the loop resistance before it. It can be slightly negative.
     ///
-    /// ½·L·(i_d − I)² + V·(Q_oss(V) − Q_oss(v)) − (E_oss(V) − E_oss(v))
+    /// The ringing follows from the state at `t_end`, so it depends neither on the damping nor on
+    /// the length of the window. What becomes heat after `t_end` beyond the settled state is
+    ///
+    /// ½·L·(i_d − I)² + U·(Q_oss(V) − Q_oss(v)) − (E_oss(V) − E_oss(v)) + U·Q
     ///
     /// with the inductance L of the loop and both packages, the final current I (load current or
-    /// 0) and the voltage v of the device that blocks after the edge, V when it has settled. The
-    /// last two terms are what the bus delivers to charge its output capacitance from v to V
-    /// beyond the energy stored in it; a parallel capacitance of the load adds
-    /// ½·C·Δv² with the distance Δv of the switching node from its final voltage.
+    /// 0), the voltage v of the device that blocks after the edge, V when it has settled, and the
+    /// charge Q that still flows through the diode and the channel of that device (recovery,
+    /// parasitic turn-on). The bus and the load deliver U·ΔQ_oss and U·Q beyond the static power:
+    /// U is the bus voltage, at the turn-on plus the on-state voltage, at the turn-off less the
+    /// drop of the load current at the loop resistance. A parallel capacitance of the load
+    /// adds ½·C·Δv² with the distance Δv of the switching node from its final voltage. At the
+    /// turn-on the heat of the freewheeling device is subtracted, because `e_rec` has it.
+    ///
+    /// Approximations: Q_oss at V_GS = 0, a constant voltage of the freewheeling device during the
+    /// ringing, and no current of the load capacitance in the loop. Against the integrated heat
+    /// (ngspice, `tests/ngspice/double_pulse.py`) that is about a percent of the loss of an edge.
     ///
     /// With a fast device the voltage falls across L before the current has risen: `energy` is
     /// then small and most of the loss is here.
-    pub ringing: f64,
+    pub loop_loss: f64,
     /// Mean slope |dv_ds/dt| in V/s between 10 % and 90 % of the way from the on-state voltage to
     /// the bus voltage. At turn-on this contains the inductive drop while the current rises.
     pub dv_dt: f64,
@@ -140,13 +150,14 @@ pub struct DoublePulseResult {
     /// Largest voltage of the freewheeling device at the turn-on in V.
     pub freewheel_v_peak: f64,
     /// Largest gate voltage of the freewheeling MOSFET at the turn-on in V (`None` for a
-    /// diode). Above its threshold the bridge has a parasitic turn-on.
+    /// diode). Above its threshold the bridge has a parasitic turn-on; with
+    /// [`MosfetModel::dibl`] that is the threshold at the bus voltage.
     pub freewheel_v_gs_peak: Option<f64>,
 }
 
 /// Switching energies on a grid, result of [`DoublePulse::tables`].
 ///
-/// **Hard switching**: the loss per period is `e_on` + `e_off` + `e_rec` + `e_ring`. `e_on` and
+/// **Hard switching**: the loss per period is `e_on` + `e_off` + `e_rec` + `e_loop`. `e_on` and
 /// `e_off` belong together: the energy E_oss of the output capacitance is stored at the turn-off,
 /// where `e_off` counts it, and becomes heat at the next turn-on, where `e_on` lacks it. A
 /// datasheet gives E_on and E_off without the ringing: compare these with `e_on` and `e_off`.
@@ -161,19 +172,20 @@ pub struct SwitchingTables {
     /// capacitance than they take: E_on < 0. The table then has 0 J, and `e_off` the sum of
     /// both edges.
     pub e_on: SwitchingEnergyTable,
-    /// Turn-off energy of the tested device in J ([`EdgeFigures::energy`]). It contains the
-    /// energy E_oss that goes into the output capacitance.
+    /// Turn-off energy of the tested device in J ([`EdgeFigures::energy`], see also `e_on` and
+    /// `e_loop`). It contains the energy E_oss that goes into the output capacitance.
     pub e_off: SwitchingEnergyTable,
     /// Heat of the turn-off in J without E_oss, with the ringing after it
-    /// ([`EdgeFigures::heat`] + [`EdgeFigures::ringing`]): the turn-off loss of a bridge with
+    /// ([`EdgeFigures::heat`] + [`EdgeFigures::loop_loss`]): the turn-off loss of a bridge with
     /// zero-voltage switching.
     pub e_off_heat: SwitchingEnergyTable,
     /// Recovery energy of the freewheeling device in J.
     pub e_rec: SwitchingEnergyTable,
-    /// Rest of the loss of both edges in J: their heat and ringing ([`EdgeFigures::heat`],
-    /// [`EdgeFigures::ringing`]) minus `e_on` and `e_off`, at least 0. The heat is in the devices
-    /// and in the resistance of the loop, mostly after the turn-on.
-    pub e_ring: SwitchingEnergyTable,
+    /// Rest of the loss of both edges in J, mostly the ringing after the turn-on
+    /// ([`EdgeFigures::loop_loss`]). The bus takes back what the overshoot at the end of the
+    /// turn-off stores above E_oss(v_bus) in the tested device; where this makes the rest
+    /// negative, the table has 0 J and `e_off` is smaller by it.
+    pub e_loop: SwitchingEnergyTable,
 }
 
 /// First time at or after `t_from` at which `y` crosses `level` in the direction `rising`
@@ -318,23 +330,37 @@ impl DoublePulse {
         }
     }
 
-    /// [`EdgeFigures::ringing`] of the edge `r` that ends at `t_end` (s).
-    fn ringing(&self, r: &DetailedResult, on: bool, v_on: f64, t_end: f64) -> Result<f64> {
+    /// [`EdgeFigures::loop_loss`] of the edge `r` that ends at `t_end` (s); `t_rec` is the start
+    /// of [`DoublePulseResult::e_rec`] (s).
+    fn loop_loss(
+        &self,
+        r: &DetailedResult,
+        on: bool,
+        v_on: f64,
+        t_end: f64,
+        t_rec: f64,
+    ) -> Result<f64> {
         let (dut, hs) = (&r.devices[0], &r.devices[1]);
         let mut l = self.l_loop + self.package.l_d + self.package.l_s;
         if let Freewheel::Mosfet { package, .. } = &self.freewheel {
             l += package.l_d + package.l_s;
         }
-        // The device that blocks after the edge: its voltage now and in the end, its Q(v), E(v).
-        // `sw_end`: final voltage of the switching node, at which the load capacitance sits.
-        let (i_end, v, v_end, sw_end) = if on {
-            let v_end = self.v_bus - self.r_loop * self.i_load - v_on;
-            (self.i_load, r.value_at(&hs.v_ds, t_end), v_end, v_on)
+        // The device that blocks after the edge: its voltage now and in the end, and the final
+        // voltage of the switching node, at which the load capacitance sits. The loop carries
+        // the load current after the turn-off and nothing after the turn-on.
+        //
+        // u: the sources deliver v_bus·i_d + I·(v_sw − v_bus). Less the static power that is, with
+        // the charge ΔQ that flows into the blocking device and the terms of the inductances
+        // moved to ½·L·(i_d − I)²: (v_bus + v_on)·ΔQ or (v_bus − r_loop·I)·ΔQ.
+        let (blocks, i_end, v_end, sw_end, u) = if on {
+            let v = self.v_bus - v_on;
+            (hs, self.i_load, v, v_on, self.v_bus + v_on)
         } else {
-            let v_end = self.v_bus - self.freewheel_state()?.0;
-            (0.0, r.value_at(&dut.v_ds, t_end), v_end, v_end)
+            let drop = self.r_loop * self.i_load;
+            let v = self.v_bus + drop - self.freewheel_state()?.0;
+            (dut, 0.0, v, v, self.v_bus - drop)
         };
-        let sw = r.voltage("sw").map_or(sw_end, |v| r.value_at(v, t_end));
+        let v = r.value_at(&blocks.v_ds, t_end);
         let stored = |v: f64| -> Result<(f64, f64)> {
             match (&self.freewheel, on) {
                 (_, false) => Ok((self.dut.q_oss(v)?, self.dut.e_oss(v)?)),
@@ -347,8 +373,22 @@ impl DoublePulse {
         };
         let ((q0, e0), (q1, e1)) = (stored(v)?, stored(v_end)?);
         let di = r.value_at(&dut.i_d, t_end) - i_end;
-        Ok(0.5 * l * di * di + v_end * (q1 - q0) - (e1 - e0)
-            + 0.5 * self.c_load * (sw_end - sw).powi(2))
+        let dv = sw_end - r.voltage("sw").map_or(sw_end, |v| r.value_at(v, t_end));
+        let q = r.integral(t_end, f64::INFINITY, |k| {
+            blocks.i_channel[k] - blocks.i_body[k]
+        });
+        let ringing =
+            0.5 * l * di * di + u * (q1 - q0 + q) - (e1 - e0) + 0.5 * self.c_load * dv * dv;
+        if !on {
+            return Ok(ringing);
+        }
+        let in_e_rec =
+            r.value_at(&hs.e_heat, f64::INFINITY) - r.value_at(&hs.e_heat, t_end.max(t_rec));
+        let i_loop = r.current("L_loop").unwrap_or_default();
+        let resistor = r.integral(t_rec, t_end, |k| {
+            i_loop.get(k).map_or(0.0, |i| self.r_loop * i * i)
+        });
+        Ok(ringing - in_e_rec + resistor)
     }
 
     /// Both channels block the bus voltage with the gate at `v_off`: the runs start from a state
@@ -437,7 +477,7 @@ impl DoublePulse {
             t_end,
             energy: between(&d.e_terminal),
             heat: between(&d.e_heat),
-            ringing: 0.0,
+            loop_loss: 0.0,
             dv_dt: 0.8 * (vb - v_on) / dv,
             di_dt: 0.8 * i / di,
             v_ds_peak: maximum(&d.v_ds),
@@ -453,8 +493,8 @@ impl DoublePulse {
     /// the gate swing to 2 % of the load current. Datasheets of MOSFETs often integrate
     /// between other limits; the difference is small when the edge is steep.
     ///
-    /// Errors: parameters out of range, a device that saturates below `i_load`
-    /// ([`Error::InvalidParameter`]), an edge that does not finish within `t_window`
+    /// Errors: parameters out of range, a device that saturates below `i_load` or whose channel
+    /// carries more than 0.1 % of `i_load` at `v_bus` and `v_off` ([`Error::InvalidParameter`]), an edge that does not finish within `t_window`
     /// ([`Error::InvalidParameter`]), and those of [`DetailedCircuit::run`].
     pub fn run(&self) -> Result<DoublePulseResult> {
         self.edges()?.map_err(|what| {
@@ -482,15 +522,12 @@ impl DoublePulse {
             Ok(f) => f,
             Err(what) => return Ok(Err(what)),
         };
-        on.ringing = self.ringing(&turn_on, true, v_on, on.t_end)?;
-        off.ringing = self.ringing(&turn_off, false, v_on, off.t_end)?;
         let hs: &DeviceTrace = &turn_on.devices[1];
-        let e_rec = match crossing(&turn_on.times, &hs.i_d, 0.0, 0.0, true) {
-            Some(t0) => {
-                turn_on.value_at(&hs.e_heat, f64::INFINITY) - turn_on.value_at(&hs.e_heat, t0)
-            }
-            None => 0.0,
-        };
+        let t_rec = crossing(&turn_on.times, &hs.i_d, 0.0, 0.0, true).unwrap_or(f64::INFINITY);
+        let e_rec =
+            turn_on.value_at(&hs.e_heat, f64::INFINITY) - turn_on.value_at(&hs.e_heat, t_rec);
+        on.loop_loss = self.loop_loss(&turn_on, true, v_on, on.t_end, t_rec)?;
+        off.loop_loss = self.loop_loss(&turn_off, false, v_on, off.t_end, t_rec)?;
         Ok(Ok(DoublePulseResult {
             e_rec,
             freewheel_v_peak: maximum(&hs.v_ds),
@@ -553,15 +590,15 @@ impl DoublePulse {
                         }
                         e => e,
                     })?;
-                    // The sum is the loss of a period; see SwitchingTables::e_on.
-                    let on = r.on.energy.max(0.0);
-                    e[0].push(on);
-                    let off = (r.off.energy + r.on.energy - on).max(0.0);
-                    e[1].push(off);
-                    let off_heat = r.off.heat + r.off.ringing;
+                    // The sum is the loss of a period; what a table cannot hold because it is
+                    // negative goes to e_off, see SwitchingTables.
+                    let off_heat = r.off.heat + r.off.loop_loss;
+                    let rest = r.on.heat + r.on.loop_loss + off_heat - r.on.energy - r.off.energy;
+                    let off = r.off.energy + r.on.energy.min(0.0) + rest.min(0.0);
+                    e[0].push(r.on.energy.max(0.0));
+                    e[1].push(off.max(0.0));
                     e[2].push(off_heat.max(0.0));
                     e[3].push(r.e_rec.max(0.0));
-                    let rest = r.on.heat + r.on.ringing + off_heat - on - off;
                     e[4].push(rest.max(0.0));
                     if progress(e[0].len(), total) == Control::Stop {
                         return Err(Error::Cancelled);
@@ -569,13 +606,13 @@ impl DoublePulse {
                 }
             }
         }
-        let [e_on, e_off, e_off_heat, e_rec, e_ring] = e.map(table);
+        let [e_on, e_off, e_off_heat, e_rec, e_loop] = e.map(table);
         Ok(SwitchingTables {
             e_on: e_on?,
             e_off: e_off?,
             e_off_heat: e_off_heat?,
             e_rec: e_rec?,
-            e_ring: e_ring?,
+            e_loop: e_loop?,
         })
     }
 

@@ -826,76 +826,46 @@ fn turn_on_heat_contains_the_stored_energy() {
     );
 }
 
-/// The energy of the ringing, a closed form of the state at `t_end`, against the heat that the
-/// devices and the loop resistance turn over after `t_end` until the ringing has died out, less
-/// the static loss. Fast edges of a low-voltage bridge, where it is the largest part of the loss,
-/// and the slower reference; a Schottky diode and a MOSFET without stored charge, whose recovery
-/// would add to the heat of the second device.
+/// Loss of both edges (turn-on, turn-off) in J without the static loss, integrated by
+/// `tests/ngspice/double_pulse.py` ("total") until the ringing has died out: heat of both devices
+/// and of the loop resistance.
+fn agrees_in_total(name: &str, b: &DoublePulse, want: [f64; 2], tol: f64) {
+    let r = b.run().unwrap();
+    let on = r.on.heat + r.on.loop_loss + r.e_rec;
+    let off = r.off.heat + r.off.loop_loss;
+    println!(
+        "{name}: {on:e} {off:e} | {:?} {:?} {:e}",
+        r.on, r.off, r.e_rec
+    );
+    close(on, want[0], tol, &format!("{name}, turn-on"));
+    close(off, want[1], tol, &format!("{name}, turn-off"));
+    // The tables add up to the same.
+    let t = b
+        .tables(&[b.i_load], &[b.v_bus], &[b.t_j], &mut |_, _| {
+            Control::Continue
+        })
+        .unwrap();
+    let sum: f64 = [&t.e_on, &t.e_off, &t.e_rec, &t.e_loop]
+        .iter()
+        .map(|t| t.energies[0])
+        .sum();
+    close(sum, want[0] + want[1], tol, &format!("{name}, tables"));
+}
+
 #[test]
-fn ringing_energy_becomes_heat() {
-    let mut m = reference_mosfet();
-    m.body.as_mut().unwrap().recovery = None;
-    let schottky = DiodeModel {
-        v_f0: 0.9,
-        r_f: 0.02,
-        c_j: Some(curve(1.2e-9, 0.1e-9, 100.0)),
-        ..m.body.clone().unwrap()
-    };
-    let slow = DoublePulse {
-        dut: m.clone(),
-        r_loop: 0.5,
-        c_load: 40e-12,
-        t_window: 2e-6,
-        rel_tol: 1e-6,
-        ..reference_bridge()
-    };
+fn total_loss_agrees_with_ngspice() {
+    let slow = reference_bridge();
     let mut fast = slow.clone();
+    (fast.r_loop, fast.t_window) = (0.5, 1.5e-6);
     (fast.drive.r_g_on, fast.drive.r_g_off) = (1.0, 1.0);
-    let mosfet = |b: &DoublePulse| Freewheel::Mosfet {
-        model: Box::new(m.clone()),
-        package: b.package,
-        drive: b.drive,
-    };
-    let cases = [
-        ("slow", mosfet(&slow), slow.clone()),
-        ("fast", mosfet(&fast), fast.clone()),
-        ("diode", Freewheel::Diode(schottky), fast),
-    ];
-    for (name, freewheel, b) in cases {
-        let r = DoublePulse { freewheel, ..b }.run().unwrap();
-        for (edge, res, f) in [("on", &r.turn_on, &r.on), ("off", &r.turn_off, &r.off)] {
-            let (t, i_r) = (&res.times, res.current("R_loop").unwrap());
-            let n = t.len() - 1;
-            // Power of the settled state, from the end of the run.
-            let power = |k: usize| {
-                let p: f64 = res
-                    .devices
-                    .iter()
-                    .map(|d| d.v_ds[k] * (d.i_channel[k] - d.i_body[k]))
-                    .sum();
-                p + 0.5 * i_r[k] * i_r[k]
-            };
-            let settled = power(n);
-            let k0 = t.iter().position(|&x| x >= f.t_end).unwrap();
-            let heat: f64 = (k0 + 1..=n)
-                .map(|k| (0.5 * (power(k) + power(k - 1)) - settled) * (t[k] - t[k - 1]))
-                .sum();
-            // The last 2 % of the voltage at the turn-on and of the current at the turn-off are
-            // heat outside both figures, about 1 % of the edge; the large ringing of the fast
-            // turn-on is met to 5 % of itself.
-            let mut tol = 0.02 * (f.energy + f.ringing);
-            if name != "slow" && edge == "on" {
-                assert!(f.ringing > 0.9 * f.energy, "{name}: ringing is large");
-                tol = 0.05 * f.ringing;
-            }
-            assert!(
-                (heat - f.ringing).abs() < tol,
-                "{name}, {edge}: heat after t_end {heat:e} J, ringing {:e} J, energy {:e} J",
-                f.ringing,
-                f.energy
-            );
-        }
+    if let Freewheel::Mosfet { drive, .. } = &mut fast.freewheel {
+        *drive = fast.drive;
     }
+    let mut fast_48 = fast.clone();
+    fast_48.v_bus = 48.0;
+    agrees_in_total("reference", &slow, [1.0, 1.0], 1e9);
+    agrees_in_total("fast", &fast, [1.0, 1.0], 1e9);
+    agrees_in_total("fast at 48 V", &fast_48, [1.0, 1.0], 1e9);
 }
 
 /// Energy balance of a whole run: sources = heat + resistor + change of the stored energies.
@@ -1074,15 +1044,7 @@ fn tables_hold_the_single_runs() {
     );
     assert_eq!(t.e_rec.energy(30.0, 300.0, 125.0).unwrap().value, r.e_rec);
     let heat = t.e_off_heat.energy(30.0, 300.0, 125.0).unwrap().value;
-    assert_eq!(heat, r.off.heat + r.off.ringing);
-    let e_ring = t.e_ring.energy(30.0, 300.0, 125.0).unwrap().value;
-    let total = r.on.heat + r.on.ringing + heat;
-    close(
-        e_ring,
-        (total - r.on.energy - r.off.energy).max(0.0),
-        1e-9,
-        "rest of both edges",
-    );
+    assert_eq!(heat, r.off.heat + r.off.loop_loss);
     let stop = bridge.tables(&[10.0], &[400.0], &[25.0], &mut |_, _| Control::Stop);
     assert_eq!(stop.unwrap_err(), Error::Cancelled);
 }

@@ -634,6 +634,22 @@ impl DetailedResult {
         self.element_currents.get(j).map(Vec::as_slice)
     }
 
+    /// ∫ y(k) dt between `t_a` and `t_b` (s) by the trapezoidal rule, with y(k) at `times[k]`.
+    fn integral(&self, t_a: f64, t_b: f64, y: impl Fn(usize) -> f64) -> f64 {
+        let t = &self.times;
+        let mut sum = 0.0;
+        for k in t.partition_point(|&x| x <= t_a).max(1)..t.len() {
+            let (lo, hi) = (t[k - 1].max(t_a), t[k].min(t_b));
+            if hi <= lo {
+                break;
+            }
+            let (y0, y1) = (y(k - 1), y(k));
+            let at = |x: f64| y0 + (y1 - y0) * (x - t[k - 1]) / (t[k] - t[k - 1]);
+            sum += 0.5 * (at(lo) + at(hi)) * (hi - lo);
+        }
+        sum
+    }
+
     /// Value of waveform `y` at time `t` (s), linear between the points, clamped to the first
     /// and last one.
     pub fn value_at(&self, y: &[f64], t: f64) -> f64 {
