@@ -758,6 +758,8 @@ pub(super) fn run(
     let mut rec = Recorder {
         res: DetailedResult {
             times: Vec::new(),
+            nodes: c.nodes.clone(),
+            elements: c.elements.iter().map(|e| e.name.clone()).collect(),
             node_voltages: vec![Vec::new(); c.node_count()],
             element_currents: vec![Vec::new(); c.elements.len()],
             devices: dc

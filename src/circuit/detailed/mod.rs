@@ -594,6 +594,10 @@ impl DeviceTrace {
 pub struct DetailedResult {
     /// Time points in s, strictly increasing.
     pub times: Vec<f64>,
+    /// Node names: `nodes[j]` belongs to `node_voltages[j]`.
+    pub nodes: Vec<String>,
+    /// Element names: `elements[j]` belongs to `element_currents[j]`.
+    pub elements: Vec<String>,
     /// `node_voltages[j][k]`: voltage (V) of `NodeId(j + 1)` at `times[k]`.
     pub node_voltages: Vec<Vec<f64>>,
     /// `element_currents[j][k]`: current (A) of element j of the circuit at `times[k]`.
@@ -612,6 +616,19 @@ impl DetailedResult {
     /// The waveforms of the device called `name`.
     pub fn device(&self, name: &str) -> Option<&DeviceTrace> {
         self.devices.iter().find(|d| d.name == name)
+    }
+
+    /// Voltage (V) of the node called `name` against ground at `times`.
+    pub fn voltage(&self, name: &str) -> Option<&[f64]> {
+        let j = self.nodes.iter().position(|n| n == name)?;
+        self.node_voltages.get(j).map(Vec::as_slice)
+    }
+
+    /// Current (A) of the circuit element called `name` at `times`; the package inductances of
+    /// a device are `{device}.l_d`, `{device}.l_s` and `{device}.l_g`.
+    pub fn current(&self, name: &str) -> Option<&[f64]> {
+        let j = self.elements.iter().position(|n| n == name)?;
+        self.element_currents.get(j).map(Vec::as_slice)
     }
 
     /// Value of waveform `y` at time `t` (s), linear between the points, clamped to the first

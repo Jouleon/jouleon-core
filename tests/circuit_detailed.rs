@@ -628,33 +628,30 @@ fn energy_is_conserved() {
                 .sum()
         };
         let n = res.times.len() - 1;
-        let v_sw = &res.node_voltages[1];
-        // Elements in the order of the template: V_bus, I_load, R_loop, L_loop, C_load.
+        let v_sw = res.voltage("sw").unwrap();
         let (i_bus, i_r, i_l) = (
-            &res.element_currents[0],
-            &res.element_currents[2],
-            &res.element_currents[3],
+            res.current("V_bus").unwrap(),
+            res.current("R_loop").unwrap(),
+            res.current("L_loop").unwrap(),
         );
         // The load current, and the gate current that returns through the source inductance of
         // the tested device (its power at the chip is taken off the heat below).
-        // Nodes: bus, sw, p, loop, dut.d, dut.s.
-        let v_ls = &res.node_voltages[5];
+        let v_ls = res.voltage("dut.s").unwrap();
         let i_g = &res.devices[0].i_g;
         let supplied = int(&|k| -400.0 * i_bus[k] - (400.0 - v_sw[k]) * 30.0 + v_ls[k] * i_g[k]);
         let r_loop = int(&|k| 0.1 * i_r[k] * i_r[k]);
         let i_load_cap = |k: usize| 0.5 * 50e-12 * (400.0 - v_sw[k]).powi(2);
         let mut stored = i_load_cap(n) - i_load_cap(0);
         stored += 0.5 * 12e-9 * (i_l[n].powi(2) - i_l[0].powi(2));
-        // Package inductances of both devices follow in the element list: l_d, l_s, l_g.
         for (j, l) in [
-            (5, 3e-9),
-            (6, 1e-9),
-            (7, 4e-9),
-            (8, 3e-9),
-            (9, 5e-9),
-            (10, 4e-9),
+            ("dut.l_d", 3e-9),
+            ("dut.l_s", 1e-9),
+            ("dut.l_g", 4e-9),
+            ("freewheel.l_d", 3e-9),
+            ("freewheel.l_s", 5e-9),
+            ("freewheel.l_g", 4e-9),
         ] {
-            let i = &res.element_currents[j];
+            let i = res.current(j).unwrap();
             stored += 0.5 * l * (i[n].powi(2) - i[0].powi(2));
         }
         let mut heat = 0.0;
@@ -831,6 +828,7 @@ fn window_shows_the_real_edge_of_an_ideal_run() {
     // Nothing damps the ringing of the package inductances with C_oss but the devices: compare
     // the mean over many periods (about 10 ns each) with the ideal run at the middle.
     let (a, b) = (t_on + 200e-9, t_on + 400e-9);
+    assert!(res.current("L").is_some() && res.current("Q1").is_none());
     let mean = |y: &[f64]| {
         let n = 4000;
         (0..n)
