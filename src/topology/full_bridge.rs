@@ -569,7 +569,7 @@ impl FullBridgeOperatingPoint {
             let t_c = 2.0 * self.l_lk * i_v / (n * self.v_in);
             Intervals {
                 l_out: (self.i_ripple > 0.0)
-                    .then(|| self.v_out * (1.0 - d_eff) * t_h / self.i_ripple),
+                    .then_some(self.v_out * (1.0 - d_eff) * t_h / self.i_ripple),
                 i_v,
                 t_c,
                 t_p: d_eff * t_h,
