@@ -394,8 +394,7 @@ fn recovery_reproduces_its_test_point() {
         i_body: p.i_f,
     };
     ckt.diode("D", GND, k, &d, 25.0, start).unwrap();
-    let mut o = DetailedOptions::new(0.0, 0.3e-6);
-    o.h_max = 0.1e-9;
+    let o = DetailedOptions::new(0.0, 0.3e-6);
     let res = ckt.run(&o).unwrap();
     let i = &res.device("D").unwrap().i_body;
     // The peak: the diode starts to block when i reaches −I_RM. di/dt falls by the diode drop
@@ -414,6 +413,82 @@ fn recovery_reproduces_its_test_point() {
     close(q1 + tau_rr * p.i_rm, p.q_rr, 1e-2, "Q_rr");
     // The four values must belong together.
     assert!(Recovery::from_datasheet(&RecoveryPoint { q_rr: 90e-9, ..p }).is_err());
+}
+
+/// A diode with recovery on a sine source: nothing but its stored charge limits the step. The
+/// reference is a fixed-step solution of the diode equations with i·R + v = u(t): implicit
+/// midpoint rule for q_M, bisection for v.
+#[test]
+fn stored_charge_controls_the_step() {
+    let (tau, t_m, v_f0, r_f, s, r, u0, f) = (50e-9, 20e-9, 0.7, 0.01, 0.02, 10.0, 100.0, 1e6f64);
+    let diode = DiodeModel {
+        v_f0,
+        v_f0_tc: 0.0,
+        r_f,
+        r_f_tc: 0.0,
+        v_smooth: s,
+        c_j: None,
+        recovery: Some(Recovery { tau, t_m }),
+    };
+    let u = |t: f64| u0 * (2.0 * std::f64::consts::PI * f * t).sin();
+    // i at charge q: (q_E(v) − q)/T_M = (u − v)/R.
+    let current = |q: f64, t: f64| {
+        let i = |v: f64| {
+            let x: f64 = (v - v_f0) / s;
+            let y = if x > 30.0 { x } else { x.exp().ln_1p() };
+            ((tau + t_m) * s / r_f * y - q) / t_m
+        };
+        let (mut lo, mut hi) = (-200.0, 5.0);
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if i(mid) < (u(t) - mid) / r {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (u(t) - 0.5 * (lo + hi)) / r
+    };
+    let (n, mut q, mut i_min, mut q_rr) = (20_000, 0.0, 0.0f64, 0.0);
+    let h = 1.0 / f / n as f64;
+    for k in 0..n {
+        let t = (k as f64 + 0.5) * h;
+        let q_mid = q + 0.5 * h * (current(q, t) - q / tau);
+        let i = current(q_mid, t);
+        q += h * (i - q_mid / tau);
+        (i_min, q_rr) = (i_min.min(i), q_rr - h * i.min(0.0));
+    }
+    let mut c = Circuit::new();
+    let a = c.add_node("a");
+    let k = c.add_node("k");
+    let sine = Waveform::Sine {
+        offset: 0.0,
+        amplitude: u0,
+        f: f,
+        phase: 0.0,
+    };
+    c.voltage_source("V", a, GND, sine).resistor("R", k, GND, r);
+    let mut ckt = DetailedCircuit::new(c);
+    ckt.diode("D", a, k, &diode, 25.0, DeviceStart::default())
+        .unwrap();
+    // Default options, then tight ones: about 60 and 700 points. The trapezoidal sum of the
+    // output points has the larger part of the error.
+    for (rel_tol, abs_tol_i, limit) in [(1e-4, 1e-3, 1e-2), (1e-8, 1e-7, 1e-3)] {
+        let o = DetailedOptions {
+            rel_tol,
+            abs_tol_i,
+            ..DetailedOptions::new(0.0, 1.0 / f)
+        };
+        let res = ckt.run(&o).unwrap();
+        let i = &res.devices[0].i_body;
+        let got: f64 = (1..i.len())
+            .map(|k| -0.5 * (i[k].min(0.0) + i[k - 1].min(0.0)) * (res.times[k] - res.times[k - 1]))
+            .sum();
+        close(got, q_rr, limit, "Q_rr");
+        let peak = i.iter().copied().fold(0.0, f64::min);
+        // The current turns back in a sharp corner that lies between two time points.
+        close(peak, i_min, 3.0 * limit, "I_RM");
+    }
 }
 
 // --- double pulse ---

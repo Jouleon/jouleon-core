@@ -34,7 +34,8 @@
 //! two-stage SDIRK method with the same d (Alexander, SIAM J. Numer. Anal. 14(6), 1977), which
 //! does not read the derivatives at the step start. Each stage is solved by Newton-Raphson
 //! iterations; a step that does not converge is retaken shorter. The step length follows the
-//! filtered error of the capacitor voltages, inductor currents and device voltages.
+//! filtered error of the capacitor voltages, inductor currents and device voltages, and the
+//! error of the stored diode charges.
 //!
 //! **Limits.** No transformers and no ideal switches in the circuit; sources with finite edges
 //! only (no [`super::Waveform::Step`] or [`super::Waveform::Pulse`] edge inside the run);
@@ -499,7 +500,8 @@ pub struct DetailedOptions {
     /// Smallest step in s (0 < h_min ≤ h_max).
     pub h_min: f64,
     /// Relative tolerance of the local error per step (dimensionless, > 0), of each capacitor
-    /// voltage, inductor current and device voltage against its largest value so far.
+    /// voltage, inductor current, device voltage and stored diode charge against its largest
+    /// value so far.
     pub rel_tol: f64,
     /// Absolute tolerance of voltages in V (> 0).
     pub abs_tol_v: f64,

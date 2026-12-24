@@ -214,6 +214,8 @@ struct Engine<'a> {
     /// 1/h², so it takes part neither in the error control nor in the Newton test.
     scale: Vec<f64>,
     scale_dev: Vec<[f64; 2]>,
+    /// Running maximum of the stored diode charge q_M per device in C.
+    scale_q: Vec<f64>,
     newton: usize,
 }
 
@@ -269,6 +271,7 @@ impl<'a> Engine<'a> {
             sys: MnaSystem::new(c.node_count(), nb),
             scale: vec![0.0; c.elements.len()],
             scale_dev: vec![[0.0; 2]; dc.devices.len()],
+            scale_q: vec![0.0; dc.devices.len()],
             map,
             newton: 0,
         })
@@ -513,6 +516,14 @@ impl<'a> Engine<'a> {
             Err(e) => return Err(e),
         };
         let mut r: f64 = 0.0;
+        // The stored charge is a state of its own: with a voltage across the diode that the
+        // circuit imposes, no other error shows it.
+        for ((dev, e), scale) in self.devs.iter().zip(eq).zip(&self.scale_q) {
+            if let Some(rec) = dev.junction.as_ref().and_then(|j| j.d.recovery) {
+                let tol = self.opts.abs_tol_i * rec.tau + self.opts.rel_tol * scale;
+                r = r.max(e[3].abs() / tol);
+            }
+        }
         for (j, (el, br)) in c.elements.iter().zip(&self.map).enumerate() {
             let err = match (&el.kind, br) {
                 (ElementKind::Capacitor { .. }, _) => self.sys.voltage(&e, el.a, el.b),
@@ -545,6 +556,9 @@ impl<'a> Engine<'a> {
             for k in 0..2 {
                 m[k] = m[k].max(v[k].abs());
             }
+        }
+        for (m, q) in self.scale_q.iter_mut().zip(&s.st.q) {
+            *m = m.max(q[3].abs());
         }
     }
 
