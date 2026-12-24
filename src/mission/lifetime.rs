@@ -239,7 +239,7 @@ impl LifetimeModel {
                 outside += c.count;
             }
         }
-        let repetitions = (damage > 0.0).then(|| 1.0 / damage);
+        let repetitions = (damage > 0.0).then_some(1.0 / damage);
         Ok(LifetimeResult {
             damage,
             repetitions,
