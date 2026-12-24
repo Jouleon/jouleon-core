@@ -720,6 +720,23 @@ fn gate_drive_and_package_act_in_the_right_direction() {
     assert!(e1 > e0 && di1 < 0.8 * di0, "{e1:e} {e0:e} {di1:e} {di0:e}");
 }
 
+/// The recovery heat converges with order 2 in the step length down to tight tolerances.
+#[test]
+fn double_pulse_converges() {
+    let mut bridge = reference_bridge();
+    let mut run = |rel_tol: f64| {
+        bridge.rel_tol = rel_tol;
+        let r = bridge.run().unwrap();
+        (r.e_rec, r.turn_on.steps_accepted as f64)
+    };
+    let (e, _) = run(1e-7);
+    let ((e1, n1), (e2, n2)) = (run(1e-4), run(1e-6));
+    let (d1, d2) = ((e1 - e).abs() / e, (e2 - e).abs() / e);
+    let order = (d1 / d2).ln() / (n2 / n1).ln();
+    assert!(d1 < 5e-4 && d2 < 2e-5, "{d1:e} {d2:e}");
+    assert!((1.7..2.4).contains(&order), "order {order}");
+}
+
 #[test]
 fn schottky_diode_has_no_recovery_loss() {
     let mut bridge = reference_bridge();

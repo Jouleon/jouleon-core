@@ -69,7 +69,8 @@ pub struct DoublePulse {
     pub c_load: f64,
     /// Simulated time after the gate command per edge in s (> 0).
     pub t_window: f64,
-    /// Relative tolerance of the solver ([`DetailedOptions::rel_tol`], > 0).
+    /// Relative tolerance of the solver ([`DetailedOptions::rel_tol`], > 0), e.g. 1e-4. Below
+    /// 1e-4 the absolute tolerances shrink with it.
     pub rel_tol: f64,
 }
 
@@ -275,9 +276,14 @@ impl DoublePulse {
     }
 
     fn options(&self) -> DetailedOptions {
+        let o = DetailedOptions::new(-LEAD_FRACTION * self.t_window, self.t_window);
+        // The absolute tolerances follow a tighter relative one; else they take over.
+        let f = (self.rel_tol / o.rel_tol).min(1.0);
         DetailedOptions {
             rel_tol: self.rel_tol,
-            ..DetailedOptions::new(-LEAD_FRACTION * self.t_window, self.t_window)
+            abs_tol_v: f * o.abs_tol_v,
+            abs_tol_i: f * o.abs_tol_i,
+            ..o
         }
     }
 
