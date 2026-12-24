@@ -6,7 +6,8 @@
 //! Phase 0 contents:
 //! - [`circuit`]: electrical netlists with modified nodal analysis (MNA), DC operating point
 //!   and fixed-step transient analysis (trapezoidal / BDF2); switched circuits, periodic
-//!   steady state (Newton shooting) and converter templates (simulation mode 3).
+//!   steady state (Newton shooting) and converter templates (simulation mode 3); real switching
+//!   edges with non-linear devices ([`circuit::detailed`]).
 //! - [`network`]: a small linear network solver based on nodal analysis. It is used for
 //!   thermal networks today and is the seed of the MNA solver for electrical circuits.
 //! - [`thermal`]: Foster and Cauer thermal models (Z_th, Foster ↔ Cauer conversion) and
