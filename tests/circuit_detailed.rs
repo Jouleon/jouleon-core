@@ -657,18 +657,18 @@ fn agrees(bridge: &DoublePulse, want: &Spice, tol: f64) {
         [f.energy, f.heat, f.t_start, f.t_end, f.dv_dt, peak]
     };
     let names = ["energy", "heat", "t_start", "t_end", "dv/dt", "peak"];
-    for k in 0..6 {
+    for (k, name) in names.iter().enumerate() {
         close(
             edge(&r.on, r.on.i_d_peak)[k],
             want.on[k],
             tol,
-            &format!("on: {}", names[k]),
+            &format!("on: {name}"),
         );
         close(
             edge(&r.off, r.off.v_ds_peak)[k],
             want.off[k],
             tol,
-            &format!("off: {}", names[k]),
+            &format!("off: {name}"),
         );
     }
     let [v, v_gs, e_rec] = want.freewheel;
@@ -844,7 +844,8 @@ fn turn_on_heat_contains_the_stored_energy() {
 
 /// Loss of both edges (turn-on, turn-off) in J without the static loss, integrated by
 /// `tests/ngspice/double_pulse.py` ("total") until the ringing has died out: heat of both devices
-/// and of the loop resistance.
+/// and of the loop resistance. The static loss of the freewheeling device counts from the time at
+/// which it conducts.
 fn agrees_in_total(name: &str, b: &DoublePulse, want: [f64; 2], tol: f64) {
     let r = b.run().unwrap();
     let on = r.on.heat + r.on.loop_loss + r.e_rec;
@@ -885,8 +886,44 @@ fn total_loss_agrees_with_ngspice() {
     let mut fast_48 = fast.clone();
     fast_48.v_bus = 48.0;
     agrees_in_total("reference", &slow, [3.12579e-4, 6.55198e-5], 0.01);
-    agrees_in_total("fast", &fast, [2.23858e-4, 1.76457e-6], 0.01);
-    agrees_in_total("fast at 48 V", &fast_48, [1.39415e-5, 9.42010e-6], 0.04);
+    agrees_in_total("fast", &fast, [2.23858e-4, 2.65661e-6], 0.01);
+    agrees_in_total("fast at 48 V", &fast_48, [1.39415e-5, 9.58977e-6], 0.04);
+}
+
+/// With 10 nF at the switching node the current of the turn-off ends long before the load current
+/// has charged the node; that charging has no loss (ngspice, case "node"). Before, the formula
+/// counted ½·C·Δv² there: 51 µJ instead of 7 µJ for the turn-off.
+#[test]
+fn a_capacitance_at_the_node_is_charged_without_loss() {
+    let mut b = reference_bridge();
+    (b.c_load, b.r_loop, b.t_window) = (10e-9, 0.5, 1.5e-6);
+    agrees_in_total("node", &b, [1.21362e-3, 7.37803e-6], 0.01);
+    let r = b.run().unwrap();
+    close(r.off.heat + r.off.loop_loss, 7.37803e-6, 0.1, "turn-off");
+    // The current of the turn-off ends at 0.14 µs, the node arrives at 0.17 µs: a window that
+    // ends in between grows.
+    b.t_window = 0.15e-6;
+    close(b.run_to_end().unwrap().loss(), r.loss(), 2e-3, "loss");
+}
+
+/// The window grows until a long reverse recovery is over (ngspice, case "slow").
+#[test]
+fn a_long_recovery_is_not_cut_off() {
+    let mut b = reference_bridge();
+    let slow = Recovery {
+        tau: 100e-9,
+        t_m: 60e-9,
+    };
+    b.dut.body.as_mut().unwrap().recovery = Some(slow);
+    if let Freewheel::Mosfet { model, .. } = &mut b.freewheel {
+        model.body.as_mut().unwrap().recovery = Some(slow);
+    }
+    for t_window in [30e-9, 65e-9, 400e-9] {
+        b.t_window = t_window;
+        let r = b.run_to_end().unwrap();
+        close(r.e_rec, 6.07587e-4, 5e-3, "E_rec");
+        close(r.loss(), 9.15093e-4 + 6.48289e-5, 0.01, "loss");
+    }
 }
 
 /// Energy balance of a whole run: sources = heat + resistor + change of the stored energies.
@@ -1081,6 +1118,8 @@ fn window_of_a_double_pulse_grows() {
     let want = reference_bridge().run().unwrap();
     close(r.on.energy, want.on.energy, 1e-3, "E_on");
     close(r.off.energy, want.off.energy, 1e-3, "E_off");
+    close(r.e_rec, want.e_rec, 2e-3, "E_rec");
+    close(r.loss(), want.loss(), 2e-3, "loss");
     // 10 ns doubled k times.
     let end = r.turn_on.times.last().unwrap() / 10e-9;
     close(end.log2().round().exp2(), end, 1e-9, "window");

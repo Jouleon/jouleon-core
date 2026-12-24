@@ -573,7 +573,7 @@ impl MosfetModel {
     }
 
     /// Threshold voltage of the transfer characteristic in V at the drain-source voltage `v_ds`
-    /// (V) and the junction temperature `t_j` (°C): V_th(T_j) − σ·V_DS with σ = `dibl`. It is the
+    /// (V, ≥ 0: in reverse drain and source change places) and the junction temperature `t_j` (°C): V_th(T_j) − σ·V_DS with σ = `dibl`. It is the
     /// extrapolated one of the model, above the V_GS(th) that datasheets give at a few mA.
     pub fn threshold_voltage(&self, v_ds: f64, t_j: f64) -> f64 {
         self.v_th + self.v_th_tc * (t_j - T_REF) - self.dibl * v_ds
