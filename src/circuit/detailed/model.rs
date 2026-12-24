@@ -405,7 +405,7 @@ pub struct MosfetModel {
     pub r_ds_on_tc: f64,
     /// Gate-source capacitance C_GS in F (> 0).
     pub c_gs: f64,
-    /// Gate-drain capacitance C_GD against V_DG.
+    /// Gate-drain capacitance C_GD against V_DG. C_GD and C_DS must not both be 0 F.
     pub c_gd: CapacitanceCurve,
     /// Drain-source capacitance C_DS against V_DS.
     pub c_ds: CapacitanceCurve,
@@ -477,6 +477,12 @@ impl MosfetModel {
         positive("c_gs", self.c_gs, "F")?;
         self.c_gd.validate("c_gd")?;
         self.c_ds.validate("c_ds")?;
+        let some = |c: &CapacitanceCurve| c.points.iter().any(|p| p.1 > 0.0);
+        if !(some(&self.c_gd) || some(&self.c_ds)) {
+            return Err(bad(
+                "c_gd and c_ds must not both be 0 F: v_ds could jump".into()
+            ));
+        }
         non_negative("r_g_int", self.r_g_int, "Ω")?;
         self.body.as_ref().map_or(Ok(()), DiodeModel::validate)
     }
@@ -485,18 +491,18 @@ impl MosfetModel {
     /// C_rss, and C_GS = C_iss − C_rss at the highest voltage of the figure, where the
     /// datasheet value is closest to constant.
     ///
-    /// Errors ([`Error::InvalidParameter`]): no points, voltages not strictly increasing, or
-    /// C_rss above C_oss or C_iss.
+    /// Errors ([`Error::InvalidParameter`]): no points, voltages negative or not strictly
+    /// increasing, or C_rss above C_oss or C_iss.
     pub fn set_datasheet_capacitances(&mut self, points: &[CapacitancePoint]) -> Result<()> {
         let last = points
             .last()
             .ok_or_else(|| bad("capacitance figure needs at least one point".into()))?;
         if let Some(p) = points
             .iter()
-            .find(|p| !(p.c_rss <= p.c_oss && p.c_rss < p.c_iss))
+            .find(|p| !(p.v_ds >= 0.0 && p.c_rss <= p.c_oss && p.c_rss < p.c_iss))
         {
             return Err(bad(format!(
-                "C_rss must be <= C_oss and < C_iss (at v_ds = {} V)",
+                "v_ds must be >= 0 V, C_rss <= C_oss and < C_iss (at v_ds = {} V)",
                 p.v_ds
             )));
         }

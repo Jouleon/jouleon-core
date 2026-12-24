@@ -180,6 +180,9 @@ fn datasheet_capacitances_are_split() {
         .set_datasheet_capacitances(&[row(0.0, 3e-9, 1e-9, 2e-9)])
         .is_err());
     assert!(m.set_datasheet_capacitances(&[]).is_err());
+    assert!(m
+        .set_datasheet_capacitances(&[row(-5.0, 3e-9, 2e-9, 1e-9)])
+        .is_err());
 }
 
 #[test]
@@ -874,6 +877,12 @@ fn bad_input_is_an_error() {
         b.dut.r_ds_on_25 = v;
         assert!(matches!(b.run(), Err(Error::InvalidParameter(_))));
     }
+    // No output capacitance; one of the two is enough.
+    let mut b = reference_bridge();
+    b.dut.c_ds = CapacitanceCurve::constant(0.0);
+    assert!(b.run().is_ok());
+    b.dut.c_gd = CapacitanceCurve::constant(0.0);
+    assert!(matches!(b.run(), Err(Error::InvalidParameter(_))));
     // No gate resistance at all.
     let mut b = reference_bridge();
     (b.drive.r_g_on, b.dut.r_g_int) = (0.0, 0.0);
