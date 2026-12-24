@@ -121,7 +121,9 @@ pub struct EdgeFigures {
     /// Mean slope |dv_ds/dt| in V/s between 10 % and 90 % of the way from the on-state voltage to
     /// the bus voltage. At turn-on this contains the inductive drop while the current rises.
     pub dv_dt: f64,
-    /// Mean slope |di_d/dt| between 10 % and 90 % of the load current in A/s.
+    /// Mean slope |di_d/dt| between 10 % and 90 % of the load current in A/s. At the turn-off
+    /// from the last time at 90 % to the first at 10 %, also when the current falls before the
+    /// voltage rises (a large capacitance at the switching node).
     pub di_dt: f64,
     /// Largest v_ds of the tested device in V.
     pub v_ds_peak: f64,
@@ -466,8 +468,12 @@ impl DoublePulse {
             let v10 = find(&d.v_ds, 0.0, low, true, "10 % of the voltage swing")?;
             let v90 = find(&d.v_ds, v10, high, true, "90 % of the voltage swing")?;
             dv = v90 - v10;
-            let i90 = find(&d.i_d, v10, 0.9 * i, false, "90 % of the load current")?;
-            di = find(&d.i_d, i90, 0.1 * i, false, "10 % of the load current")? - i90;
+            let i10 = find(&d.i_d, t_start, 0.1 * i, false, "10 % of the load current")?;
+            // The last point above 90 % before it; the next one is below.
+            let from = (0..t.len())
+                .rfind(|&k| t[k] < i10 && d.i_d[k] >= 0.9 * i)
+                .map_or(t_start, |k| t[k]);
+            di = i10 - find(&d.i_d, from, 0.9 * i, false, "90 % of the load current")?;
             let end = "the end of the current";
             t_end = find(&d.i_d, v90, CURRENT_LIMIT * i, false, end)?;
         }

@@ -1072,6 +1072,25 @@ fn window_of_a_double_pulse_grows() {
     assert!(b.run_to_end().is_err());
 }
 
+/// A large capacitance at the switching node takes the current before the voltage has risen: the
+/// slope of the current stays finite.
+#[test]
+fn turn_off_into_a_large_capacitance_has_a_finite_slope() {
+    let mut b = reference_bridge();
+    b.c_load = 100e-9;
+    let r = b.run_to_end().unwrap();
+    // The current falls while the voltage is still low; read from the waveform on a fine grid.
+    let d = &r.turn_off.devices[0];
+    let at = |y: &[f64], t: f64| r.turn_off.value_at(y, t);
+    let grid = |k: usize| k as f64 * 1e-12;
+    let above = |k: &usize, level: f64| at(&d.i_d, grid(*k)) > level * b.i_load;
+    let k10 = (0..200_000).find(|k| !above(k, 0.1)).unwrap();
+    let k90 = (0..k10).rfind(|k| above(k, 0.9)).unwrap();
+    let (t90, t10) = (grid(k90), grid(k10));
+    assert!(at(&d.v_ds, t10) < 0.1 * b.v_bus);
+    close(r.off.di_dt, 0.8 * b.i_load / (t10 - t90), 1e-3, "di/dt");
+}
+
 /// Small currents need a longer window, low voltages give a negative terminal energy at the
 /// turn-on; neither ends the table, and errors name the grid point.
 #[test]
