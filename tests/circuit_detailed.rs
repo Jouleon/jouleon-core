@@ -98,6 +98,53 @@ fn reference_bridge() -> DoublePulse {
     }
 }
 
+/// The HEMT case of `tests/ngspice/double_pulse.py` (invented round values).
+fn hemt_bridge() -> DoublePulse {
+    let m = MosfetModel {
+        v_th: 1.8,
+        v_th_tc: 0.0,
+        k: 12.0,
+        alpha: 1.4,
+        mobility_exp: 0.0,
+        lambda: 0.002,
+        v_smooth: 0.1,
+        v_gs_on: 6.0,
+        r_ds_on_25: 0.050,
+        r_ds_on_tc: 0.0,
+        c_gs: 0.25e-9,
+        c_gd: curve(0.04e-9, 0.002e-9, 50.0),
+        c_ds: curve(0.3e-9, 0.06e-9, 150.0),
+        r_g_int: 1.0,
+        body: None,
+    };
+    let package = Package {
+        l_d: 1e-9,
+        l_s: 0.2e-9,
+        l_g: 1e-9,
+        kelvin_source: false,
+    };
+    let drive = GateDrive {
+        v_on: 6.0,
+        v_off: -3.0,
+        r_g_on: 10.0,
+        r_g_off: 4.0,
+        t_edge: 5e-9,
+    };
+    DoublePulse {
+        i_load: 15.0,
+        dut: m.clone(),
+        package,
+        drive,
+        freewheel: Freewheel::Mosfet {
+            model: Box::new(m),
+            package,
+            drive,
+        },
+        l_loop: 4e-9,
+        ..reference_bridge()
+    }
+}
+
 // --- device models ---
 
 #[test]
@@ -203,7 +250,6 @@ fn static_voltage_inverts_the_characteristics() {
     // Gate on in reverse: the channel takes the current.
     let (v, i_b) = m.static_v_ds(-10.0, 15.0, 25.0).unwrap();
     assert!(-v < 0.41 && i_b < 1e-9, "{v} {i_b}");
-    assert!(m.static_v_ds(1000.0, 7.0, 25.0).is_err() || m.lambda > 0.0);
     let mut hemt = reference_mosfet();
     (hemt.body, hemt.lambda) = (None, 0.0);
     assert!(hemt.static_v_ds(1000.0, 7.0, 25.0).is_err());
@@ -571,23 +617,155 @@ fn stored_charge_controls_the_step() {
 
 // --- double pulse ---
 
+/// Figures of `tests/ngspice/double_pulse.py`, in the order of its output.
+struct Spice {
+    on: [f64; 6],
+    freewheel: [f64; 3],
+    off: [f64; 6],
+}
+
+fn agrees(bridge: &DoublePulse, want: &Spice, tol: f64) {
+    let r = bridge.run().unwrap();
+    let edge = |f: &jouleon_core::circuit::detailed::EdgeFigures, peak: f64| {
+        [f.energy, f.heat, f.t_start, f.t_end, f.dv_dt, peak]
+    };
+    let names = ["energy", "heat", "t_start", "t_end", "dv/dt", "peak"];
+    for k in 0..6 {
+        close(
+            edge(&r.on, r.on.i_d_peak)[k],
+            want.on[k],
+            tol,
+            &format!("on: {}", names[k]),
+        );
+        close(
+            edge(&r.off, r.off.v_ds_peak)[k],
+            want.off[k],
+            tol,
+            &format!("off: {}", names[k]),
+        );
+    }
+    let [v, v_gs, e_rec] = want.freewheel;
+    close(r.freewheel_v_peak, v, tol, "freewheel peak");
+    close(r.freewheel_v_gs_peak.unwrap(), v_gs, tol, "Miller bump");
+    // Without recovery only a rest is left (some 1e-10 J).
+    assert!((r.e_rec - e_rec).abs() < tol * e_rec + 2e-12, "E_rec");
+}
+
 /// Same bridge, same equations, other program: ngspice 42 (`tests/ngspice/double_pulse.py`).
-/// ngspice moves by < 2e-5 when its largest step is halved. The tolerances cover the local
+/// ngspice moves by < 2e-5 when its largest step is halved. The tolerance covers the local
 /// error control here (rel_tol 1e-5) and the linear interpolation of the limits.
 #[test]
 fn double_pulse_agrees_with_ngspice() {
-    let r = reference_bridge().run().unwrap();
-    close(r.on.energy, 1.97262e-4, 5e-4, "E_on");
-    close(r.on.t_start, 5.3925e-9, 2e-3, "start of E_on");
-    close(r.on.t_end, 5.7469e-8, 1e-3, "end of E_on");
-    close(r.on.dv_dt, 1.42456e10, 1e-3, "dv/dt on");
-    close(r.on.i_d_peak, 88.075, 5e-4, "I_D peak");
-    close(r.freewheel_v_peak, 636.74, 5e-4, "freewheel peak");
-    close(r.freewheel_v_gs_peak.unwrap(), 6.1979, 5e-4, "Miller bump");
-    close(r.off.energy, 9.0604e-5, 1e-3, "E_off");
-    close(r.off.t_end, 4.9727e-8, 1e-3, "end of E_off");
-    close(r.off.dv_dt, 2.59958e10, 1e-3, "dv/dt off");
-    close(r.off.v_ds_peak, 526.33, 5e-4, "V_DS peak");
+    let want = Spice {
+        on: [
+            1.97255e-4, 2.13863e-4, 5.39253e-9, 5.74327e-8, 1.42456e10, 88.0756,
+        ],
+        freewheel: [636.739, 6.1979, 9.15904e-5],
+        off: [
+            9.06041e-5, 6.44672e-5, 5.93270e-9, 4.97268e-8, 2.59959e10, 526.334,
+        ],
+    };
+    agrees(&reference_bridge(), &want, 5e-4);
+}
+
+/// The same at 150 °C: the temperature laws of threshold, transfer coefficient, R_DS(on) and
+/// diode voltage, which the script writes out.
+#[test]
+fn hot_double_pulse_agrees_with_ngspice() {
+    let want = Spice {
+        on: [
+            1.95291e-4, 2.11858e-4, 5.39253e-9, 5.44658e-8, 1.42211e10, 88.3298,
+        ],
+        freewheel: [578.675, 5.5584, 1.05975e-4],
+        off: [
+            1.03474e-4, 7.80157e-5, 5.95695e-9, 5.34905e-8, 2.44450e10, 518.834,
+        ],
+    };
+    let mut bridge = reference_bridge();
+    bridge.t_j = 150.0;
+    agrees(&bridge, &want, 5e-4);
+}
+
+/// GaN-like HEMT without body diode (reverse conduction of the channel), driver return over the
+/// common source inductance, different gate resistances. ngspice moves by up to 9e-5 when its
+/// largest step is halved.
+#[test]
+fn hemt_double_pulse_agrees_with_ngspice() {
+    let want = Spice {
+        on: [
+            3.17724e-5, 3.78291e-5, 1.92693e-9, 1.28514e-8, 6.02526e10, 32.9098,
+        ],
+        freewheel: [423.991, -0.2333, 9.72437e-11],
+        off: [
+            6.58513e-6, 2.19096e-7, 1.56103e-9, 1.10655e-8, 8.67055e10, 419.586,
+        ],
+    };
+    let mut bridge = hemt_bridge();
+    bridge.rel_tol = 1e-6;
+    agrees(&bridge, &want, 5e-4);
+}
+
+/// With 3 Ω at the gate the same HEMT oscillates for ever in reverse conduction once something
+/// disturbs it (common source inductance). ngspice gives a steady oscillation with v_ds of the
+/// blocking device between 231.66 V and 582.25 V, the current of the conducting one between
+/// −32.27 A and 2.34 A and its v_gs between −7.22 V and 1.26 V (turn-on netlist of the script
+/// with R_G_OFF = 3 Ω before the edge, 11 Ω at the blocking device; it starts far from the
+/// static state).
+#[test]
+fn hemt_bridge_oscillates_with_a_small_gate_resistance() {
+    let b = hemt_bridge();
+    let mut c = Circuit::new();
+    let bus = c.add_node("bus");
+    let sw = c.add_node("sw");
+    let m = c.add_node("m");
+    let p = c.add_node("p");
+    c.voltage_source("V", bus, GND, dc(400.0))
+        .current_source("I", bus, sw, dc(15.0))
+        .resistor("R", bus, m, 0.1)
+        .inductor("L", m, p, 4e-9, -15.0);
+    let mut d = DetailedCircuit::new(c);
+    let (v, _) = b.dut.static_v_ds(-15.0, -3.0, 25.0).unwrap();
+    // The blocking device starts 150 V below its static voltage.
+    let off = GateSignal::constant(false);
+    for (name, drain, source, r_g_off, v_ds, i_d) in [
+        ("low", sw, GND, 10.0, 401.5 - v - 150.0, 0.0),
+        ("high", p, sw, 2.0, v, -15.0),
+    ] {
+        let drive = GateDrive { r_g_off, ..b.drive };
+        let start = DeviceStart {
+            v_ds,
+            i_d,
+            i_body: 0.0,
+        };
+        d.mosfet(
+            name, drain, source, &b.dut, &b.package, &drive, &off, 25.0, start,
+        )
+        .unwrap();
+    }
+    let mut o = DetailedOptions::new(0.0, 600e-9);
+    o.rel_tol = 1e-5;
+    let r = d.run(&o).unwrap();
+    let from = r.times.partition_point(|t| *t < 500e-9);
+    let range = |y: &[f64]| {
+        y[from..]
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| {
+                (a.0.min(*v), a.1.max(*v))
+            })
+    };
+    let (low, high) = (&r.devices[0], &r.devices[1]);
+    // Extremes of the output points: 0.3 % of the swing.
+    for (y, want, tol) in [
+        (&low.v_ds, (231.66, 582.25), 1.0),
+        (&high.i_d, (-32.27, 2.34), 0.1),
+        (&high.v_gs, (-7.22, 1.26), 0.025),
+    ] {
+        let got = range(y);
+        assert!(
+            (got.0 - want.0).abs() < tol && (got.1 - want.1).abs() < tol,
+            "{got:?} vs {want:?}"
+        );
+    }
 }
 
 /// The heat of a turn-on exceeds the measured E_on by the energy that was stored in the output
