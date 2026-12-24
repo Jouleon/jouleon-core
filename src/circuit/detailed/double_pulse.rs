@@ -21,7 +21,7 @@ const LEAD_FRACTION: f64 = 0.05;
 /// (dimensionless).
 const LEAKAGE_LIMIT: f64 = 1e-3;
 
-/// How often [`DoublePulse::tables`] doubles the window for an edge that does not finish (count).
+/// How often [`DoublePulse::run_to_end`] doubles the window for an edge that does not finish (count).
 const MAX_WINDOW_DOUBLINGS: usize = 12;
 
 /// Device that carries the load current while the tested device is off.
@@ -584,7 +584,7 @@ impl DoublePulse {
                         t_j,
                         ..self.clone()
                     };
-                    let r = point.run_long_enough().map_err(|e| match e {
+                    let r = point.run_to_end().map_err(|e| match e {
                         Error::InvalidParameter(m) => {
                             bad(format!("{m} (at {i_load} A, {v_bus} V, {t_j} °C)"))
                         }
@@ -616,14 +616,20 @@ impl DoublePulse {
         })
     }
 
-    /// [`DoublePulse::run`] with a window that doubles until both edges finish.
-    fn run_long_enough(mut self) -> Result<DoublePulseResult> {
+    /// [`DoublePulse::run`] with a window that starts at `t_window` and doubles until both edges
+    /// finish, for callers that do not know how slow an edge is (small current, weak gate
+    /// drive). The window of the result is the end of its waveforms.
+    ///
+    /// Errors: those of [`DoublePulse::run`]; an edge that does not finish in 4096 times
+    /// `t_window` is one.
+    pub fn run_to_end(&self) -> Result<DoublePulseResult> {
+        let mut test = self.clone();
         for _ in 0..MAX_WINDOW_DOUBLINGS {
-            if let Ok(r) = self.edges()? {
+            if let Ok(r) = test.edges()? {
                 return Ok(r);
             }
-            self.t_window *= 2.0;
+            test.t_window *= 2.0;
         }
-        self.run()
+        test.run()
     }
 }

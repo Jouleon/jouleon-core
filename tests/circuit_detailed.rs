@@ -1053,6 +1053,25 @@ fn tables_hold_the_single_runs() {
     assert_eq!(stop.unwrap_err(), Error::Cancelled);
 }
 
+/// A window that is too short for the edges grows until they finish; the figures are those of a
+/// run with a long window.
+#[test]
+fn window_of_a_double_pulse_grows() {
+    let mut b = reference_bridge();
+    b.t_window = 10e-9;
+    assert!(b.run().is_err());
+    let r = b.run_to_end().unwrap();
+    let want = reference_bridge().run().unwrap();
+    close(r.on.energy, want.on.energy, 1e-3, "E_on");
+    close(r.off.energy, want.off.energy, 1e-3, "E_off");
+    // 10 ns doubled k times.
+    let end = r.turn_on.times.last().unwrap() / 10e-9;
+    close(end.log2().round().exp2(), end, 1e-9, "window");
+    // A drive that never reaches the load current stays an error.
+    b.drive.v_on = 5.5;
+    assert!(b.run_to_end().is_err());
+}
+
 /// Small currents need a longer window, low voltages give a negative terminal energy at the
 /// turn-on; neither ends the table, and errors name the grid point.
 #[test]
