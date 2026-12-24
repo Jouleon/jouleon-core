@@ -781,9 +781,11 @@ pub(super) fn run(
             .clamp(opts.h_min, opts.h_max);
         while t < t_end {
             if rec.res.steps_accepted + rec.res.steps_rejected >= opts.max_steps {
-                return Err(Error::NoConvergence {
-                    iterations: opts.max_steps,
-                });
+                return Err(Error::InvalidParameter(format!(
+                    "detailed run: {} steps reach only t = {t} s of [{}, {}] s; simulate a \
+                     shorter time or raise max_steps",
+                    opts.max_steps, opts.t_start, opts.t_stop
+                )));
             }
             // A step that would leave a sliver before the breakpoint is stretched or halved.
             let left = t_end - t;

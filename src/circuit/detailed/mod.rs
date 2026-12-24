@@ -471,8 +471,8 @@ impl DetailedCircuit {
     /// source that jumps inside the run or a gate edge before its start), [`Error::Unsupported`] for ideal switches and
     /// transformers, [`Error::SingularMatrix`] for a floating node,
     /// [`Error::StepTooSmall`] when the error control or Newton needs a step below
-    /// [`DetailedOptions::h_min`], [`Error::NoConvergence`] after
-    /// [`DetailedOptions::max_steps`] steps.
+    /// [`DetailedOptions::h_min`], and [`Error::InvalidParameter`] with the time reached when
+    /// [`DetailedOptions::max_steps`] is too small for the run.
     pub fn run(&self, opts: &DetailedOptions) -> Result<DetailedResult> {
         self.run_observed(opts, &mut |_| Control::Continue)
     }
@@ -507,13 +507,15 @@ pub struct DetailedOptions {
     pub abs_tol_v: f64,
     /// Absolute tolerance of currents in A (> 0).
     pub abs_tol_i: f64,
-    /// Largest number of steps, accepted and rejected (count, > 0).
+    /// Largest number of steps, accepted and rejected (count, > 0). Every accepted step is a
+    /// point of the result. A ringing that nothing damps takes about 100 steps per period of
+    /// the ringing, i.e. some 10 000 steps in 10 µs at 100 MHz.
     pub max_steps: usize,
 }
 
 impl DetailedOptions {
     /// Options from `t_start` to `t_stop` (s): h_max = 1/50 and h_min = 1e-12 of the span,
-    /// rel_tol = 1e-4, 1 mV, 1 mA, at most 1 000 000 steps.
+    /// rel_tol = 1e-4, 1 mV, 1 mA, at most 200 000 steps.
     pub fn new(t_start: f64, t_stop: f64) -> Self {
         let span = t_stop - t_start;
         Self {
@@ -524,7 +526,7 @@ impl DetailedOptions {
             rel_tol: 1e-4,
             abs_tol_v: 1e-3,
             abs_tol_i: 1e-3,
-            max_steps: 1_000_000,
+            max_steps: 200_000,
         }
     }
 

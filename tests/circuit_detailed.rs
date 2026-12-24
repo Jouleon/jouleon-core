@@ -892,6 +892,30 @@ fn window_gates_follow_the_run() {
 // --- bad input ---
 
 #[test]
+fn step_limit_and_cancel_end_a_run() {
+    let (c, run) = ideal_boost(200e-9);
+    let w = window(10e-6, 11e-6);
+    let mut o = DetailedOptions::new(10e-6, 11e-6);
+    o.max_steps = 100;
+    let Err(Error::InvalidParameter(m)) = w.circuit(&c, &run).unwrap().run(&o) else {
+        panic!("no step limit");
+    };
+    assert!(m.contains("100 steps reach only t = 0.00001023"), "{m}");
+    let mut calls = 0;
+    let r = w.run_observed(&c, &run, &mut |p| {
+        calls += 1;
+        assert!(p.t > 10e-6 && p.steps_accepted == calls);
+        if calls == 5 {
+            Control::Stop
+        } else {
+            Control::Continue
+        }
+    });
+    assert_eq!(r.unwrap_err(), Error::Cancelled);
+    assert_eq!(calls, 5);
+}
+
+#[test]
 fn bad_input_is_an_error() {
     let (c, run) = ideal_boost(200e-9);
     let is_invalid = |r: Result<_, Error>| match r {

@@ -46,7 +46,9 @@ pub struct WindowDevice {
 /// `t_start`, and the gates follow the edges that the run had, including the duty cycles a
 /// controller has set. The controller itself does not act inside the window. `t_start` should
 /// lie some 100 ns before the edge of interest, so that the devices have settled from the ideal
-/// on-state voltages to their own.
+/// on-state voltages to their own. The window is meant for a few edges: a whole period of a
+/// bridge that rings takes some 10 000 steps, and [`DetailedOptions::max_steps`] ends a window
+/// over many periods with an error.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DetailWindow {
     /// Start in s, inside the ideal run.
