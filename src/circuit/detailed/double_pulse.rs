@@ -21,8 +21,15 @@ const LEAD_FRACTION: f64 = 0.05;
 /// (dimensionless).
 const LEAKAGE_LIMIT: f64 = 1e-3;
 
-/// How often [`DoublePulse::tables`] doubles the window for an edge that does not finish (count).
+/// How often [`DoublePulse::run_to_end`] doubles the window for an edge that does not finish (count).
 const MAX_WINDOW_DOUBLINGS: usize = 12;
+
+/// Length of a reverse recovery in time constants of its decay (dimensionless): e⁻⁸ = 0.03 % of
+/// the charge are left.
+const RECOVERY_LENGTH: f64 = 8.0;
+
+/// Result of the edges of a window, or what does not happen in it.
+type Edges = std::result::Result<DoublePulseResult, &'static str>;
 
 /// Device that carries the load current while the tested device is off.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,18 +109,27 @@ pub struct EdgeFigures {
     ///
     /// ½·L·(i_d − I)² + U·(Q_oss(V) − Q_oss(v)) − (E_oss(V) − E_oss(v)) + U·Q
     ///
-    /// with the inductance L of the loop and both packages, the final current I (load current or
+    /// taken at `t_end`; at the turn-off, if the freewheeling device does not conduct yet, at the
+    /// time at which it does. The load current charges the switching node until then without a
+    /// loss, and what becomes heat meanwhile is added. The static loss of the freewheeling device
+    /// counts from then on. (If the window ends before, the formula is taken at `t_end` and too
+    /// large: use [`DoublePulse::run_to_end`].) With the inductance L of the loop and both packages, the final current I (load current or
     /// 0), the voltage v of the device that blocks after the edge, V when it has settled, and the
     /// charge Q that still flows through the diode and the channel of that device (recovery,
     /// parasitic turn-on). The bus and the load deliver U·ΔQ_oss and U·Q beyond the static power:
     /// U is the bus voltage, at the turn-on plus the on-state voltage, at the turn-off less the
     /// drop of the load current at the loop resistance. A parallel capacitance of the load
-    /// adds ½·C·Δv² with the distance Δv of the switching node from its final voltage. At the
+    /// adds ½·C·Δv² with the distance Δv of the switching node from its final voltage, less what
+    /// the load current puts into it; L·(i_d − I)² is then a sum over both branches, because their
+    /// currents differ by that of the capacitance. At the
     /// turn-on the heat of the freewheeling device is subtracted, because `e_rec` has it.
     ///
     /// Approximations: Q_oss at V_GS = 0, a constant voltage of the freewheeling device during the
-    /// ringing, and no current of the load capacitance in the loop. Against the integrated heat
-    /// (ngspice, `tests/ngspice/double_pulse.py`) that is about a percent of the loss of an edge.
+    /// ringing (with a capacitance C at the node the turn-off is up to about ½·C·V_F0² too large).
+    /// The heat of the loop resistance and the freewheeling device while the current of the
+    /// turn-off falls, before `t_end`, is not counted: below 1 % of the loss of both edges. Against the integrated heat
+    /// (ngspice, `tests/ngspice/double_pulse.py`) that is about a percent of the loss of both edges;
+    /// with less damping, 10 mΩ in the loop, and a gate resistance of 1 Ω or less up to 13 %.
     ///
     /// With a fast device the voltage falls across L before the current has risen: `energy` is
     /// then small and most of the loss is here.
@@ -121,7 +137,10 @@ pub struct EdgeFigures {
     /// Mean slope |dv_ds/dt| in V/s between 10 % and 90 % of the way from the on-state voltage to
     /// the bus voltage. At turn-on this contains the inductive drop while the current rises.
     pub dv_dt: f64,
-    /// Mean slope |di_d/dt| between 10 % and 90 % of the load current in A/s.
+    /// Mean slope |di_d/dt| between 10 % and 90 % of the load current in A/s. At the turn-off
+    /// from the last time at 90 % to the first at 10 %, also when the current falls before the
+    /// voltage rises (a large capacitance at the switching node). At a small current the ringing
+    /// can be larger than the load current; the slope is then that of the ringing.
     pub di_dt: f64,
     /// Largest v_ds of the tested device in V.
     pub v_ds_peak: f64,
@@ -153,6 +172,22 @@ pub struct DoublePulseResult {
     /// diode). Above its threshold the bridge has a parasitic turn-on; with
     /// [`MosfetModel::dibl`] that is the threshold at the bus voltage.
     pub freewheel_v_gs_peak: Option<f64>,
+}
+
+impl DoublePulseResult {
+    /// Loss of a period with hard switching in J: heat and [`EdgeFigures::loop_loss`] of both
+    /// edges and [`Self::e_rec`].
+    ///
+    /// It is not the sum of the energies and `loop_loss`: [`EdgeFigures::energy`] of the turn-off
+    /// contains what the overshoot stores in the output capacitance at the end of the edge, and
+    /// `loop_loss` counts it again. At a low voltage the difference is above 20 %.
+    ///
+    /// The conduction loss and the loss of the gate drive are not in it. Accuracy: see
+    /// [`EdgeFigures::loop_loss`].
+    pub fn loss(&self) -> f64 {
+        let edge = |f: &EdgeFigures| f.heat + f.loop_loss;
+        edge(&self.on) + edge(&self.off) + self.e_rec
+    }
 }
 
 /// Switching energies on a grid, result of [`DoublePulse::tables`].
@@ -198,6 +233,12 @@ fn crossing(t: &[f64], y: &[f64], t_from: f64, level: f64, rising: bool) -> Opti
     }
     let f = (level - y[k - 1]) / (y[k] - y[k - 1]);
     Some((t[k - 1] + f * (t[k] - t[k - 1])).max(t_from))
+}
+
+/// Time in s at or after `t_end` of the turn-off `r` at which the freewheeling device has no
+/// blocking voltage left; `None` if the window ends before.
+fn node_arrives(r: &DetailedResult, t_end: f64) -> Option<f64> {
+    crossing(&r.times, &r.devices[1].v_ds, t_end, 0.0, false)
 }
 
 fn maximum(y: &[f64]) -> f64 {
@@ -341,26 +382,50 @@ impl DoublePulse {
         t_rec: f64,
     ) -> Result<f64> {
         let (dut, hs) = (&r.devices[0], &r.devices[1]);
-        let mut l = self.l_loop + self.package.l_d + self.package.l_s;
-        if let Freewheel::Mosfet { package, .. } = &self.freewheel {
-            l += package.l_d + package.l_s;
-        }
+        // Inductances of the branches of the tested and of the freewheeling device.
+        let l_dut = self.package.l_d + self.package.l_s;
+        let l_hs = self.l_loop
+            + match &self.freewheel {
+                Freewheel::Mosfet { package, .. } => package.l_d + package.l_s,
+                Freewheel::Diode(_) => 0.0,
+            };
+        let i_loop = r.current("L_loop").unwrap_or_default();
+        let in_resistor = |a: f64, b: f64| {
+            r.integral(a, b, |k| i_loop.get(k).map_or(0.0, |i| self.r_loop * i * i))
+        };
+        // From here on both devices have their final state.
+        let t0 = match on {
+            true => t_end,
+            false => node_arrives(r, t_end).unwrap_or(t_end),
+        };
         // The device that blocks after the edge: its voltage now and in the end, and the final
         // voltage of the switching node, at which the load capacitance sits. The loop carries
         // the load current after the turn-off and nothing after the turn-on.
         //
         // u: the sources deliver v_bus·i_d + I·(v_sw − v_bus). Less the static power that is, with
         // the charge ΔQ that flows into the blocking device and the terms of the inductances
-        // moved to ½·L·(i_d − I)²: (v_bus + v_on)·ΔQ or (v_bus − r_loop·I)·ΔQ.
-        let (blocks, i_end, v_end, sw_end, u) = if on {
+        // moved to ½·L·(i − i_end)²: (v_bus + v_on)·ΔQ or (v_bus − r_loop·I)·ΔQ.
+        //
+        // The load capacitance (bus to node) takes the current that the two branches do not
+        // share. With the distance dv of the node from sw_end that gives ½·C·dv² − C·dv·v_c:
+        // v_c = 2·v_on at the turn-on, (sw_end − v_bus) + r_loop·I at the turn-off.
+        let (blocks, i_end, v_end, sw_end, u, v_c) = if on {
             let v = self.v_bus - v_on;
-            (hs, self.i_load, v, v_on, self.v_bus + v_on)
+            (
+                hs,
+                (self.i_load, 0.0),
+                v,
+                v_on,
+                self.v_bus + v_on,
+                2.0 * v_on,
+            )
         } else {
             let drop = self.r_loop * self.i_load;
             let v = self.v_bus + drop - self.freewheel_state()?.0;
-            (dut, 0.0, v, v, self.v_bus - drop)
+            let v_c = v - self.v_bus + drop;
+            (dut, (0.0, -self.i_load), v, v, self.v_bus - drop, v_c)
         };
-        let v = r.value_at(&blocks.v_ds, t_end);
+        let v = r.value_at(&blocks.v_ds, t0);
         let stored = |v: f64| -> Result<(f64, f64)> {
             match (&self.freewheel, on) {
                 (_, false) => Ok((self.dut.q_oss(v)?, self.dut.e_oss(v)?)),
@@ -372,23 +437,22 @@ impl DoublePulse {
             }
         };
         let ((q0, e0), (q1, e1)) = (stored(v)?, stored(v_end)?);
-        let di = r.value_at(&dut.i_d, t_end) - i_end;
-        let dv = sw_end - r.voltage("sw").map_or(sw_end, |v| r.value_at(v, t_end));
-        let q = r.integral(t_end, f64::INFINITY, |k| {
+        let di_dut = r.value_at(&dut.i_d, t0) - i_end.0;
+        let di_hs = r.value_at(&hs.i_d, t0) - i_end.1;
+        let dv = sw_end - r.voltage("sw").map_or(sw_end, |v| r.value_at(v, t0));
+        let q = r.integral(t0, f64::INFINITY, |k| {
             blocks.i_channel[k] - blocks.i_body[k]
         });
-        let ringing =
-            0.5 * l * di * di + u * (q1 - q0 + q) - (e1 - e0) + 0.5 * self.c_load * dv * dv;
+        let ringing = 0.5 * (l_dut * di_dut * di_dut + l_hs * di_hs * di_hs) + u * (q1 - q0 + q)
+            - (e1 - e0)
+            + self.c_load * dv * (0.5 * dv - v_c);
         if !on {
-            return Ok(ringing);
+            let heat = |d: &DeviceTrace| r.value_at(&d.e_heat, t0) - r.value_at(&d.e_heat, t_end);
+            return Ok(ringing + heat(dut) + heat(hs) + in_resistor(t_end, t0));
         }
         let in_e_rec =
             r.value_at(&hs.e_heat, f64::INFINITY) - r.value_at(&hs.e_heat, t_end.max(t_rec));
-        let i_loop = r.current("L_loop").unwrap_or_default();
-        let resistor = r.integral(t_rec, t_end, |k| {
-            i_loop.get(k).map_or(0.0, |i| self.r_loop * i * i)
-        });
-        Ok(ringing - in_e_rec + resistor)
+        Ok(ringing - in_e_rec + in_resistor(t_rec, t_end))
     }
 
     /// Both channels block the bus voltage with the gate at `v_off`: the runs start from a state
@@ -466,8 +530,12 @@ impl DoublePulse {
             let v10 = find(&d.v_ds, 0.0, low, true, "10 % of the voltage swing")?;
             let v90 = find(&d.v_ds, v10, high, true, "90 % of the voltage swing")?;
             dv = v90 - v10;
-            let i90 = find(&d.i_d, v10, 0.9 * i, false, "90 % of the load current")?;
-            di = find(&d.i_d, i90, 0.1 * i, false, "10 % of the load current")? - i90;
+            let i10 = find(&d.i_d, t_start, 0.1 * i, false, "10 % of the load current")?;
+            // The last point above 90 % before it; the next one is below.
+            let from = (0..t.len())
+                .rfind(|&k| t[k] < i10 && d.i_d[k] >= 0.9 * i)
+                .map_or(t_start, |k| t[k]);
+            di = i10 - find(&d.i_d, from, 0.9 * i, false, "90 % of the load current")?;
             let end = "the end of the current";
             t_end = find(&d.i_d, v90, CURRENT_LIMIT * i, false, end)?;
         }
@@ -497,17 +565,33 @@ impl DoublePulse {
     /// carries more than 0.1 % of `i_load` at `v_bus` and `v_off` ([`Error::InvalidParameter`]), an edge that does not finish within `t_window`
     /// ([`Error::InvalidParameter`]), and those of [`DetailedCircuit::run`].
     pub fn run(&self) -> Result<DoublePulseResult> {
-        self.edges()?.map_err(|what| {
-            bad(format!(
-                "double pulse: {what} not reached within t_window = {} s after the gate command; \
-                 the window is too short or the gate drive too weak",
-                self.t_window
-            ))
-        })
+        self.edges(false)?.map_err(|what| self.not_reached(what))
     }
 
-    /// Both edges; the inner error names the level that an edge does not reach in the window.
-    fn edges(&self) -> Result<std::result::Result<DoublePulseResult, &'static str>> {
+    fn not_reached(&self, what: &str) -> Error {
+        bad(format!(
+            "double pulse: {what} not reached within t_window = {} s after the gate command; \
+             the window is too short or the gate drive too weak",
+            self.t_window
+        ))
+    }
+
+    /// Time constant in s with which the recovery current of the blocking freewheeling device
+    /// decays: dq/dt = −q/t_m − q/τ. 0 without recovery.
+    fn recovery_decay(&self) -> f64 {
+        let diode = match &self.freewheel {
+            Freewheel::Mosfet { model, .. } => model.body.as_ref(),
+            Freewheel::Diode(d) => Some(d),
+        };
+        diode
+            .and_then(|d| d.recovery)
+            .map_or(0.0, |r| r.tau * r.t_m / (r.tau + r.t_m))
+    }
+
+    /// Both edges; the inner error names the level that an edge does not reach in the window. With
+    /// `to_end` the reverse recovery must be over, too, and the freewheeling device conduct after
+    /// the turn-off.
+    fn edges(&self, to_end: bool) -> Result<Edges> {
         self.validate()?;
         self.check_blocking()?;
         let v_on = self.v_on_state()?;
@@ -524,6 +608,15 @@ impl DoublePulse {
         };
         let hs: &DeviceTrace = &turn_on.devices[1];
         let t_rec = crossing(&turn_on.times, &hs.i_d, 0.0, 0.0, true).unwrap_or(f64::INFINITY);
+        if to_end {
+            let end = turn_on.times.last().copied().unwrap_or(0.0);
+            if t_rec.is_finite() && end < t_rec + RECOVERY_LENGTH * self.recovery_decay() {
+                return Ok(Err("the end of the reverse recovery"));
+            }
+            if node_arrives(&turn_off, off.t_end).is_none() {
+                return Ok(Err("the conduction of the freewheeling device"));
+            }
+        }
         let e_rec =
             turn_on.value_at(&hs.e_heat, f64::INFINITY) - turn_on.value_at(&hs.e_heat, t_rec);
         on.loop_loss = self.loop_loss(&turn_on, true, v_on, on.t_end, t_rec)?;
@@ -584,7 +677,7 @@ impl DoublePulse {
                         t_j,
                         ..self.clone()
                     };
-                    let r = point.run_long_enough().map_err(|e| match e {
+                    let r = point.run_to_end().map_err(|e| match e {
                         Error::InvalidParameter(m) => {
                             bad(format!("{m} (at {i_load} A, {v_bus} V, {t_j} °C)"))
                         }
@@ -616,14 +709,24 @@ impl DoublePulse {
         })
     }
 
-    /// [`DoublePulse::run`] with a window that doubles until both edges finish.
-    fn run_long_enough(mut self) -> Result<DoublePulseResult> {
+    /// [`DoublePulse::run`] with a window that starts at `t_window` and doubles until both edges
+    /// finish, the reverse recovery is over and the freewheeling device conducts after the
+    /// turn-off, for callers that do not know how slow an edge is (small current, weak gate
+    /// drive, long recovery). The window of the result is the end of its waveforms.
+    ///
+    /// The recovery is over after 8 time constants τ·t_m/(τ + t_m) of its decay
+    /// ([`Recovery`](super::Recovery)).
+    ///
+    /// Errors: those of [`DoublePulse::run`]; an edge or a recovery that does not finish in 4096
+    /// times `t_window` is one.
+    pub fn run_to_end(&self) -> Result<DoublePulseResult> {
+        let mut test = self.clone();
         for _ in 0..MAX_WINDOW_DOUBLINGS {
-            if let Ok(r) = self.edges()? {
+            if let Ok(r) = test.edges(true)? {
                 return Ok(r);
             }
-            self.t_window *= 2.0;
+            test.t_window *= 2.0;
         }
-        self.run()
+        test.edges(true)?.map_err(|what| test.not_reached(what))
     }
 }

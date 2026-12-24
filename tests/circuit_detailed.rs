@@ -189,6 +189,22 @@ fn transfer_points_are_met() {
     assert!(transfer_from_points(2.5, (6.0, 9.0), (8.0, 25.0)).is_err());
 }
 
+/// Below the threshold voltage the channel is off, above it conducts, hot and with DIBL too.
+#[test]
+fn threshold_voltage_is_where_the_channel_opens() {
+    let mut m = reference_mosfet();
+    m.dibl = 2e-3;
+    for (v_ds, t_j) in [(10.0, 25.0), (800.0, 25.0), (800.0, 150.0)] {
+        let v_th = m.threshold_voltage(v_ds, t_j);
+        let i = |v_gs: f64| m.channel_current(v_gs, v_ds, t_j).unwrap();
+        // Five widths (0.2 V) of the rounded corner below it: (0.2·e⁻⁵)^1.6 = 3e-5.
+        assert!(i(v_th - 1.0) < 1e-4 * i(v_th + 1.0), "{v_ds} V, {t_j} °C");
+        assert!(i(v_th + 0.3) > 1e-2 * i(v_th + 1.0), "{v_ds} V, {t_j} °C");
+    }
+    let shift = m.threshold_voltage(10.0, 25.0) - m.threshold_voltage(810.0, 25.0);
+    close(shift, 1.6, 1e-12, "DIBL");
+}
+
 #[test]
 fn capacitance_curve_integrals() {
     // C falls linearly from 1 nF at 0 V to 0.2 nF at 10 V, then constant.
@@ -641,18 +657,18 @@ fn agrees(bridge: &DoublePulse, want: &Spice, tol: f64) {
         [f.energy, f.heat, f.t_start, f.t_end, f.dv_dt, peak]
     };
     let names = ["energy", "heat", "t_start", "t_end", "dv/dt", "peak"];
-    for k in 0..6 {
+    for (k, name) in names.iter().enumerate() {
         close(
             edge(&r.on, r.on.i_d_peak)[k],
             want.on[k],
             tol,
-            &format!("on: {}", names[k]),
+            &format!("on: {name}"),
         );
         close(
             edge(&r.off, r.off.v_ds_peak)[k],
             want.off[k],
             tol,
-            &format!("off: {}", names[k]),
+            &format!("off: {name}"),
         );
     }
     let [v, v_gs, e_rec] = want.freewheel;
@@ -828,7 +844,8 @@ fn turn_on_heat_contains_the_stored_energy() {
 
 /// Loss of both edges (turn-on, turn-off) in J without the static loss, integrated by
 /// `tests/ngspice/double_pulse.py` ("total") until the ringing has died out: heat of both devices
-/// and of the loop resistance.
+/// and of the loop resistance. The static loss of the freewheeling device counts from the time at
+/// which it conducts.
 fn agrees_in_total(name: &str, b: &DoublePulse, want: [f64; 2], tol: f64) {
     let r = b.run().unwrap();
     let on = r.on.heat + r.on.loop_loss + r.e_rec;
@@ -841,6 +858,7 @@ fn agrees_in_total(name: &str, b: &DoublePulse, want: [f64; 2], tol: f64) {
             "{name}, {edge}: got {got:e} J, want {want:e} J"
         );
     }
+    close(r.loss(), want[0] + want[1], tol, &format!("{name}, loss"));
     // The tables add up to the same.
     let t = b
         .tables(&[b.i_load], &[b.v_bus], &[b.t_j], &mut |_, _| {
@@ -867,9 +885,54 @@ fn total_loss_agrees_with_ngspice() {
     }
     let mut fast_48 = fast.clone();
     fast_48.v_bus = 48.0;
-    agrees_in_total("reference", &slow, [3.12579e-4, 6.55198e-5], 0.01);
-    agrees_in_total("fast", &fast, [2.23858e-4, 1.76457e-6], 0.01);
-    agrees_in_total("fast at 48 V", &fast_48, [1.39415e-5, 9.42010e-6], 0.04);
+    agrees_in_total("reference", &slow, [3.12579e-4, 6.55209e-5], 0.01);
+    agrees_in_total("fast", &fast, [2.23858e-4, 2.65661e-6], 0.01);
+    agrees_in_total("fast at 48 V", &fast_48, [1.39415e-5, 9.58977e-6], 0.04);
+}
+
+/// With 10 nF at the switching node the current of the turn-off ends long before the load current
+/// has charged the node; that charging has no loss (ngspice, case "node"). Before, the formula
+/// counted ½·C·Δv² there: 51 µJ instead of 7 µJ for the turn-off.
+#[test]
+fn a_capacitance_at_the_node_is_charged_without_loss() {
+    let mut b = reference_bridge();
+    (b.c_load, b.r_loop, b.t_window) = (10e-9, 0.5, 1.5e-6);
+    agrees_in_total("node", &b, [1.21362e-3, 7.37803e-6], 0.01);
+    let r = b.run().unwrap();
+    // 10 %: the formula takes the freewheeling voltage as constant from its first conduction on;
+    // here that is 0.6 µJ, below 0.1 % of the loss of both edges.
+    close(r.off.heat + r.off.loop_loss, 7.37803e-6, 0.1, "turn-off");
+    // The current of the turn-off ends at 0.14 µs, the node arrives at 0.17 µs: a window that
+    // ends in between grows.
+    b.t_window = 0.15e-6;
+    close(b.run_to_end().unwrap().loss(), r.loss(), 2e-3, "loss");
+}
+
+/// The window grows until a long reverse recovery is over (ngspice, cases "slow" and "slower").
+#[test]
+fn a_long_recovery_is_not_cut_off() {
+    for (tau, t_m, e_rec, turn_on) in [
+        (100e-9, 60e-9, 6.07587e-4, 9.15093e-4),
+        (1e-6, 0.6e-6, 7.21915e-3, 7.69124e-3),
+    ] {
+        let mut b = reference_bridge();
+        let slow = Some(Recovery { tau, t_m });
+        b.dut.body.as_mut().unwrap().recovery = slow;
+        if let Freewheel::Mosfet { model, .. } = &mut b.freewheel {
+            model.body.as_mut().unwrap().recovery = slow;
+        }
+        for t_window in [30e-9, 100e-9, 400e-9] {
+            b.t_window = t_window;
+            let r = b.run_to_end().unwrap();
+            close(r.e_rec, e_rec, 5e-3, "E_rec");
+            close(
+                r.on.heat + r.on.loop_loss + r.e_rec,
+                turn_on,
+                0.01,
+                "turn-on",
+            );
+        }
+    }
 }
 
 /// Energy balance of a whole run: sources = heat + resistor + change of the stored energies.
@@ -1051,6 +1114,46 @@ fn tables_hold_the_single_runs() {
     assert_eq!(heat, r.off.heat + r.off.loop_loss);
     let stop = bridge.tables(&[10.0], &[400.0], &[25.0], &mut |_, _| Control::Stop);
     assert_eq!(stop.unwrap_err(), Error::Cancelled);
+}
+
+/// A window that is too short for the edges grows until they finish; the figures are those of a
+/// run with a long window.
+#[test]
+fn window_of_a_double_pulse_grows() {
+    let mut b = reference_bridge();
+    b.t_window = 10e-9;
+    assert!(b.run().is_err());
+    let r = b.run_to_end().unwrap();
+    let want = reference_bridge().run().unwrap();
+    close(r.on.energy, want.on.energy, 1e-3, "E_on");
+    close(r.off.energy, want.off.energy, 1e-3, "E_off");
+    close(r.e_rec, want.e_rec, 2e-3, "E_rec");
+    close(r.loss(), want.loss(), 2e-3, "loss");
+    // 10 ns doubled k times.
+    let end = r.turn_on.times.last().unwrap() / 10e-9;
+    close(end.log2().round().exp2(), end, 1e-9, "window");
+    // A drive that never reaches the load current stays an error.
+    b.drive.v_on = 5.5;
+    assert!(b.run_to_end().is_err());
+}
+
+/// A large capacitance at the switching node takes the current before the voltage has risen: the
+/// slope of the current stays finite.
+#[test]
+fn turn_off_into_a_large_capacitance_has_a_finite_slope() {
+    let mut b = reference_bridge();
+    b.c_load = 100e-9;
+    let r = b.run_to_end().unwrap();
+    // The current falls while the voltage is still low; read from the waveform on a fine grid.
+    let d = &r.turn_off.devices[0];
+    let at = |y: &[f64], t: f64| r.turn_off.value_at(y, t);
+    let grid = |k: usize| k as f64 * 1e-12;
+    let above = |k: &usize, level: f64| at(&d.i_d, grid(*k)) > level * b.i_load;
+    let k10 = (0..200_000).find(|k| !above(k, 0.1)).unwrap();
+    let k90 = (0..k10).rfind(|k| above(k, 0.9)).unwrap();
+    let (t90, t10) = (grid(k90), grid(k10));
+    assert!(at(&d.v_ds, t10) < 0.1 * b.v_bus);
+    close(r.off.di_dt, 0.8 * b.i_load / (t10 - t90), 1e-3, "di/dt");
 }
 
 /// Small currents need a longer window, low voltages give a negative terminal energy at the

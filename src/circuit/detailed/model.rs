@@ -552,7 +552,7 @@ impl MosfetModel {
         let r_on = self.r_ds_on_25 * (1.0 + self.r_ds_on_tc * dt);
         positive("r_ds_on at t_j", r_on, "Ω")?;
         let mut ch = Channel {
-            v_th: self.v_th + self.v_th_tc * dt,
+            v_th: self.threshold_voltage(0.0, t_j),
             k: self.k * ((t_j - T_ZERO) / (T_REF - T_ZERO)).powf(-self.mobility_exp),
             k_v: 1.0,
             alpha: self.alpha,
@@ -570,6 +570,13 @@ impl MosfetModel {
         let sat = ch.saturation(self.v_gs_on);
         ch.k_v = 2.0 * sat.i * r_on / sat.v;
         Ok(ch)
+    }
+
+    /// Threshold voltage of the transfer characteristic in V at the drain-source voltage `v_ds`
+    /// (V, ≥ 0: in reverse drain and source change places) and the junction temperature `t_j` (°C): V_th(T_j) − σ·V_DS with σ = `dibl`. It is the
+    /// extrapolated one of the model, above the V_GS(th) that datasheets give at a few mA.
+    pub fn threshold_voltage(&self, v_ds: f64, t_j: f64) -> f64 {
+        self.v_th + self.v_th_tc * (t_j - T_REF) - self.dibl * v_ds
     }
 
     /// Static drain current in A (without body diode) at `v_gs`, `v_ds` (V) and junction

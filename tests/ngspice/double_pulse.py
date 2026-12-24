@@ -31,7 +31,7 @@ COLD = dict(
     L_D=3e-9, L_S=5e-9, L_G=4e-9, KELVIN=True, L_LOOP=12e-9, R_LOOP=0.1,
     VTH=5.0, K=6.0, ALPHA=1.6, LAM=0.003, SIGMA=0.0, SMOOTH=0.2, R_ON=0.040,
     CGS=2.0e-9, CGD0=0.4e-9, CGD1=0.02e-9, V1GD=60.0, CDS0=1.5e-9, CDS1=0.15e-9, V1DS=100.0,
-    WINDOW=400e-9, BODY=True, VF0=2.5, RF=0.02, SD=0.05, TAU=20e-9, TM=12e-9,
+    WINDOW=400e-9, C_LOAD=0.0, BODY=True, VF0=2.5, RF=0.02, SD=0.05, TAU=20e-9, TM=12e-9,
 )  # fmt: skip
 # The same at 150 degC with the temperature laws of the model written out: V_th - 8 mV/K,
 # k ~ (T/298.15 K)^-0.5, R_DS(on) + 0.5 %/K, V_F0 - 2 mV/K.
@@ -52,6 +52,14 @@ DIBL = COLD | dict(SIGMA=0.004)
 # Fast edges, where the ringing has a large part of the loss, damped enough to end in the window.
 FAST = COLD | dict(R_G_ON=3.0, R_G_OFF=3.0, R_LOOP=0.5, WINDOW=1.5e-6)
 FAST48 = FAST | dict(V_BUS=48.0)
+# A capacitance at the switching node: the current of the turn-off is gone long before the load
+# current has charged the node.
+# (With TMAX, RELTOL its turn-off ends with "timestep too small"; 4e-11, 1e-4 and 2e-11, 1e-3 give
+# the same total within 2e-3.)
+NODE = COLD | dict(C_LOAD=10e-9, R_LOOP=0.5, WINDOW=1.5e-6, STEP=(3e-11, 3e-4))
+# A body diode with a long recovery.
+SLOW = COLD | dict(TAU=100e-9, TM=60e-9, WINDOW=1.5e-6)
+SLOWER = COLD | dict(TAU=1e-6, TM=0.6e-6, WINDOW=5e-6, STEP=(5e-11, 1e-4))
 
 
 def overdrive(c, v_ds=0.0):
@@ -111,9 +119,11 @@ def netlist(c, on, out):
     # The driver returns to the chip (Kelvin source) or to the source terminal.
     ref1, ref2 = ("s1", "s2") if c.KELVIN else ("0", "sw")
     t0 = T_LEAD
+    t_max, rel_tol = getattr(c, "STEP", (TMAX, RELTOL))
     return f"""double pulse, turn-{'on' if on else 'off'}
 Vbus bus 0 {c.V_BUS}
 Iload bus sw {c.I_LOAD}
+{f"Cload bus sw {c.C_LOAD}" if c.C_LOAD else "* no capacitance of the load"}
 Rloop bus m {c.R_LOOP}
 Lloop m p {c.L_LOOP}
 * tested device (low side)
@@ -130,12 +140,12 @@ Vg2 a2 {ref2} {c.V_OFF}
 Rg2 a2 b2 {c.R_G_OFF}
 Lg2 b2 g2 {c.L_G}
 {mosfet(c, 2, 'd2', 'g2', 's2')}
-.options reltol={RELTOL} abstol=1e-6 vntol=1e-4 chgtol=1e-14 method=gear itl4=100
+.options reltol={rel_tol} abstol=1e-6 vntol=1e-4 chgtol=1e-14 method=gear itl4=100
 .save all @bch1[i] @bbd1[i] @bch2[i] @bbd2[i]
 .control
 set wr_singlescale
 set numdgt=12
-tran 1e-10 {t0 + c.WINDOW} 0 {TMAX}
+tran 1e-10 {t0 + c.WINDOW} 0 {t_max}
 wrdata {out} v(d1,s1) v(g1,s1) i(Ld1) v(d2,s2) i(Ld2) v(g2,s2) @bch1[i] @bbd1[i] @bch2[i] @bbd2[i]
 quit
 .endc
@@ -231,13 +241,19 @@ def case(name, values):
     print(f"  t_start {a:.5e} s, t_end {b:.5e} s")
     print(f"  dv_dt {0.8 * (c.V_BUS - v_on) / (v90 - v10):.5e} V/s, v_ds_peak {max(r.vds):.3f} V")
     if c.BODY:
+        # The freewheeling device conducts from here on: static loss from then only.
+        s = next(t for t, v in zip(r.t, r.vds2) if t >= b and v <= 0)
+        print(f"  node arrives {s:.5e} s")
         static = c.I_LOAD * (c.VF0 + c.RF * c.I_LOAD) + c.R_LOOP * c.I_LOAD**2
-        rest = [p + c.R_LOOP * i * i - static for p, i in zip(r.heat2, r.i2)]
+        rest = [
+            p + c.R_LOOP * i * i - (static if t >= s else 0.0)
+            for t, p, i in zip(r.t, r.heat2, r.i2)
+        ]
         total = integral(r.t, r.heat, a, r.t[-1]) + integral(r.t, rest, b, r.t[-1])
         print(f"  total {total:.5e} J")
 
 
 if __name__ == "__main__":
-    cases = {"cold": COLD, "hot": HOT, "hemt": HEMT, "dibl": DIBL, "fast": FAST, "fast48": FAST48}
+    cases = {"cold": COLD, "hot": HOT, "hemt": HEMT, "dibl": DIBL, "fast": FAST, "fast48": FAST48, "node": NODE, "slow": SLOW, "slower": SLOWER}
     for n in sys.argv[1:] or cases:
         case(n, cases[n])
