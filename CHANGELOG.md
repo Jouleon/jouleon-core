@@ -4,6 +4,27 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.5.0] - 2026-12-24
+
+### Added
+
+- `DoublePulse::run_to_end`: the window of a double pulse grows until both edges finish and the
+  reverse recovery is over.
+- `DoublePulseResult::loss`: loss of a period with hard switching. The sum of the energies and
+  `loop_loss` counts a part of the turn-off twice.
+- `MosfetModel::threshold_voltage` at a drain-source voltage and a junction temperature.
+
+### Fixed
+
+- `EdgeFigures::di_dt` of a turn-off is finite and covers the whole fall of the current when the
+  current falls before the voltage rises. Before, it was too large with a capacitance at the
+  switching node (up to inf), and by some percent for a fast GaN device or a small current.
+- `EdgeFigures::loop_loss` of a turn-off with a capacitance at the switching node: the load current
+  charges the node without a loss. Before, the turn-off loss for zero-voltage switching
+  (`SwitchingTables::e_off_heat`) was several times too large there. The static loss of the
+  freewheeling device now counts from the time at which it conducts.
+- `DoublePulse::tables` no longer cuts off a long reverse recovery.
+
 ## [3.4.0] - 2026-12-24
 
 ### Added
