@@ -157,6 +157,19 @@ pub struct DoublePulseResult {
     pub freewheel_v_gs_peak: Option<f64>,
 }
 
+impl DoublePulseResult {
+    /// Loss of a period with hard switching in J: heat and [`EdgeFigures::loop_loss`] of both
+    /// edges and [`Self::e_rec`].
+    ///
+    /// It is not the sum of the energies and `loop_loss`: [`EdgeFigures::energy`] of the turn-off
+    /// contains what the overshoot stores in the output capacitance at the end of the edge, and
+    /// `loop_loss` counts it again. At a low voltage the difference is above 20 %.
+    pub fn loss(&self) -> f64 {
+        let edge = |f: &EdgeFigures| f.heat + f.loop_loss;
+        edge(&self.on) + edge(&self.off) + self.e_rec
+    }
+}
+
 /// Switching energies on a grid, result of [`DoublePulse::tables`].
 ///
 /// **Hard switching**: the loss per period is `e_on` + `e_off` + `e_rec` + `e_loop`. `e_on` and

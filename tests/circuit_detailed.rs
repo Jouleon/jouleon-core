@@ -841,6 +841,7 @@ fn agrees_in_total(name: &str, b: &DoublePulse, want: [f64; 2], tol: f64) {
             "{name}, {edge}: got {got:e} J, want {want:e} J"
         );
     }
+    close(r.loss(), want[0] + want[1], tol, &format!("{name}, loss"));
     // The tables add up to the same.
     let t = b
         .tables(&[b.i_load], &[b.v_bus], &[b.t_j], &mut |_, _| {
