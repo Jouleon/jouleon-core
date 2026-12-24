@@ -189,6 +189,22 @@ fn transfer_points_are_met() {
     assert!(transfer_from_points(2.5, (6.0, 9.0), (8.0, 25.0)).is_err());
 }
 
+/// Below the threshold voltage the channel is off, above it conducts, hot and with DIBL too.
+#[test]
+fn threshold_voltage_is_where_the_channel_opens() {
+    let mut m = reference_mosfet();
+    m.dibl = 2e-3;
+    for (v_ds, t_j) in [(10.0, 25.0), (800.0, 25.0), (800.0, 150.0)] {
+        let v_th = m.threshold_voltage(v_ds, t_j);
+        let i = |v_gs: f64| m.channel_current(v_gs, v_ds, t_j).unwrap();
+        // Five widths (0.2 V) of the rounded corner below it: (0.2·e⁻⁵)^1.6 = 3e-5.
+        assert!(i(v_th - 1.0) < 1e-4 * i(v_th + 1.0), "{v_ds} V, {t_j} °C");
+        assert!(i(v_th + 0.3) > 1e-2 * i(v_th + 1.0), "{v_ds} V, {t_j} °C");
+    }
+    let shift = m.threshold_voltage(10.0, 25.0) - m.threshold_voltage(810.0, 25.0);
+    close(shift, 1.6, 1e-12, "DIBL");
+}
+
 #[test]
 fn capacitance_curve_integrals() {
     // C falls linearly from 1 nF at 0 V to 0.2 nF at 10 V, then constant.
