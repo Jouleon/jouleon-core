@@ -68,6 +68,7 @@
 
 mod analysis;
 pub mod control;
+pub mod control_design;
 pub mod coupled;
 pub mod electro_thermal;
 pub mod losses;
@@ -78,6 +79,7 @@ mod shooting;
 pub mod signal_expr;
 pub(crate) mod sparse;
 mod stamp;
+pub mod step_response;
 mod switching;
 pub mod templates;
 pub mod transformer;
@@ -96,6 +98,9 @@ pub use control::{
     ControlLoop, ControlSample, ControlSignal, ControlTrace, ControlledResult, Controller,
     DutyOutput,
 };
+pub use control_design::{
+    ControlDesign, ControlGains, ControlLaw, ControlPlant, DesignTarget, LoopFigures, PlantKind,
+};
 pub use coupled::{
     CompanionDevice, CoupledDevice, CoupledTransientResult, Linearization, MAX_NEWTON_ITERATIONS,
 };
@@ -103,6 +108,7 @@ pub use shooting::{
     periodic_steady_state, periodic_steady_state_observed, PeriodicMode, PeriodicOptions,
     PeriodicSolution, MAX_LINE_SEARCH,
 };
+pub use step_response::{step_response, StepFigures, StepWindow};
 pub use switching::{
     Control, Progress, Pwm, SineModulation, SwitchingEvent, SwitchingOptions, SwitchingResult,
     INTERPOLATION_POINTS, INTERPOLATION_SPACING_RATIO, MAX_EVENT_REFINEMENTS, MAX_SWITCHING_STEPS,

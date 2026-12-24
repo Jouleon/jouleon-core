@@ -34,7 +34,8 @@
 //! Limits: only duty cycles can be set (not the frequency or the phase of a carrier), and a
 //! gate with sine modulation cannot be controlled. The periodic steady state
 //! ([`super::periodic_steady_state`]) knows nothing of the controller's own state, so a
-//! closed loop is only available as a transient.
+//! closed loop is only available as a transient. [`super::control_design`] finds the gains of a
+//! PI or PID voltage controller for it.
 
 use std::collections::VecDeque;
 

@@ -4,6 +4,20 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.0] - 2026-12-24
+
+### Added
+
+- Controller design (module `circuit::control_design`): `ControlPlant::design` finds the gains of
+  a digital PI or PID voltage controller for a buck or boost converter from V_in, V_out, load, L,
+  C, resistances, switching frequency, sampling period and computation delay. It keeps a phase
+  margin, a gain margin, a maximum sensitivity and a largest crossover frequency at the full and
+  at the smallest load, and picks the gains with the smallest time-weighted error after a load
+  step and an input step. `ControlPlant::analyse` gives the same figures (`LoopFigures`) for given
+  gains. The plant is the exact small-signal discrete-time model of the switched converter.
+- `circuit::step_response`: overshoot, undershoot, settling time, remaining error and remaining
+  ringing of a waveform after a step.
+
 ## [3.2.0] - 2026-12-23
 
 ### Added
