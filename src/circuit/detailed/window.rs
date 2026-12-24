@@ -54,7 +54,8 @@ pub struct DetailWindow {
     /// End in s, inside the ideal run.
     pub t_stop: f64,
     /// Extra delay of every turn-on edge in s (≥ 0). An ideal bridge without dead time switches
-    /// both devices at one instant, which shorts the bus through real devices.
+    /// both devices at one instant, which shorts the bus through real devices. `t_start` must not
+    /// lie within this time after a turn-on.
     pub t_dead: f64,
     /// Detailed models: every switch and diode of the ideal circuit needs one.
     pub devices: Vec<WindowDevice>,
@@ -66,7 +67,8 @@ impl DetailWindow {
     /// Nodes keep their ids and names; the elements are those of `c` without the replaced ones,
     /// plus the package inductances (see [`DetailedCircuit::mosfet`]).
     ///
-    /// Errors: [`Error::InvalidParameter`] for a window outside the recorded run, a device
+    /// Errors: [`Error::InvalidParameter`] for a window outside the recorded run or a start
+    /// within `t_dead` after a turn-on, a device
     /// name that is not a switch or diode of `c`, or a switch or diode without a detailed
     /// model; [`Error::Unsupported`] for IGBTs and transformers.
     pub fn circuit(&self, c: &Circuit, run: &SwitchingResult) -> Result<DetailedCircuit> {
@@ -190,7 +192,7 @@ impl DetailWindow {
                         model,
                         package,
                         drive,
-                        &self.gate(run, j),
+                        &self.gate(run, j)?,
                         d.t_j,
                         DeviceStart {
                             v_ds: v,
@@ -219,36 +221,42 @@ impl DetailWindow {
     /// Gate signal of switch `j` in the window: the state at `t_start` and the edges of the ideal
     /// run after it, turn-on edges delayed by `t_dead`. An on-pulse that the delay swallows is
     /// left out.
-    fn gate(&self, run: &SwitchingResult, j: usize) -> GateSignal {
+    ///
+    /// Error ([`Error::InvalidParameter`]): a start inside the delay of a turn-on. The ideal run
+    /// has commutated the current there already, the real bridge has not.
+    fn gate(&self, run: &SwitchingResult, j: usize) -> Result<GateSignal> {
         // The last edge at or before t_start decides the start state; without one, the first
         // edge after it does, else the recorded state.
         let own = || run.events.iter().filter(|e| e.element == j);
-        let before = own().rfind(|e| e.t <= self.t_start);
-        let (start_on, pending) = match before {
-            // The delayed turn-on may still lie ahead.
-            Some(e) if e.on && e.t + self.t_dead > self.t_start => (false, Some(e.t)),
-            Some(e) => (e.on, None),
+        let start_on = match own().rfind(|e| e.t <= self.t_start) {
+            Some(e) if e.on && e.t + self.t_dead > self.t_start => {
+                return Err(bad(format!(
+                    "detail window: t_start = {} s lies within t_dead after the turn-on at {} s; \
+                     start before that edge",
+                    self.t_start, e.t
+                )));
+            }
+            Some(e) => e.on,
             None => {
                 let k = run.times.partition_point(|&t| t <= self.t_start);
                 let s = &run.on_states[j];
-                (s.get(k).or(s.last()).copied().unwrap_or(false), None)
+                s.get(k).or(s.last()).copied().unwrap_or(false)
             }
         };
         let mut edges: Vec<(f64, bool)> = Vec::new();
-        let later = own().filter(|e| e.t > self.t_start).map(|e| (e.t, e.on));
-        for (t, on) in pending.map(|t| (t, true)).into_iter().chain(later) {
-            let t = if on { t + self.t_dead } else { t };
+        for e in own().filter(|e| e.t > self.t_start) {
+            let t = if e.on { e.t + self.t_dead } else { e.t };
             // A turn-off at or before the delayed turn-on cancels it.
             while edges.last().is_some_and(|l| l.0 >= t) {
                 edges.pop();
             }
             let state = edges.last().map_or(start_on, |l| l.1);
-            if state != on {
-                edges.push((t, on));
+            if state != e.on {
+                edges.push((t, e.on));
             }
         }
         edges.retain(|e| e.0 < self.t_stop);
-        GateSignal { start_on, edges }
+        Ok(GateSignal { start_on, edges })
     }
 
     /// Builds the circuit and simulates the window with the default options

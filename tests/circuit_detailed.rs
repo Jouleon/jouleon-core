@@ -880,12 +880,13 @@ fn window_gates_follow_the_run() {
     let q2 = safe.device("Q2").unwrap();
     assert!(safe.value_at(&q2.v_gs, 15.09e-6) < 0.0);
     assert!(safe.value_at(&q2.v_gs, 15.35e-6) > 14.0);
-    // A start inside the delay: the turn-on is still ahead.
+    // A start inside the delay would begin with a commutation that the bridge has not made yet.
     let mut late = window(15.05e-6, 15.4e-6);
     late.t_dead = 100e-9;
-    let r = late.run(&c, &run).unwrap();
-    let q2 = r.device("Q2").unwrap();
-    assert!(q2.v_gs[0] < -3.9 && r.value_at(&q2.v_gs, 15.35e-6) > 14.0);
+    assert!(matches!(
+        late.run(&c, &run),
+        Err(Error::InvalidParameter(_))
+    ));
 }
 
 // --- bad input ---
