@@ -704,13 +704,15 @@ impl ControlPlant {
             }
         }
         Err(Error::InvalidParameter(format!(
-            "no {} controller keeps a phase margin of {}° and a gain margin of {} here; {}",
+            "no {} controller keeps a phase margin of {}°, a gain margin of {} and a maximum \
+             sensitivity of {} here; {}",
             match law {
                 ControlLaw::Pi => "PI",
                 ControlLaw::Pid => "PID",
             },
             target.phase_margin_deg,
             target.gain_margin,
+            target.m_s_max,
             match law {
                 ControlLaw::Pi =>
                     "use a PID controller, a smaller margin, more damping of the output filter or \
