@@ -250,6 +250,72 @@ fn rlc_ringdown_matches_the_closed_form() {
     assert!((1.8..2.2).contains(&order), "order {order}");
 }
 
+/// The driver: resistances per state, a command inside a ramp, an edge before the start.
+#[test]
+fn gate_driver_follows_its_commands() {
+    let mut m = reference_mosfet();
+    m.c_gd = CapacitanceCurve::constant(0.0);
+    let drive = GateDrive {
+        v_on: 10.0,
+        v_off: 0.0,
+        r_g_on: 8.0,
+        r_g_off: 3.0,
+        t_edge: 1e-9,
+    };
+    let run = |edges: Vec<(f64, bool)>, t_stop: f64| {
+        let mut c = Circuit::new();
+        let d = c.add_node("d");
+        c.resistor("R", d, GND, 1.0);
+        let mut dc = DetailedCircuit::new(c);
+        let signal = GateSignal {
+            start_on: false,
+            edges,
+        };
+        let p = Package::default();
+        dc.mosfet(
+            "Q",
+            d,
+            GND,
+            &m,
+            &p,
+            &drive,
+            &signal,
+            25.0,
+            DeviceStart::default(),
+        )
+        .unwrap();
+        let mut o = DetailedOptions::new(0.0, t_stop);
+        (o.rel_tol, o.abs_tol_v) = (1e-6, 1e-6);
+        dc.run(&o)
+    };
+    // RC of the gate: τ = (8 + 2) Ω·2 nF = 20 ns on, (3 + 2) Ω·2 nF = 10 ns off. After a ramp of
+    // length T the time t since its start gives v = V·(1 − (τ/T)·(e^(T/τ) − 1)·e^(−t/τ)).
+    let r = run(vec![(10e-9, true), (150e-9, false)], 200e-9).unwrap();
+    let v = &r.devices[0].v_gs;
+    let lag = |t: f64, tau: f64| tau / 1e-9 * (1e-9 / tau).exp_m1() * (-t / tau).exp();
+    close(
+        r.value_at(v, 40e-9),
+        10.0 * (1.0 - lag(30e-9, 20e-9)),
+        1e-3,
+        "v_gs on",
+    );
+    let v1 = 10.0 * (1.0 - lag(140e-9, 20e-9));
+    // The rest v1 − 10 decays with the new time constant from the command on.
+    let want = 10.0 * lag(20e-9, 10e-9) + (v1 - 10.0) * (-2.0f64).exp();
+    close(r.value_at(v, 170e-9), want, 1e-3, "v_gs off");
+    // A 0.5 ns command: the ramp turns round at half the voltage; the triangle of 5 V·0.5 ns
+    // charges the gate by about ∫v dt/τ < 0.3 V and the gate goes back to 0.
+    let r = run(vec![(10e-9, true), (10.5e-9, false)], 200e-9).unwrap();
+    let v = &r.devices[0].v_gs;
+    let peak = v.iter().copied().fold(0.0, f64::max);
+    assert!(peak > 0.1 && peak < 0.5, "{peak}");
+    assert!(v[v.len() - 1].abs() < 1e-3);
+    assert!(matches!(
+        run(vec![(-1e-9, true)], 200e-9),
+        Err(Error::InvalidParameter(_))
+    ));
+}
+
 /// A constant current into the output capacitance: t(v) = Q_oss(v)/I exactly, for any C(v).
 #[test]
 fn constant_current_charges_the_output_capacitance() {

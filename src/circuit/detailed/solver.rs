@@ -739,6 +739,19 @@ pub(super) fn run(
     dc.validate()?;
     opts.validate()?;
     let c = &dc.circuit;
+    // The gates start at the level of `start_on`: an earlier edge would contradict it.
+    if let Some(t) = dc
+        .drivers
+        .iter()
+        .filter_map(|d| d.edges.first())
+        .map(|e| e.0)
+        .find(|&t| t < opts.t_start)
+    {
+        return Err(Error::InvalidParameter(format!(
+            "gate edge at {t} s lies before the start of the run at {} s",
+            opts.t_start
+        )));
+    }
     let ends = breakpoints(dc, opts.t_start, opts.t_stop)?;
     let mut eng = Engine::new(dc, opts)?;
     let mut st = eng.start();

@@ -215,8 +215,8 @@ impl GateDriver {
 pub struct GateSignal {
     /// State at the start of the run.
     pub start_on: bool,
-    /// (time in s, new state: true = on), times strictly increasing. The driver ramp starts at
-    /// that time.
+    /// (time in s, new state: true = on), times strictly increasing and not before the start of
+    /// the run. The driver ramp starts at that time.
     pub edges: Vec<(f64, bool)>,
 }
 
@@ -468,7 +468,7 @@ impl DetailedCircuit {
     /// Detailed transient (module docs) from the start values of the elements and devices.
     ///
     /// Errors: [`Error::InvalidParameter`] for the circuit, a device or the options (also a
-    /// source that jumps inside the run), [`Error::Unsupported`] for ideal switches and
+    /// source that jumps inside the run or a gate edge before its start), [`Error::Unsupported`] for ideal switches and
     /// transformers, [`Error::SingularMatrix`] for a floating node,
     /// [`Error::StepTooSmall`] when the error control or Newton needs a step below
     /// [`DetailedOptions::h_min`], [`Error::NoConvergence`] after
