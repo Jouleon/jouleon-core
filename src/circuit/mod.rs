@@ -27,6 +27,9 @@
 //!   with switching events (module `switching`); [`losses`] turns its waveforms into device
 //!   losses. [`ElementKind::Igbt`] is a forward-only gated switch; [`Pwm::sine`] gives
 //!   regular-sampled sine PWM.
+//! - [`Circuit::switching_transient_controlled`]: the switching transient in closed loop. The
+//!   caller's [`Controller`] reads voltages and currents at sampling instants and sets the duty
+//!   cycles of the gates (module [`control`]: sampling, computation delay, PWM).
 //! - [`periodic_steady_state`]: periodic steady state of a switched circuit by brute-force
 //!   period integration or Newton shooting (module `shooting`); [`templates`] builds buck,
 //!   half-bridge and B6 circuits and [`templates::simulate_periodic`] returns their losses
@@ -64,6 +67,7 @@
 //! has a negative branch current (SPICE convention).
 
 mod analysis;
+pub mod control;
 pub mod coupled;
 pub mod electro_thermal;
 pub mod losses;
@@ -87,6 +91,10 @@ use crate::{Error, Result};
 
 pub use analysis::{
     InitialCondition, IntegrationMethod, OperatingPoint, TransientOptions, TransientResult,
+};
+pub use control::{
+    ControlLoop, ControlSample, ControlSignal, ControlTrace, ControlledResult, Controller,
+    DutyOutput,
 };
 pub use coupled::{
     CompanionDevice, CoupledDevice, CoupledTransientResult, Linearization, MAX_NEWTON_ITERATIONS,

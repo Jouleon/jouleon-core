@@ -297,6 +297,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::control::{ControlLoop, ControlTrace, ControlledResult, Controller, Input, LoopState};
 use super::lu::Lu;
 use super::sparse::SparseMatrix;
 use super::stamp::{alpha, beta, History, MnaSystem, StepMethod};
@@ -1005,6 +1006,9 @@ struct Engine<'c> {
     /// ∓[`Engine::jump_side`] for the left and right limit at a source jump (module docs,
     /// "Capacitor loops").
     source_shift: Cell<f64>,
+    /// Closed loop: the duty cycles of the controlled gates (module `control`); `None` without
+    /// a controller.
+    control: RefCell<Option<LoopState>>,
 }
 
 /// A loop law Σ y_k·v_k + Σ y_j·V_j(t) = 0 between the voltages v_k of capacitors and the
@@ -1087,6 +1091,7 @@ impl<'c> Engine<'c> {
             cap_loops: OnceCell::new(),
             loop_residual: Cell::new(0.0),
             source_shift: Cell::new(0.0),
+            control: RefCell::new(None),
         };
         (eng, state_elements)
     }
@@ -1603,10 +1608,20 @@ impl Engine<'_> {
         }
     }
 
+    /// State of the gate signal `gate` of element `j` on the step starting at `t` (s): that of
+    /// the control loop if it sets this gate, else that of the fixed [`Pwm`].
+    fn gate_on(&self, t: f64, j: usize, gate: &Pwm) -> bool {
+        let control = self.control.borrow();
+        control
+            .as_ref()
+            .and_then(|c| c.is_on(t, j))
+            .unwrap_or_else(|| gate.is_on(t + 1e-7 * gate.period()))
+    }
+
     /// False for an IGBT whose gate is low on the step starting at `t` (s).
     fn gate_allows(&self, t: f64, j: usize) -> bool {
         match &self.c.elements[j].kind {
-            ElementKind::Igbt { gate, .. } => gate.is_on(t + 1e-7 * gate.period()),
+            ElementKind::Igbt { gate, .. } => self.gate_on(t, j, gate),
             _ => true,
         }
     }
@@ -1728,21 +1743,54 @@ impl Engine<'_> {
     fn set_gates(&self, t: f64, on: &mut [bool]) {
         for (j, e) in self.c.elements.iter().enumerate() {
             match &e.kind {
-                ElementKind::Switch { gate, .. } => on[j] = gate.is_on(t + 1e-7 * gate.period()),
-                ElementKind::Igbt { gate, .. } if !gate.is_on(t + 1e-7 * gate.period()) => {
-                    on[j] = false
-                }
+                ElementKind::Switch { gate, .. } => on[j] = self.gate_on(t, j, gate),
+                ElementKind::Igbt { gate, .. } if !self.gate_on(t, j, gate) => on[j] = false,
                 _ => {}
             }
         }
     }
 
     fn next_gate_edge(&self, t: f64) -> f64 {
+        let control = self.control.borrow();
+        let controlled = |j: usize| control.as_ref().is_some_and(|c| c.controls(j));
         self.c
             .elements
             .iter()
-            .filter_map(|e| e.gate().map(|g| g.next_edge(t)))
+            .enumerate()
+            .filter(|&(j, _)| !controlled(j))
+            .filter_map(|(_, e)| e.gate().map(|g| g.next_edge(t)))
             .fold(f64::INFINITY, f64::min)
+            .min(
+                control
+                    .as_ref()
+                    .map_or(f64::INFINITY, |c| c.next_gate_edge(t)),
+            )
+    }
+
+    /// Next sampling instant of the control loop (s); +∞ without one.
+    fn next_sample(&self) -> f64 {
+        self.control
+            .borrow()
+            .as_ref()
+            .map_or(f64::INFINITY, LoopState::next_sample)
+    }
+
+    /// Runs the control loop at `t` (s) with the solution `sol` right before `t`
+    /// ([`LoopState::process`]). True when the gate states have to be set again.
+    fn control(
+        &self,
+        t: f64,
+        first: bool,
+        sol: &Sol,
+        controller: &mut Option<&mut dyn Controller>,
+    ) -> Result<bool> {
+        match (self.control.borrow_mut().as_mut(), controller) {
+            (Some(state), Some(ctl)) => state.process(t, first, &mut **ctl, &|i| match i {
+                Input::Voltage(a, b) => sol.volt(a) - sol.volt(b),
+                Input::Current(j) => sol.i[j],
+            }),
+            _ => Ok(false),
+        }
     }
 
     /// dx/dt of state element `j` from a consistent solution: i/C of a capacitor, v/L of
@@ -2007,11 +2055,50 @@ impl Circuit {
         x0: Option<&[f64]>,
         observer: &mut dyn FnMut(Progress) -> Control,
     ) -> Result<SwitchingResult> {
+        self.run_switching(opts, x0, None, observer).map(|r| r.0)
+    }
+
+    /// [`Circuit::switching_transient_observed`] in closed loop: `controller` reads the inputs
+    /// of `control` at its sampling instants and sets the duty cycles of its gates (see
+    /// [`super::control`] for sampling, delay and PWM). The other gates follow their [`Pwm`]
+    /// as before, and `x0`, `opts` and `observer` are those of the open-loop run.
+    ///
+    /// A sample at `opts.t_stop` is not taken (it could not act any more).
+    ///
+    /// Errors: those of [`Circuit::switching_transient_observed`] and of
+    /// [`ControlLoop::validate`]; the error of the controller, unchanged;
+    /// [`Error::NonFinite`] for a duty that is NaN or infinite.
+    pub fn switching_transient_controlled(
+        &self,
+        opts: &SwitchingOptions,
+        x0: Option<&[f64]>,
+        control: &ControlLoop,
+        controller: &mut dyn Controller,
+        observer: &mut dyn FnMut(Progress) -> Control,
+    ) -> Result<ControlledResult> {
+        let (waveforms, trace) =
+            self.run_switching(opts, x0, Some((control, controller)), observer)?;
+        Ok(ControlledResult { waveforms, trace })
+    }
+
+    /// The step loop of both runs; the trace is empty without a controller.
+    fn run_switching(
+        &self,
+        opts: &SwitchingOptions,
+        x0: Option<&[f64]>,
+        control: Option<(&ControlLoop, &mut dyn Controller)>,
+        observer: &mut dyn FnMut(Progress) -> Control,
+    ) -> Result<(SwitchingResult, ControlTrace)> {
         self.validate()?;
         opts.validate()?;
         let ne = self.elements.len();
         let (mut eng, state_elements) = Engine::new(self, opts.abs_tol, false);
         eng.tau_stiff = STIFF_TIME_CONSTANT_FRACTION * opts.h_max;
+        let mut controller = None;
+        if let Some((spec, ctl)) = control {
+            eng.control = RefCell::new(Some(LoopState::new(spec, self, opts.t_start)?));
+            controller = Some(ctl);
+        }
         let ns = state_elements.len();
         let mut x: Vec<f64> = match x0 {
             Some(x0) if x0.len() == ns && x0.iter().all(|v| v.is_finite()) => x0.to_vec(),
@@ -2054,6 +2141,11 @@ impl Circuit {
         if start_redistributed {
             // The start state violates a capacitor-loop law: the charges redistribute at once.
             x = eng.redistribute(t, &x, &on, opts.h_max)?;
+            (sol, x) = eng.settle(t, &x, &mut on, true)?;
+        }
+        if eng.control(t, true, &sol, &mut controller)? {
+            // A result without delay sets the duty of the period that starts here.
+            eng.set_gates(t, &mut on);
             (sol, x) = eng.settle(t, &x, &mut on, true)?;
         }
         let mut res = SwitchingResult {
@@ -2181,7 +2273,10 @@ impl Circuit {
             let period_bp = next_multiple(t, opts.t_break);
             // A jump of a source in a capacitor loop: the step to it ends on its left limit.
             // Next to another breakpoint it is taken there (`JUMP_SNAP_FRACTION`).
-            let other_bp = gate_bp.min(opts.t_stop).min(period_bp);
+            let other_bp = gate_bp
+                .min(opts.t_stop)
+                .min(period_bp)
+                .min(eng.next_sample());
             let jump_at = eng.next_loop_source_jump(t.max(last_jump));
             let jump_bp = if (jump_at - other_bp).abs() <= snap(other_bp) {
                 other_bp
@@ -2533,7 +2628,13 @@ impl Circuit {
             }
             // A gate edge within the resolution of the gate times after a source jump is not
             // a breakpoint of its own (`Pwm::next_edge`): it is taken with the jump.
-            let gate_event = t == gate_bp || (source_jump && eng.gates_differ(t, &on));
+            // The control loop reads the solution right before `t`; a gate that starts a new
+            // period takes over its duty.
+            let new_duty = eng.control(t, false, &sol, &mut controller)?;
+            // The same holds for a step that ends within that resolution before an edge for
+            // another reason, as at a sampling instant of the control loop.
+            let near_edge = source_jump || controller.is_some();
+            let gate_event = t == gate_bp || new_duty || (near_edge && eng.gates_differ(t, &on));
             // A multiple of t_break starts a new period: integrate on exactly as a run that
             // starts there (switch states set and settled from all-off, step h_max, error
             // scale |x|), so that each period of a periodic run is the same function of the
@@ -2583,7 +2684,8 @@ impl Circuit {
         res.factorizations = eng.factorizations.get();
         res.linear_solves = eng.solves.get();
         res.nnz_lu = eng.nnz_lu.get();
-        Ok(res)
+        let trace = eng.control.into_inner().map(|c| c.trace);
+        Ok((res, trace.unwrap_or_default()))
     }
 }
 
