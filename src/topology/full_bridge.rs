@@ -62,13 +62,20 @@
 //!    `A = ΔI·(1 − d)/(2·d) − λ·ΔI²/(2·T_h)`,
 //!    `B = n·V_in·(1 − d)·T_h/(2·L_lk) − ΔI/(2·d) − ΔI/2 + λ·ΔI²/(2·T_h)`.
 //!
-//!    Where I_v ≥ 0 the mean grows with s, so the root is the only one there. It ends at s = 1:
-//!    no freewheeling, D = 1 and I_0 = I_p. So the operating point is reachable exactly for
+//!    Where I_v ≥ 0 the left side M(s) grows with s: with x = λ·ΔI/T_h, I_v ≥ 0 at s > 0 means
+//!    `(1 − d)/x ≥ 1 + d − (1 − d)·s`, hence `(2·d/ΔI)·dM/ds ≥ (1 − d)·s + d·x·(1 − 2·s)`. That is
+//!    positive for s ≤ ½, and for s > ½ with the largest allowed x it has the sign of
+//!    `(1 − d)·s·(1 − s) + d > 0`. So the root with I_v ≥ 0 is the only one, and it is the root
+//!    where M grows. It ends at s = 1: no freewheeling, D = 1 and I_0 = I_p. So the operating
+//!    point is reachable exactly for
 //!
-//!    `d + 4·L_lk·f_sw·(I_out + ΔI/2)/(n·V_in) ≤ 1`,
+//!    `d + 4·L_lk·f_sw·(I_out + ΔI/2)/(n·V_in) ≤ 1`  and  I_v ≥ 0 (CCM),
 //!
-//!    the textbook duty-cycle loss taken at I_out + ΔI/2. Without leakage (L_lk = 0) the
-//!    solution is the buck triangle: `D = D_eff = n·V_out/V_in`, `I_v,p = I_out ∓ ΔI/2`,
+//!    the first being the textbook duty-cycle loss taken at I_out + ΔI/2. The mean also gives `I_v
+//!    = I_out − ΔI/2 − λ·ΔI²·s·(1 − s)/(2·T_h)`: with leakage the valley reaches 0 A below ΔI =
+//!    2·I_out, clearly below it for a large λ·ΔI/T_h. At ΔI = 2·I_out itself s = 0 (no
+//!    commutation) is a solution. Without leakage (L_lk = 0) the solution is the buck triangle: `D
+//!    = D_eff = n·V_out/V_in`, `I_v,p = I_out ∓ ΔI/2`,
 //!    `L_o = V_out·(1 − D_eff)·T_h/ΔI`; without ripple (ΔI = 0, L_o infinite) the
 //!    commutation gives the textbook duty-cycle loss `ΔD = 4·L_lk·f_sw·I_out/(n·V_in)`
 //!    exactly (Sabate et al. 1990). The exact solution conserves the energy of the lossless
@@ -360,7 +367,7 @@ struct Intervals {
     t_p: f64,
     /// Effective duty t_p/T_h (dimensionless).
     d_eff: f64,
-    /// Freewheeling time t_f in s (< 0: the operating point is not reachable).
+    /// Freewheeling time t_f in s (0 at the limit D = 1, up to rounding).
     t_f: f64,
     /// Output-inductor current I_0 at the lagging-leg transition in A.
     i_0: f64,
@@ -387,18 +394,23 @@ impl FullBridgeOperatingPoint {
         let b = n * v_in * (1.0 - d) * t_h / (2.0 * self.l_lk) - d_i / (2.0 * d) - 0.5 * d_i
             + half_drop;
         let c = self.i_out - 0.5 * d_i;
-        // The root where the mean grows with s, in the form without cancellation.
-        let root = (b * b + 4.0 * a * c).sqrt();
-        let s = if b >= 0.0 {
-            2.0 * c / (b + root)
+        // The root where the mean grows with s, in the form without cancellation; divided by B
+        // so that a tiny L_lk (huge B) does not overflow.
+        let s = if b > 0.0 {
+            let r = c / b;
+            2.0 * r / (1.0 + (1.0 + 4.0 * (a / b) * r).sqrt())
         } else {
-            (root - b) / (2.0 * a)
+            ((b * b + 4.0 * a * c).sqrt() - b) / (2.0 * a)
+        };
+        if !s.is_finite() {
+            return bad("the intervals are not finite".into());
         }
-        .min(1.0);
+        let s = s.min(1.0);
         let w = (1.0 - d) * (t_h + lambda * s * d_i);
         // ΔI·L_o/V_out: the time in which V_out alone takes the ripple down.
         let t_o = w - lambda * d_i;
-        let i_v = 0.5 * s * (n * v_in * t_o / self.l_lk - d_i);
+        // From the mean of the current (step 1 gives the same value, but 0·∞ for L_lk → 0).
+        let i_v = c - half_drop * s * (1.0 - s);
         let iv = Intervals {
             l_out: Some(v_out * t_o / d_i),
             i_v,
@@ -408,7 +420,7 @@ impl FullBridgeOperatingPoint {
             t_f: (1.0 - s) * w,
             i_0: i_v + s * d_i,
         };
-        if [s, iv.t_c, iv.t_p, iv.t_f, i_v, v_out * t_o / d_i]
+        if [iv.t_c, iv.t_p, iv.t_f, i_v, v_out * t_o / d_i]
             .iter()
             .any(|x| !x.is_finite())
         {
@@ -416,7 +428,7 @@ impl FullBridgeOperatingPoint {
         }
         if t_o <= 0.0 || i_v < 0.0 {
             return bad(format!(
-                "the output inductor is in DCM (valley current below 0 A for I_out = {} A, ΔI = \
+                "the output inductor is in DCM (no valley current ≥ 0 A for I_out = {} A, ΔI = \
                  {d_i} A and L_lk = {} H); only CCM is modelled",
                 self.i_out, self.l_lk
             ));
@@ -427,7 +439,8 @@ impl FullBridgeOperatingPoint {
     /// Checks the operating point: all fields finite; `v_in`, `v_out`, `n`, `f_sw` > 0;
     /// `i_out`, `l_lk`, `i_ripple`, `c_oss` ≥ 0; n·V_out/V_in < 1; output inductor in
     /// CCM (valley current ≥ 0; ΔI ≤ 2·I_out is necessary) and D = D_eff + ΔD ≤ 1 (the
-    /// duty-cycle loss leaves the operating point reachable; module docs, step 3). Returns [`Error::InvalidParameter`] otherwise.
+    /// duty-cycle loss leaves the operating point reachable; module docs, step 3). Returns
+    /// [`Error::InvalidParameter`] otherwise.
     pub fn validate(&self) -> Result<()> {
         self.waveforms().map(drop)
     }
@@ -487,6 +500,15 @@ impl FullBridgeOperatingPoint {
             // L_lk = 0 or ΔI = 0: the intervals in closed form (module docs, step 3).
             let m_f = self.i_ripple / ((1.0 - d_eff) * t_h);
             let t_c = 2.0 * self.l_lk * i_v / (n * self.v_in);
+            // The exact intervals have their own limit. Rounding at D = 1 is not a violation.
+            let duty_loss = t_c / t_h;
+            let duty = d_eff + duty_loss;
+            if duty > 1.0 + 8.0 * f64::EPSILON {
+                return bad(format!(
+                    "the duty-cycle loss ΔD = {duty_loss} makes D = D_eff + ΔD = {duty} > 1: the \
+                     operating point is not reachable (reduce L_lk or n·V_out/V_in)"
+                ));
+            }
             Intervals {
                 l_out: (self.i_ripple > 0.0)
                     .then_some(self.v_out * (1.0 - d_eff) * t_h / self.i_ripple),
@@ -508,16 +530,8 @@ impl FullBridgeOperatingPoint {
             ..
         } = iv;
         let duty_loss = t_c / t_h;
-        let duty = d_eff + duty_loss;
-        // Without ripple or leakage; the exact intervals have checked their limit. Rounding at
-        // D = 1 itself is not a violation.
-        if duty > 1.0 + 8.0 * f64::EPSILON {
-            return bad(format!(
-                "the duty-cycle loss ΔD = {duty_loss} makes D = D_eff + ΔD = {duty} > 1: the \
-                 operating point is not reachable (reduce L_lk or n·V_out/V_in)"
-            ));
-        }
-        let duty = duty.min(1.0);
+        // Rounding at the limit D = 1.
+        let duty = (d_eff + duty_loss).min(1.0);
         let i_p = i_v + self.i_ripple;
         let t_f = iv.t_f.max(0.0);
         // Primary current segments of the positive half period (A).
@@ -846,8 +860,8 @@ mod tests {
     /// to 1e-15, confirmed by a brute-force simulation of the ideal circuit), as listed in
     /// `tests/reference/topology/full-bridge-psfb-duty-loss` (case.json, README): valley
     /// 17.999 562 7 A, peak 21.999 562 7 A, I_0 = n·4.543 799 7 A, D = 0.502 719, D_eff =
-    /// 0.480 110, ΔD = 0.022 609, L_o = 30.8946 µH. Both are root finders on the same
-    /// equations (different algorithms), so they agree to far below the case's 1e-6.
+    /// 0.480 110, ΔD = 0.022 609, L_o = 30.8946 µH. The code solves the same
+    /// equations in closed form, so they agree to far below the case's 1e-6.
     #[test]
     fn default_point_matches_the_interval_oracle() {
         let o = op();
@@ -994,10 +1008,12 @@ mod tests {
 
     /// The interval equations of the module documentation, steps 1 to 3, over the whole range of
     /// the duty-cycle loss up to its limit, with d = n·V_out/V_in, the ripple and the turns ratio
-    /// varied. Written out here from the slopes, not from the closed form.
+    /// varied. Written out here from the slopes, not from the closed form. Tolerance: only
+    /// rounding, 1e-11, and more in proportion to 1/d below d = 0.1 (L_o and t_p are small
+    /// differences there).
     #[test]
     fn intervals_hold_up_to_the_limit_of_the_duty_loss() {
-        for d in [0.1, 0.48, 0.8, 0.95] {
+        for d in [0.001, 0.01, 0.1, 0.48, 0.8, 0.95] {
             for ripple in [0.01, 0.2, 1.0] {
                 for n in [0.4, 4.0] {
                     for share in [0.01, 0.3, 0.6, 0.9, 0.999, 1.0] {
@@ -1023,7 +1039,10 @@ mod tests {
                         let t_p = w.duty_eff * t_h;
                         let t_f = t_h - t_c - t_p;
                         let near = |a: f64, b: f64, scale: f64, what: &str| {
-                            assert!((a - b).abs() < 1e-11 * scale, "{what} {a} {b}: {o:?}");
+                            assert!(
+                                (a - b).abs() < 1e-12 / d.min(0.1) * scale,
+                                "{what} {a} {b}: {o:?}"
+                            );
                         };
                         near(i_p - i_v, d_i, i_p, "ripple");
                         near(
@@ -1053,8 +1072,8 @@ mod tests {
         }
     }
 
-    /// A valley current below zero is DCM even for ΔI slightly below 2·I_out: the leakage
-    /// shifts the mean of the current (module docs, step 3).
+    /// A valley current below zero is DCM also below ΔI = 2·I_out: the leakage lowers the
+    /// valley at a given mean of the current (module docs, step 3), here to 0 A at ΔI ≈ 68.5 A.
     #[test]
     fn valley_below_zero_is_dcm() {
         let o = FullBridgeOperatingPoint {
@@ -1069,6 +1088,20 @@ mod tests {
         };
         let e = o.validate().unwrap_err().to_string();
         assert!(e.contains("DCM"), "{e}");
+        // Just inside CCM: the interval equations hold with a small valley current.
+        let o = FullBridgeOperatingPoint {
+            i_ripple: 68.0,
+            ..o
+        };
+        let w = o.waveforms().unwrap();
+        let (i_0, i_v, i_p, t_c) = (w.i_commutation, w.i_valley, w.i_peak, w.t_commutation);
+        assert!(i_v > 0.0 && i_v < 0.5, "{w:?}");
+        assert!(rel((i_0 + i_v) / o.n, o.v_in * t_c / o.l_lk) < 1e-11);
+        assert!(rel(i_0 - i_v, o.v_out / w.l_out.unwrap() * t_c) < 1e-11);
+        let t_h = 0.5 / o.f_sw;
+        let (t_p, t_f) = (w.duty_eff * t_h, (1.0 - w.duty) * t_h);
+        let q = t_c * (i_0 + i_v) + t_p * (i_v + i_p) + t_f * (i_p + i_0);
+        assert!(rel(q / (2.0 * t_h), o.i_out) < 1e-11);
     }
 
     /// The exact solution is continuous into its closed-form limits: L_lk → 0 (buck
@@ -1085,6 +1118,15 @@ mod tests {
         assert!(rel(w.duty, 0.48) < 1e-6, "{}", w.duty);
         assert!(rel(w.i_valley, 18.0) < 1e-6);
         assert!(rel(w.l_out.unwrap(), 31.2e-6) < 1e-6);
+        // So small that the square of n·V_in·T_h/L_lk overflows: still the buck triangle.
+        for l_lk in [1e-160, 1e-300, 5e-324] {
+            let w = FullBridgeOperatingPoint { l_lk, ..op() }
+                .waveforms()
+                .unwrap();
+            assert!(rel(w.i_valley, 18.0) < 1e-12, "{l_lk}: {w:?}");
+            assert!(rel(w.duty, 0.48) < 1e-12);
+            assert!(rel(w.l_out.unwrap(), 31.2e-6) < 1e-12);
+        }
         let tiny_ripple = FullBridgeOperatingPoint {
             i_ripple: 1e-7,
             ..op()
