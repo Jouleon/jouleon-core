@@ -84,8 +84,9 @@ fn example_mosfet(r: f64) -> MosfetParams {
 }
 
 /// Operating points: the registry default (400 V → 48 V, 20 A, n = 4, L_lk = 5 µH,
-/// ΔI = 4 A, 100 kHz) and one with a larger duty-cycle loss (ΔD = 5.5 %).
-fn points() -> [FullBridgeOperatingPoint; 2] {
+/// ΔI = 4 A, 100 kHz), one with a larger duty-cycle loss (ΔD = 5.5 %) and one with a very large
+/// one (ΔD = 47 %, L_lk/(n²·L_o) = 2.5; versions up to 3.6.0 refused it).
+fn points() -> [FullBridgeOperatingPoint; 3] {
     [
         FullBridgeOperatingPoint {
             v_in: 400.0,
@@ -105,6 +106,16 @@ fn points() -> [FullBridgeOperatingPoint; 2] {
             l_lk: 12e-6,
             i_ripple: 9.0,
             f_sw: 80e3,
+            c_oss: 0.0,
+        },
+        FullBridgeOperatingPoint {
+            v_in: 400.0,
+            v_out: 20.0,
+            i_out: 20.0,
+            n: 4.0,
+            l_lk: 100e-6,
+            i_ripple: 20.0,
+            f_sw: 100e3,
             c_oss: 0.0,
         },
     ]
