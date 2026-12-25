@@ -552,6 +552,18 @@ pub struct BuckInductorThermalResult {
     pub iterations: usize,
 }
 
+/// Smallest harmonic count N of a triangular ripple with rise fraction `d` (dimensionless,
+/// 0 < d < 1) for a remainder bound ≤ 1e-6·ΔI²/12, limited to 1…10 000.
+pub(super) fn ripple_harmonic_count(d: f64) -> usize {
+    let pi4 = std::f64::consts::PI.powi(4);
+    let n = (2.0 / (pi4 * d * d * (1.0 - d) * (1.0 - d) * RIPPLE_REMAINDER_REL)).cbrt();
+    if n.is_finite() {
+        (n.ceil() as usize).clamp(1, MAX_RIPPLE_HARMONICS)
+    } else {
+        MAX_RIPPLE_HARMONICS
+    }
+}
+
 impl BuckOperatingPoint {
     /// Inductor current as DC part (I_out) plus the first `n_harmonics` (≥ 1) harmonics of the
     /// triangular ripple at k·f_sw, RMS amplitudes in A, with the Parseval tail in A²:
@@ -588,14 +600,7 @@ impl BuckOperatingPoint {
     /// Smallest harmonic count N with `remainder bound ≤ 1e-6 · ΔI²/12`, i.e.
     /// `N³ ≥ 2/(π⁴·D²·(1 − D)²·1e-6)`, limited to 1…10 000.
     fn ripple_harmonic_count(&self) -> usize {
-        let d = self.duty();
-        let pi4 = std::f64::consts::PI.powi(4);
-        let n = (2.0 / (pi4 * d * d * (1.0 - d) * (1.0 - d) * RIPPLE_REMAINDER_REL)).cbrt();
-        if n.is_finite() {
-            (n.ceil() as usize).clamp(1, MAX_RIPPLE_HARMONICS)
-        } else {
-            MAX_RIPPLE_HARMONICS
-        }
+        ripple_harmonic_count(self.duty())
     }
 
     /// Peak-to-peak flux density swing ΔB in T of the buck inductor with `turns` (≥ 1) on a

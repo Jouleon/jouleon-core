@@ -53,8 +53,8 @@ pub use transformer_design::{
     TransformerOverrides, TransformerWinding, TransformerWindingResult, WindingSection,
 };
 pub use validity::{
-    dc_bias_warnings, junction_temperature_warning, saturation_warning, FitQuantity, LossTotal,
-    LossWarning, SteinmetzFitRange, DC_BIAS_RATIO_THRESHOLD,
+    dc_bias_warnings, junction_temperature_warning, saturation_warning, FitQuantity, LossBalance,
+    LossTotal, LossWarning, SteinmetzFitRange, DC_BIAS_RATIO_THRESHOLD,
 };
 pub use waveform::{
     periodic_current_spectrum, InductorWaveformLosses, InductorWaveformThermalResult,

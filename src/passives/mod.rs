@@ -50,6 +50,7 @@ pub use inductor::{
     inductance_from_al, magnetizing_inductance, turns_from_al, BiasedInductance, MagneticPath,
     TurnsForInductance,
 };
+pub use ripple::{esr_loss, CapacitorCurrent};
 pub use tank::{fha_ac_resistance, CllcTank, LlcTank, SeriesTank};
 
 /// Where a resolved inductance or capacitance came from.

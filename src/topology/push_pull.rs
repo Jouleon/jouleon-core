@@ -192,7 +192,10 @@ impl PushPullOperatingPoint {
                 "i_ripple must be > 0 A to size the output inductor".into(),
             ));
         }
-        Ok((self.v_in / self.n - self.v_out) * self.duty() / (self.i_ripple * self.f_sw))
+        crate::passives::finite(
+            "push-pull output inductance (H)",
+            (self.v_in / self.n - self.v_out) * self.duty() / (self.i_ripple * self.f_sw),
+        )
     }
 
     /// Ideal waveform quantities (closed forms of the module docs, Erickson & Maksimović,

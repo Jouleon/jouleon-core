@@ -4,6 +4,14 @@
 //! [`super::full_bridge`] and [`super::flyback`] that compute the L or C a model needs from the
 //! ripple a designer specifies, and the inverse.
 //!
+//! # Output capacitor current and ESR
+//!
+//! `output_capacitor_current` of the same operating points returns the capacitor current
+//! itself ([`CapacitorCurrent`]): its RMS value in A, the loss in an equivalent series
+//! resistance and the voltage ripple with that resistance. Closed forms (Erickson &
+//! Maksimović, 3rd ed., app. A): `ΔI/√12` for the buck, push-pull and full bridge (without
+//! leakage), `√(I_rect,rms² − I_out²)` for the boost and flyback.
+//!
 //! # Output capacitance from the voltage ripple
 //!
 //! The output capacitor carries the AC part of the current that feeds the output node (the
@@ -52,26 +60,44 @@
 
 use super::{
     BoostMode, BoostOperatingPoint, BuckOperatingPoint, FlybackMode, FlybackOperatingPoint,
-    FullBridgeOperatingPoint, PushPullOperatingPoint,
+    FullBridgeOperatingPoint, HalfBridgeOperatingPoint, PushPullOperatingPoint,
 };
 use crate::passives::ripple::{capacitance_for_ripple, charge_swing, ripple_for_capacitance};
-use crate::passives::{InductanceInput, Resolved};
+use crate::passives::{CapacitorCurrent, InductanceInput, Resolved};
 use crate::{Error, Result};
 
 /// Iteration limit of the bisections in this module.
 const MAX_BISECTIONS: usize = 200;
 
 impl BuckOperatingPoint {
-    /// Peak-to-peak charge in C of the output capacitor current i_L − I_out (inductor triangle
-    /// I_out ∓ ΔI/2 over D·T and (1 − D)·T).
-    fn output_ripple_charge(&self) -> Result<f64> {
+    /// Corner points (t in s, i in A) of the current into the output node: the inductor
+    /// triangle I_out ∓ ΔI/2 over D·T and (1 − D)·T.
+    fn output_current_points(&self) -> Result<Vec<(f64, f64)>> {
         self.validate()?;
         let t = 1.0 / self.f_sw;
         let (i_v, i_p) = (
             self.i_out - 0.5 * self.i_ripple,
             self.i_out + 0.5 * self.i_ripple,
         );
-        charge_swing(&[(0.0, i_v), (self.duty() * t, i_p), (t, i_v)])
+        Ok(vec![(0.0, i_v), (self.duty() * t, i_p), (t, i_v)])
+    }
+
+    /// Peak-to-peak charge in C of the output capacitor current.
+    fn output_ripple_charge(&self) -> Result<f64> {
+        charge_swing(&self.output_current_points()?)
+    }
+
+    /// Current of the output capacitor over one period of its ripple (ΔI/√12 RMS)
+    /// ([`CapacitorCurrent`]: RMS value, ESR loss, voltage ripple with ESR; module
+    /// documentation of `topology::filter`).
+    /// Forced continuous conduction (synchronous rectifier); for a diode buck with
+    /// ΔI/2 > I_out see [`Self::model_warnings`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point.
+    pub fn output_capacitor_current(&self) -> Result<CapacitorCurrent> {
+        CapacitorCurrent::new(&self.output_current_points()?)
     }
 
     /// Output capacitance in F for the peak-to-peak output voltage ripple `delta_v` in V
@@ -126,14 +152,14 @@ impl BuckOperatingPoint {
 }
 
 impl BoostOperatingPoint {
-    /// Peak-to-peak charge in C of the output capacitor current i_rectifier − I_out: zero
-    /// during the on-time D·T, then the inductor current falling from I_peak to I_valley (CCM)
-    /// or to zero over D_2·T (DCM, diode rectifier).
-    fn output_ripple_charge(&self, synchronous: bool) -> Result<f64> {
+    /// Corner points (t in s, i in A) of the current into the output node, the rectifier
+    /// current: zero during the on-time D·T, then the inductor current falling from I_peak to
+    /// I_valley (CCM) or to zero over D_2·T (DCM, diode rectifier).
+    fn output_current_points(&self, synchronous: bool) -> Result<Vec<(f64, f64)>> {
         let w = self.waveform(synchronous)?;
         let t = 1.0 / self.f_sw;
         let t_on = w.duty * t;
-        let points = match w.mode {
+        Ok(match w.mode {
             BoostMode::Ccm => vec![(0.0, 0.0), (t_on, 0.0), (t_on, w.i_peak), (t, w.i_valley)],
             BoostMode::Dcm => {
                 let t_off = (t_on + w.duty_rectifier * t).min(t);
@@ -145,8 +171,24 @@ impl BoostOperatingPoint {
                     (t, 0.0),
                 ]
             }
-        };
-        charge_swing(&points)
+        })
+    }
+
+    /// Peak-to-peak charge in C of the output capacitor current i_rectifier − I_out.
+    fn output_ripple_charge(&self, synchronous: bool) -> Result<f64> {
+        charge_swing(&self.output_current_points(synchronous)?)
+    }
+
+    /// Current of the output capacitor over one period of its ripple (`synchronous`: forced CCM of a
+    /// synchronous rectifier, else a diode with DCM; √(I_rect,rms² − I_out²) RMS)
+    /// ([`CapacitorCurrent`]: RMS value, ESR loss, voltage ripple with ESR; module
+    /// documentation of `topology::filter`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point.
+    pub fn output_capacitor_current(&self, synchronous: bool) -> Result<CapacitorCurrent> {
+        CapacitorCurrent::new(&self.output_current_points(synchronous)?)
     }
 
     /// Output capacitance in F for the peak-to-peak output voltage ripple `delta_v` in V
@@ -200,17 +242,50 @@ impl BoostOperatingPoint {
     }
 }
 
+impl HalfBridgeOperatingPoint {
+    /// Current of a capacitor at the output over one switching period: the AC part of the
+    /// inductor triangle, ΔI/√12 RMS for both directions of the power flow
+    /// ([`CapacitorCurrent`]; module documentation of `topology::filter`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point.
+    pub fn output_capacitor_current(&self) -> Result<CapacitorCurrent> {
+        self.validate()?;
+        let t = 1.0 / self.f_sw;
+        let (i_v, i_p) = self.commutation_currents();
+        CapacitorCurrent::new(&[(0.0, i_v), (self.duty() * t, i_p), (t, i_v)])
+    }
+}
+
 impl PushPullOperatingPoint {
-    /// Peak-to-peak charge in C of the output capacitor current: the inductor triangle
-    /// I_out ∓ ΔI/2, rising over D·T, period T/2.
-    fn output_ripple_charge(&self) -> Result<f64> {
+    /// Corner points (t in s, i in A) of the current into the output node: the inductor
+    /// triangle I_out ∓ ΔI/2, rising over D·T, period T/2.
+    fn output_current_points(&self) -> Result<Vec<(f64, f64)>> {
         self.validate()?;
         let t = 1.0 / self.f_sw;
         let (i_v, i_p) = (
             self.i_out - 0.5 * self.i_ripple,
             self.i_out + 0.5 * self.i_ripple,
         );
-        charge_swing(&[(0.0, i_v), (self.duty() * t, i_p), (0.5 * t, i_v)])
+        Ok(vec![(0.0, i_v), (self.duty() * t, i_p), (0.5 * t, i_v)])
+    }
+
+    /// Peak-to-peak charge in C of the output capacitor current.
+    fn output_ripple_charge(&self) -> Result<f64> {
+        charge_swing(&self.output_current_points()?)
+    }
+
+    /// Current of the output capacitor over one period of its ripple (half a switching period,
+    /// ΔI/√12 RMS)
+    /// ([`CapacitorCurrent`]: RMS value, ESR loss, voltage ripple with ESR; module
+    /// documentation of `topology::filter`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point.
+    pub fn output_capacitor_current(&self) -> Result<CapacitorCurrent> {
+        CapacitorCurrent::new(&self.output_current_points()?)
     }
 
     /// Output capacitance in F for the peak-to-peak output voltage ripple `delta_v` in V
@@ -260,19 +335,36 @@ impl PushPullOperatingPoint {
 }
 
 impl FullBridgeOperatingPoint {
-    /// Peak-to-peak charge in C of the output capacitor current: the inductor current over
-    /// one half period T_h, I_0 → I_v (t_c), I_v → I_p (t_p), I_p → I_0 (t_f).
-    fn output_ripple_charge(&self) -> Result<f64> {
+    /// Corner points (t in s, i in A) of the current into the output node: the inductor
+    /// current over one half period T_h, I_0 → I_v (t_c), I_v → I_p (t_p), I_p → I_0 (t_f).
+    pub(super) fn output_current_points(&self) -> Result<Vec<(f64, f64)>> {
         let w = self.waveforms()?;
         let t_h = 0.5 / self.f_sw;
         let t_c = w.t_commutation;
         let t_p = t_c + w.duty_eff * t_h;
-        charge_swing(&[
+        Ok(vec![
             (0.0, w.i_commutation),
             (t_c, w.i_valley),
             (t_p.min(t_h), w.i_peak),
             (t_h, w.i_commutation),
         ])
+    }
+
+    /// Peak-to-peak charge in C of the output capacitor current.
+    fn output_ripple_charge(&self) -> Result<f64> {
+        charge_swing(&self.output_current_points()?)
+    }
+
+    /// Current of the output capacitor over one period of its ripple (half a switching period;
+    /// ΔI/√12 RMS without leakage)
+    /// ([`CapacitorCurrent`]: RMS value, ESR loss, voltage ripple with ESR; module
+    /// documentation of `topology::filter`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point.
+    pub fn output_capacitor_current(&self) -> Result<CapacitorCurrent> {
+        CapacitorCurrent::new(&self.output_current_points()?)
     }
 
     /// Output capacitance in F for the peak-to-peak output voltage ripple `delta_v` in V
@@ -370,15 +462,15 @@ impl FullBridgeOperatingPoint {
 }
 
 impl FlybackOperatingPoint {
-    /// Peak-to-peak charge in C of the output capacitor current i_rectifier − I_out over one
-    /// period from the switch turn-off: reset 0 → I_s (t_r), then falling to n·I_on at the
+    /// Corner points (t in s, i in A) of the current into the output node, the rectifier
+    /// current over one period from the switch turn-off: reset 0 → I_s (t_r), then falling to n·I_on at the
     /// switch turn-on and to 0 over the commutation t_c (CCM), or to 0 at D_2·T (DCM); zero
     /// while the switch conducts (module documentation of [`super::flyback`]).
-    fn output_ripple_charge(&self) -> Result<f64> {
+    fn output_current_points(&self) -> Result<Vec<(f64, f64)>> {
         let w = self.waveforms()?;
         let t = 1.0 / self.f_sw;
         let t_r = w.t_reset;
-        let points = match w.mode {
+        Ok(match w.mode {
             FlybackMode::Continuous => {
                 let t_off = (1.0 - w.duty) * t;
                 let t_end = (t_off + w.t_commutation).min(t);
@@ -394,8 +486,23 @@ impl FlybackOperatingPoint {
                 let t_d = (w.d2 * t).clamp(t_r, t);
                 vec![(0.0, 0.0), (t_r, w.i_rectifier_peak), (t_d, 0.0), (t, 0.0)]
             }
-        };
-        charge_swing(&points)
+        })
+    }
+
+    /// Peak-to-peak charge in C of the output capacitor current i_rectifier − I_out.
+    fn output_ripple_charge(&self) -> Result<f64> {
+        charge_swing(&self.output_current_points()?)
+    }
+
+    /// Current of the output capacitor over one period of its ripple (√(I_rect,rms² − I_out²) RMS)
+    /// ([`CapacitorCurrent`]: RMS value, ESR loss, voltage ripple with ESR; module
+    /// documentation of `topology::filter`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for an invalid operating point.
+    pub fn output_capacitor_current(&self) -> Result<CapacitorCurrent> {
+        CapacitorCurrent::new(&self.output_current_points()?)
     }
 
     /// Output capacitance in F for the peak-to-peak output voltage ripple `delta_v` in V
