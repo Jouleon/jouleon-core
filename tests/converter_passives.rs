@@ -341,12 +341,26 @@ fn inductor_needs_ripple_and_reports_the_fit_range() {
     assert_eq!((r.losses.total(), r.i_rms, r.b_max), (0.0, 0.0, 0.0));
     let mut pp = push_pull();
     pp.i_ripple = 0.0;
-    assert!(pp.inductor_waveform().is_err());
+    let invalid = |r: jouleon_core::Result<_>| matches!(r, Err(Error::InvalidParameter(_)));
+    assert!(invalid(pp.inductor_waveform()));
     let fb = FullBridgeOperatingPoint {
         i_ripple: 0.0,
         ..full_bridge(0.0)
     };
-    assert!(fb.inductor_waveform().is_err());
+    assert!(invalid(fb.inductor_waveform()));
+    // One rounding step below V_out = V_in/n the on-time fills the period; far outside every
+    // real converter L underflows to 0 H. Both are errors, not a waveform.
+    let mut full = push_pull();
+    (full.v_in, full.n) = (49.5, 0.4);
+    full.v_out = 123.749_999_999_999_99;
+    assert!(invalid(full.inductor_waveform()));
+    let tiny = BoostOperatingPoint {
+        v_in: 1e-200,
+        v_out: 2e-200,
+        i_ripple: 1e200,
+        ..boost()
+    };
+    assert!(invalid(tiny.inductor_waveform(true)));
     // Rising ramp at f/(2D) = 94.4 kHz, falling at f/(2(1 − D)) = 106.25 kHz: a fit up to
     // 100 kHz is left by the falling ramp.
     let fit = SteinmetzFitRange {
@@ -355,7 +369,37 @@ fn inductor_needs_ripple_and_reports_the_fit_range() {
     };
     let w = boost().inductor_waveform(true).unwrap();
     let r = w.losses(&inductor(), 60.0, Some(&fit)).unwrap();
-    assert!(r.warnings.len() >= 2, "{:?}", r.warnings);
+    let f: Vec<f64> = r
+        .warnings
+        .iter()
+        .filter_map(|w| match w {
+            LossWarning::OutsideSteinmetzFitRange { value, .. } => Some(*value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(f.len(), 1, "only the falling ramp: {:?}", r.warnings);
+    assert!((f[0] / 106.25e3 - 1.0).abs() < 1e-9);
+}
+
+/// The waveform of a diode boost is continuous where CCM ends (I_L = ΔI/2, Erickson &
+/// Maksimović, ch. 5): on both sides 0 → ΔI → 0 over the whole period.
+#[test]
+fn boost_waveform_is_continuous_at_the_dcm_boundary() {
+    let edge = boost().i_ripple / 2.0 * boost().v_in / boost().v_out;
+    for scale in [1.0 - 1e-9, 1.0, 1.0 + 1e-9] {
+        let op = BoostOperatingPoint {
+            i_out: edge * scale,
+            ..boost()
+        };
+        let w = op.inductor_waveform(false).unwrap();
+        let peak = w.i.iter().copied().fold(f64::MIN, f64::max);
+        let valley = w.i.iter().copied().fold(f64::MAX, f64::min);
+        assert!((peak / op.i_ripple - 1.0).abs() < 1e-8, "{scale}: {peak} A");
+        assert!(valley.abs() < 1e-8 * op.i_ripple, "{scale}: {valley} A");
+        let r = w.losses(&inductor(), 60.0, None).unwrap();
+        // RMS of a triangle that starts at zero.
+        assert!((r.i_rms / (op.i_ripple / 3f64.sqrt()) - 1.0).abs() < 1e-7);
+    }
 }
 
 // ---------------------------------------------------------------------------------------

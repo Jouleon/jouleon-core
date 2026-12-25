@@ -69,7 +69,24 @@ impl InductorWaveform {
         }
     }
 
-    /// Number of listed harmonics: that of the buck's closed form at the shortest ramp.
+    /// `self` if it has an inductance and a corner sequence that the losses can use. Rounding at
+    /// the limits of an operating point (an inductance that underflows to 0 H, a ramp that fills
+    /// the whole period) ends here instead of in a wrong waveform.
+    fn checked(self) -> Result<Self> {
+        if self.l > 0.0 && self.t.windows(2).all(|t| t[1] > t[0]) {
+            Ok(self)
+        } else {
+            Err(Error::InvalidParameter(format!(
+                "the inductor current has no usable triangle at this operating point \
+                 (L = {} H, corners at {:?} s)",
+                self.l, self.t
+            )))
+        }
+    }
+
+    /// Number of listed harmonics: that of the buck's closed form at the shorter ramp of
+    /// `excitation`. The commutation ramp of a full bridge with leakage is shorter; I_rms stays
+    /// exact, only the split of the AC winding loss over the harmonics gets coarser.
     fn harmonics(&self) -> usize {
         match self.excitation {
             Excitation::Sine { .. } => 1,
@@ -148,15 +165,16 @@ impl BuckOperatingPoint {
     ///
     /// # Errors
     ///
-    /// As [`Self::inductance`].
+    /// As [`Self::inductance`]; [`Error::InvalidParameter`] also if rounding leaves no triangle.
     pub fn inductor_waveform(&self) -> Result<InductorWaveform> {
-        Ok(InductorWaveform::triangle(
+        InductorWaveform::triangle(
             self.inductance()?,
             self.f_sw,
             self.i_out,
             self.i_ripple,
             self.duty(),
-        ))
+        )
+        .checked()
     }
 }
 
@@ -168,24 +186,19 @@ impl BoostOperatingPoint {
     ///
     /// # Errors
     ///
-    /// As [`Self::inductance`].
+    /// As [`Self::inductance`]; [`Error::InvalidParameter`] also if rounding leaves no triangle.
     pub fn inductor_waveform(&self, synchronous: bool) -> Result<InductorWaveform> {
         let l = self.inductance()?;
         let w = self.waveform(synchronous)?;
         if w.mode == BoostMode::Ccm {
-            return Ok(InductorWaveform::triangle(
-                l,
-                self.f_sw,
-                w.i_l_avg,
-                self.i_ripple,
-                w.duty,
-            ));
+            return InductorWaveform::triangle(l, self.f_sw, w.i_l_avg, self.i_ripple, w.duty)
+                .checked();
         }
         let t = 1.0 / self.f_sw;
         if w.i_peak <= 0.0 {
             // No load: no pulses. The CCM fractions only complete the (zero) triangle.
             let d = self.duty();
-            return Ok(InductorWaveform {
+            return InductorWaveform {
                 l,
                 t: vec![0.0, d * t, t],
                 i: vec![0.0; 3],
@@ -195,7 +208,8 @@ impl BoostOperatingPoint {
                     d_rise: d,
                     d_fall: 1.0 - d,
                 },
-            });
+            }
+            .checked();
         }
         let (t_1, t_2) = (w.duty * t, (w.duty + w.duty_rectifier) * t);
         let (times, currents) = if t_2 < t {
@@ -203,7 +217,7 @@ impl BoostOperatingPoint {
         } else {
             (vec![0.0, t_1, t], vec![0.0, w.i_peak, 0.0])
         };
-        Ok(InductorWaveform {
+        InductorWaveform {
             l,
             t: times,
             i: currents,
@@ -213,7 +227,8 @@ impl BoostOperatingPoint {
                 d_rise: w.duty,
                 d_fall: w.duty_rectifier.min(1.0 - w.duty),
             },
-        })
+        }
+        .checked()
     }
 }
 
@@ -224,7 +239,8 @@ impl HalfBridgeOperatingPoint {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidParameter`] for an invalid operating point or `i_ripple = 0`.
+    /// [`Error::InvalidParameter`] for an invalid operating point or `i_ripple = 0`,
+    /// [`Error::NonFinite`] if the result overflows.
     pub fn inductance(&self) -> Result<f64> {
         self.validate()?;
         let delta_i = need_ripple(self.i_ripple)?;
@@ -239,15 +255,16 @@ impl HalfBridgeOperatingPoint {
     ///
     /// # Errors
     ///
-    /// As [`Self::inductance`].
+    /// As [`Self::inductance`]; [`Error::InvalidParameter`] also if rounding leaves no triangle.
     pub fn inductor_waveform(&self) -> Result<InductorWaveform> {
-        Ok(InductorWaveform::triangle(
+        InductorWaveform::triangle(
             self.inductance()?,
             self.f_sw,
             self.i_l_avg,
             self.i_ripple,
             self.duty(),
-        ))
+        )
+        .checked()
     }
 }
 
@@ -258,17 +275,19 @@ impl PushPullOperatingPoint {
     ///
     /// # Errors
     ///
-    /// As [`Self::output_inductance`].
+    /// As [`Self::output_inductance`]; [`Error::InvalidParameter`] also for `i_ripple = 0` and if
+    /// rounding leaves no triangle.
     pub fn inductor_waveform(&self) -> Result<InductorWaveform> {
         self.validate()?;
         need_ripple(self.i_ripple)?;
-        Ok(InductorWaveform::triangle(
+        InductorWaveform::triangle(
             self.output_inductance()?,
             2.0 * self.f_sw,
             self.i_out,
             self.i_ripple,
             2.0 * self.duty(),
-        ))
+        )
+        .checked()
     }
 }
 
@@ -282,7 +301,8 @@ impl FullBridgeOperatingPoint {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidParameter`] for an invalid operating point or `i_ripple = 0`.
+    /// [`Error::InvalidParameter`] for an invalid operating point, `i_ripple = 0` or a triangle lost
+    /// to rounding, [`Error::NonFinite`] if the result overflows.
     pub fn inductor_waveform(&self) -> Result<InductorWaveform> {
         self.validate()?;
         need_ripple(self.i_ripple)?;
@@ -293,7 +313,7 @@ impl FullBridgeOperatingPoint {
         let f = 2.0 * self.f_sw;
         let mut points = self.output_current_points()?;
         points.dedup_by(|b, a| b.0 <= a.0);
-        Ok(InductorWaveform {
+        InductorWaveform {
             l,
             t: points.iter().map(|p| p.0).collect(),
             i: points.iter().map(|p| p.1).collect(),
@@ -303,6 +323,7 @@ impl FullBridgeOperatingPoint {
                 delta_i: self.i_ripple,
                 duty: w.duty_eff,
             },
-        })
+        }
+        .checked()
     }
 }
