@@ -458,6 +458,17 @@ pub struct ElementPower {
     pub p: f64,
 }
 
+/// Result of [`PeriodicResult::capacitor`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CapacitorResult {
+    /// RMS capacitor current in A.
+    pub i_rms: f64,
+    /// Loss ESR·I_rms² in W.
+    pub p_esr: f64,
+    /// Peak-to-peak voltage ripple with ESR in V.
+    pub v_ripple: f64,
+}
+
 /// Harmonics listed by [`PeriodicResult::inductor_losses`] (the rest is the Parseval tail,
 /// charged at F_R of the next harmonic).
 pub const WAVEFORM_HARMONICS: usize = 1000;
@@ -543,6 +554,46 @@ impl PeriodicResult {
         let (l, i) = self.inductor_waveform(name)?;
         let t = &self.solution.waveforms.times;
         inductor.losses_from_current_waveform_coupled(l, t, i, r_th, t_ref, WAVEFORM_HARMONICS, fit)
+    }
+
+    /// RMS current, ESR loss and voltage ripple of the capacitor element `name` from the
+    /// simulated period (simulation modes 2/3), with the equivalent series resistance `esr`
+    /// in Ω (finite, ≥ 0; the `esr` of the template where it has one, else the resistance the
+    /// circuit leaves out). The ripple is the range of `v_C(t) + ESR·i_C(t)` over the period;
+    /// an ESR that is not in the circuit does not act back on its currents.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] when `name` is not a capacitor of the circuit or for an
+    /// invalid `esr`; [`Error::NonFinite`] on overflow.
+    pub fn capacitor(&self, name: &str, esr: f64) -> Result<CapacitorResult> {
+        let c = &self.template.circuit;
+        let w = &self.solution.waveforms;
+        let j = c
+            .elements
+            .iter()
+            .position(|e| e.name == name && matches!(e.kind, ElementKind::Capacitor { .. }))
+            .ok_or_else(|| {
+                Error::InvalidParameter(format!("no capacitor element called \"{name}\""))
+            })?;
+        let i = &w.element_currents[j];
+        let i_rms = SignalStats::of(w, i, self.solution.period).rms;
+        let p_esr = crate::passives::esr_loss(i_rms, esr)?;
+        let v: Vec<f64> = w
+            .element_voltage(c, j)
+            .iter()
+            .zip(i)
+            .map(|(v, i)| v + esr * i)
+            .collect();
+        let v_ripple = SignalStats::of(w, &v, self.solution.period).pp();
+        if !v_ripple.is_finite() {
+            return Err(Error::NonFinite("capacitor voltage ripple (V)".into()));
+        }
+        Ok(CapacitorResult {
+            i_rms,
+            p_esr,
+            v_ripple,
+        })
     }
 
     /// Inductance (H) and current waveform (A) of the inductor element `name`.

@@ -4,6 +4,27 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.6.0] - 2026-12-25
+
+### Added
+
+- Inductor of every topology with a plain filter inductor (module `topology::inductor`,
+  jouleon/jouleon#398): `inductor_waveform` of the buck, boost (CCM and DCM), half bridge,
+  push-pull and full bridge gives the inductance, the current of one period and the excitation
+  for a magnetics design; `InductorWaveform::losses` and `losses_coupled` give core and winding
+  loss. `HalfBridgeOperatingPoint::inductance`.
+- Output capacitor (jouleon/jouleon#399): `output_capacitor_current` of the buck, boost,
+  half bridge, push-pull, full bridge and flyback with the RMS current, the ESR loss and the voltage ripple
+  with ESR (`passives::CapacitorCurrent`, `passives::esr_loss`); `PeriodicResult::capacitor` for
+  a simulated circuit.
+- `losses::LossBalance`: `LossTotal` with the loss of the output capacitor.
+
+### Fixed
+
+- `InductorParams::losses_from_current_waveform` (inductor losses of the simulation modes 2 and
+  3) uses the temperature dependence of the core loss (`steinmetz_t`). Before, only the analytic
+  buck used it.
+
 ## [3.5.0] - 2026-12-24
 
 ### Added

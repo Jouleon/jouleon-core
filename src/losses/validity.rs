@@ -505,9 +505,80 @@ impl LossTotal {
     }
 }
 
+/// [`LossTotal`] with the ESR loss of the output capacitor as a further part: the losses of a
+/// whole converter in W.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LossBalance {
+    /// All semiconductor losses (conduction + switching + recovery) in W.
+    pub p_devices: f64,
+    /// Inductor core loss in W (0 without an inductor).
+    pub p_core: f64,
+    /// Inductor winding loss in W (0 without an inductor).
+    pub p_winding: f64,
+    /// Output capacitor loss ESR·I_rms² in W (0 without an ESR).
+    #[serde(default)]
+    pub p_capacitor: f64,
+    /// Total `p_devices + p_core + p_winding + p_capacitor` in W.
+    pub total: f64,
+    /// Validity warnings of the models (empty when every model was inside its range).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<LossWarning>,
+}
+
+impl LossBalance {
+    /// Adds the output capacitor loss `p_capacitor` in W (finite, ≥ 0) to the semiconductor
+    /// and inductor losses `parts`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParameter`] for a negative or non-finite `p_capacitor`,
+    /// [`Error::NonFinite`] when the sum overflows.
+    pub fn new(parts: LossTotal, p_capacitor: f64) -> Result<Self> {
+        if !(p_capacitor.is_finite() && p_capacitor >= 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "loss balance: p_capacitor (W) = {p_capacitor} must be finite and ≥ 0"
+            )));
+        }
+        let total = parts.total + p_capacitor;
+        if !total.is_finite() {
+            return Err(Error::NonFinite("total loss (W)".into()));
+        }
+        Ok(Self {
+            p_devices: parts.p_devices,
+            p_core: parts.p_core,
+            p_winding: parts.p_winding,
+            p_capacitor,
+            total,
+            warnings: parts.warnings,
+        })
+    }
+
+    /// Total inductor loss `p_core + p_winding` in W.
+    pub fn p_inductor(&self) -> f64 {
+        self.p_core + self.p_winding
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loss_balance_adds_the_capacitor() {
+        let inductor = InductorLosses {
+            p_core: 2.0,
+            p_winding: 3.0,
+            p_winding_extrapolated: 0.0,
+            winding_extrapolated: false,
+        };
+        let parts = LossTotal::new(10.0, Some(&inductor), Vec::new()).unwrap();
+        let b = LossBalance::new(parts.clone(), 1.5).unwrap();
+        assert_eq!((b.p_devices, b.p_inductor()), (10.0, 5.0));
+        assert_eq!((b.p_capacitor, b.total), (1.5, 16.5));
+        for p in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(LossBalance::new(parts.clone(), p).is_err());
+        }
+    }
 
     #[test]
     fn saturation_warning_is_strict_and_checks_inputs() {

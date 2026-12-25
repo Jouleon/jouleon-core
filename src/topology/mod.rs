@@ -5,7 +5,7 @@
 //! layout.
 //! New topologies are added as sibling files and re-exported the same way. [`filter`] adds the
 //! output capacitance, output inductance and flyback magnetizing inductance from ripple targets
-//! to the operating points.
+//! to the operating points, [`inductor`] the inductor current that gives the inductor losses.
 //!
 //! All topologies of v2.3.0 are implemented ([`boost`]: V23-CORE-02, [`dab`] with single
 //! phase shift: V23-CORE-03, [`full_bridge`]: V23-CORE-04, [`flyback`] and [`push_pull`]:
@@ -27,6 +27,7 @@ pub mod filter;
 pub mod flyback;
 pub mod full_bridge;
 pub mod half_bridge;
+pub mod inductor;
 pub mod push_pull;
 pub mod resonant;
 
@@ -58,6 +59,7 @@ pub use half_bridge::{
     HalfBridgeLosses, HalfBridgeOperatingPoint, HalfBridgeSharedHeatsinkResult, HalfBridgeSwitch,
     HalfBridgeThermalResult,
 };
+pub use inductor::InductorWaveform;
 pub use push_pull::{push_pull_losses, PushPullLosses, PushPullOperatingPoint, PushPullWaveforms};
 pub use resonant::zvs_transition;
 pub use resonant::{
