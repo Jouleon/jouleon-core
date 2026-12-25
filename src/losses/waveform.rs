@@ -12,6 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::igbt::check_finite;
+use super::magnetics::steinmetz_t_factor;
 use super::validity::{dc_bias_warnings, LossWarning, SteinmetzFitRange};
 use super::{CurrentSpectrum, InductorLosses, InductorParams};
 use crate::{Error, Result};
@@ -213,7 +214,8 @@ impl InductorParams {
     ///   is `I_rms²·R_dc(T)` exactly for every N.
     /// - Core: iGSE ([`super::SteinmetzParams::p_v_piecewise_linear`], Venkatachalam 2002,
     ///   eq. (13)) of `B(t) = L·i(t)/(N·A_e)` (linear inductor, λ = L·i = N·A_e·B) on the
-    ///   corner points of the current, times V_e. DC bias is not modelled. The inductor
+    ///   corner points of the current, times V_e and the temperature factor c_T(t_winding) of
+    ///   [`Self::steinmetz_t`] (1 without it). DC bias is not modelled. The inductor
     ///   current is continuous, so the core loss assumes no jumps: at a repeated time point
     ///   only the right limit is used (a jump, or an end value ≠ start value, is closed by a
     ///   linear segment instead of the infinite dB/dt the iGSE would give it).
@@ -250,8 +252,8 @@ impl InductorParams {
 
     /// [`Self::losses_from_current_waveform`] with the winding temperature from one thermal
     /// resistance `r_th` in K/W (finite, ≥ 0) to a reference node at `t_ref` in °C:
-    /// `T_L = T_ref + R_th·(P_core + P_winding(T_L))` (lumped inductor, core loss independent
-    /// of temperature), solved by [`crate::coupling::solve_junction_temperature`] (tolerance
+    /// `T_L = T_ref + R_th·(P_core·c_T(T_L) + P_winding(T_L))` (lumped inductor, c_T = 1 without
+    /// [`Self::steinmetz_t`]), solved by [`crate::coupling::solve_junction_temperature`] (tolerance
     /// 1e-6 K, at most 500 iterations), like
     /// [`crate::topology::BuckOperatingPoint::inductor_losses_coupled`]. The fit range is
     /// checked at the final winding temperature.
@@ -338,9 +340,19 @@ impl InductorParams {
     }
 }
 
+/// `p` in W if finite, else [`Error::NonFinite`].
+fn finite_loss(p: f64) -> Result<f64> {
+    if p.is_finite() {
+        Ok(p)
+    } else {
+        Err(Error::NonFinite("core loss (W)".into()))
+    }
+}
+
 /// Temperature-independent part of a waveform loss evaluation.
 struct PreparedWaveform {
     spectrum: CurrentSpectrum,
+    /// Core loss in W without the temperature factor c_T.
     p_core: f64,
     b_peak: f64,
     /// max|B(t)| over the corners in T.
@@ -362,6 +374,7 @@ impl PreparedWaveform {
         fit: Option<&SteinmetzFitRange>,
     ) -> Result<InductorWaveformLosses> {
         let w = p.winding.loss(&self.spectrum, t_winding)?;
+        let c_t = steinmetz_t_factor(p.steinmetz_t.as_ref(), t_winding)?;
         let f_0 = self.spectrum.f_0;
         let mut warnings = match fit {
             Some(r) => {
@@ -372,7 +385,7 @@ impl PreparedWaveform {
         warnings.extend(self.dc_bias.iter().copied());
         Ok(InductorWaveformLosses {
             losses: InductorLosses {
-                p_core: self.p_core,
+                p_core: finite_loss(self.p_core * c_t)?,
                 p_winding: w.p,
                 p_winding_extrapolated: w.p_extrapolated,
                 winding_extrapolated: w.extrapolated,
