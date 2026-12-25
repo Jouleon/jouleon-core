@@ -216,7 +216,10 @@ impl BoostOperatingPoint {
                 "the inductance is undefined without ripple (i_ripple = 0)".into(),
             ));
         }
-        Ok(self.v_in * self.duty() / (self.i_ripple * self.f_sw))
+        crate::passives::finite(
+            "boost inductance (H)",
+            self.v_in * self.duty() / (self.i_ripple * self.f_sw),
+        )
     }
 
     /// Peak-to-peak inductor ripple in A of the CCM from the inductance `l` in H (finite and

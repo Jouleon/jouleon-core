@@ -90,6 +90,8 @@ impl BuckOperatingPoint {
     /// Current of the output capacitor over one period of its ripple (ΔI/√12 RMS)
     /// ([`CapacitorCurrent`]: RMS value, ESR loss, voltage ripple with ESR; module
     /// documentation of `topology::filter`).
+    /// Forced continuous conduction (synchronous rectifier); for a diode buck with
+    /// ΔI/2 > I_out see [`Self::model_warnings`].
     ///
     /// # Errors
     ///

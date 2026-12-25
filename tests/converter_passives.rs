@@ -441,6 +441,18 @@ fn boost_capacitor_by_hand() {
 }
 
 #[test]
+fn inductance_overflow_is_an_error() {
+    let op = BoostOperatingPoint {
+        v_in: 1e200,
+        v_out: 2e200,
+        i_ripple: 1e-200,
+        ..boost()
+    };
+    assert!(op.inductance().is_err());
+    assert!(op.inductor_waveform(true).is_err());
+}
+
+#[test]
 fn other_output_capacitors() {
     // Push-pull and full bridge without leakage: ΔI/√12.
     let want = 4.0 / 12f64.sqrt();
@@ -457,6 +469,26 @@ fn other_output_capacitors() {
         let c = op.output_capacitor_current().unwrap();
         assert_close(c.i_rms().unwrap(), want, 1e-9, 0.0);
     }
+    // Flyback in DCM by hand: I_pk = √(2·V_out·I_out·T/L_m), rectifier for D₂ = L_m·I_pk·f/(n·V_out)
+    // with the peak n·I_pk, so I_C² = (n·I_pk)²·D₂/3 − I_out².
+    let op = flyback(0.3);
+    let i_pk = (2.0 * op.v_out * op.i_out / (op.l_m * op.f_sw)).sqrt();
+    let d_2 = op.l_m * i_pk * op.f_sw / (op.n * op.v_out);
+    let want = ((op.n * i_pk).powi(2) * d_2 / 3.0 - op.i_out * op.i_out).sqrt();
+    let c = op.output_capacitor_current().unwrap();
+    assert_close(c.i_rms().unwrap(), want, 1e-9, 0.0);
+    // Diode boost in DCM, 12 V to 24 V, 0.25 A, 4 A CCM ripple: the energy balance
+    // L·I_pk²·f/2 = P_out·(1 − V_in/V_out) gives I_pk = 2 A and D₂ = 0.25, so
+    // I_C² = 2²·0.25/3 − 0.25² = 0.270 833 A², I_C = 0.520 416 5 A.
+    let dcm = BoostOperatingPoint {
+        v_in: 12.0,
+        v_out: 24.0,
+        i_out: 0.25,
+        i_ripple: 4.0,
+        ..boost()
+    };
+    let c = dcm.output_capacitor_current(false).unwrap();
+    assert_close(c.i_rms().unwrap(), 0.520_416_5, 1e-6, 0.0);
     // No ripple, no capacitor current, no loss.
     let flat = BuckOperatingPoint {
         v_in: 48.0,
@@ -600,7 +632,7 @@ fn simulated_buck_and_boost_match_the_analytic_passives() {
 
 /// Inductor losses, RMS current, ESR loss and ripple of `r` against the analytic waveforms.
 /// Tolerance 1 %: the simulated output ripple and the device drops change the currents by a
-/// few parts in 1000.
+/// few parts in 1000. The ESR loss goes with the square of the RMS current: twice as much.
 fn check(
     r: &PeriodicResult,
     names: (&str, &str),

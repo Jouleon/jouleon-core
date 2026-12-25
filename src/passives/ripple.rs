@@ -3,8 +3,9 @@
 //!
 //! The capacitor carries the AC part of the current that charges it, i_C = i − ⟨i⟩ (the load
 //! takes the mean). Its voltage swing is ΔV = ΔQ/C with the peak-to-peak charge
-//! ΔQ = max Q − min Q of Q(t) = ∫₀^t i_C dτ (ideal capacitor, no ESR or ESL; Erickson &
-//! Maksimović, *Fundamentals of Power Electronics*, 3rd ed., ch. 2, capacitor voltage ripple).
+//! ΔQ = max Q − min Q of Q(t) = ∫₀^t i_C dτ (Erickson & Maksimović, *Fundamentals of Power
+//! Electronics*, 3rd ed., ch. 2, capacitor voltage ripple). [`CapacitorCurrent`] adds a constant
+//! series resistance (ESR); the series inductance (ESL) is neglected.
 //! For a linear segment Q is a parabola: its extremum lies at the zero crossing of i_C inside
 //! the segment, so the extrema are found exactly.
 
@@ -87,7 +88,8 @@ impl CapacitorCurrent {
     /// with `esr` in Ω (finite, ≥ 0): the range of `v(t) = ESR·i_C(t) + (1/C)·∫i_C dt`. Exact
     /// for the piecewise-linear current: on a segment of length Δt from a to b, v is a
     /// parabola with its vertex at the fraction `s = −a/(b − a) − ESR·C/Δt`, and the corners
-    /// (both sides of a jump) are the other candidates. For `esr = 0` it is ΔQ/C.
+    /// (both sides of a jump) are the other candidates. For `esr = 0` it is ΔQ/C. The series
+    /// inductance (ESL) is neglected.
     ///
     /// # Errors
     ///

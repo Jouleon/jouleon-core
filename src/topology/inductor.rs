@@ -142,7 +142,9 @@ fn need_ripple(delta_i: f64) -> Result<f64> {
 
 impl BuckOperatingPoint {
     /// Output inductor: triangle I_out ± ΔI/2 (module documentation of `topology::inductor`).
-    /// Its losses equal those of [`Self::inductor_losses`].
+    /// Its losses equal those of [`Self::inductor_losses`]. Forced continuous conduction
+    /// (synchronous rectifier): for a diode buck with ΔI/2 > I_out the triangle does not hold,
+    /// see [`Self::model_warnings`].
     ///
     /// # Errors
     ///
@@ -274,8 +276,9 @@ impl FullBridgeOperatingPoint {
     /// Output inductor over one half period at 2·f_sw: I_0 → I_v (commutation), I_v → I_p
     /// (power transfer), I_p → I_0 (freewheeling), see [`super::full_bridge`]. The losses use
     /// these three segments. The `excitation` for a magnetics design joins the two falling
-    /// segments to one ramp, which is exact without leakage; with leakage their slopes
-    /// V_out/L_o and V_out/(L_o + L_lk/n²) differ slightly.
+    /// segments to one ramp, which is exact without leakage; with leakage the two
+    /// slopes V_out/L_o and V_out/(L_o + L_lk/n²) differ, and a design from the joined ramp is
+    /// off by about 1 % in the losses and 2 % in the peak flux density.
     ///
     /// # Errors
     ///
