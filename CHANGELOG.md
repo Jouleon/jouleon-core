@@ -4,6 +4,16 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.6.1] - 2026-12-25
+
+### Fixed
+
+- Phase-shifted full bridge with a large leakage inductance: valid operating points were refused
+  with "the duty-cycle loss leaves no operating point". The intervals now come from a closed form
+  instead of a search, which covers every point up to D = 1. The limit is
+  `n·V_out/V_in + 4·L_lk·f_sw·(I_out + ΔI/2)/(n·V_in) ≤ 1`, and the error message names it. A valley
+  current below zero is reported as DCM. Results of points that worked before are unchanged.
+
 ## [3.6.0] - 2026-12-25
 
 ### Added

@@ -49,14 +49,33 @@
 //!    `D = (t_c + t_p)/T_h`, the duty-cycle loss `ΔD = t_c/T_h`.
 //!
 //!    The unknowns I_v, t_c and L_o follow from t_c + t_p + t_f = T_h (periodicity) and the
-//!    mean of the three linear segments of i_L being I_out. For a trial L_o the commutation
-//!    gives t_c = k·I_v and I_0 = (1 + k·m_f)·I_v with k = 2·L_lk/(n·V_in − L_lk·m_f), so
-//!    the mean condition is a quadratic in I_v (its smaller root, which tends to
-//!    I_out − ΔI/2 for L_lk → 0); the remaining residual t_c + t_p + t_f − T_h grows with
-//!    L_o (t_p and t_f are proportional to L′) and is solved by a bracketed regula falsi
-//!    (Illinois) from the first-order L_o = V_out·(1 − n·V_out/V_in)·T_h/ΔI to the floating
-//!    point limit. Without leakage (L_lk = 0) the solution is the buck triangle in closed
-//!    form: `D = D_eff = n·V_out/V_in`, `I_v,p = I_out ∓ ΔI/2`,
+//!    mean of the three linear segments of i_L being I_out. With d = n·V_out/V_in,
+//!    λ = L_lk/(n²·V_out) (s/A) and the share s = (I_0 − I_v)/ΔI of the ripple that falls
+//!    during the commutation, periodicity gives every interval in s,
+//!
+//!    `w = (1 − d)·(T_h + λ·s·ΔI)`,  `t_c = s·(w − λ·ΔI)`,  `t_p = d·(T_h + λ·s·ΔI)`,
+//!    `t_f = (1 − s)·w`,  `L_o = V_out·(w − λ·ΔI)/ΔI`,
+//!
+//!    step 1 gives `I_v = s·(n·V_in·(w − λ·ΔI)/L_lk − ΔI)/2`, and the mean becomes a quadratic
+//!    in s, `A·s² + B·s = I_out − ΔI/2` with
+//!
+//!    `A = ΔI·(1 − d)/(2·d) − λ·ΔI²/(2·T_h)`,
+//!    `B = n·V_in·(1 − d)·T_h/(2·L_lk) − ΔI/(2·d) − ΔI/2 + λ·ΔI²/(2·T_h)`.
+//!
+//!    Where I_v ≥ 0 the left side M(s) grows with s: with x = λ·ΔI/T_h, I_v ≥ 0 at s > 0 means
+//!    `(1 − d)/x ≥ 1 + d − (1 − d)·s`, hence `(2·d/ΔI)·dM/ds ≥ (1 − d)·s + d·x·(1 − 2·s)`. That is
+//!    positive for s ≤ ½, and for s > ½ with the largest allowed x it has the sign of
+//!    `(1 − d)·s·(1 − s) + d > 0`. So the root with I_v ≥ 0 is the only one, and it is the root
+//!    where M grows. It ends at s = 1: no freewheeling, D = 1 and I_0 = I_p. So the operating
+//!    point is reachable exactly for
+//!
+//!    `d + 4·L_lk·f_sw·(I_out + ΔI/2)/(n·V_in) ≤ 1`  and  I_v ≥ 0 (CCM),
+//!
+//!    the first being the textbook duty-cycle loss taken at I_out + ΔI/2. The mean also gives `I_v
+//!    = I_out − ΔI/2 − λ·ΔI²·s·(1 − s)/(2·T_h)`: with leakage the valley reaches 0 A below ΔI =
+//!    2·I_out, clearly below it for a large λ·ΔI/T_h. At ΔI = 2·I_out itself s = 0 (no
+//!    commutation) is a solution. Without leakage (L_lk = 0) the solution is the buck triangle: `D
+//!    = D_eff = n·V_out/V_in`, `I_v,p = I_out ∓ ΔI/2`,
 //!    `L_o = V_out·(1 − D_eff)·T_h/ΔI`; without ripple (ΔI = 0, L_o infinite) the
 //!    commutation gives the textbook duty-cycle loss `ΔD = 4·L_lk·f_sw·I_out/(n·V_in)`
 //!    exactly (Sabate et al. 1990). The exact solution conserves the energy of the lossless
@@ -348,165 +367,80 @@ struct Intervals {
     t_p: f64,
     /// Effective duty t_p/T_h (dimensionless).
     d_eff: f64,
-    /// Freewheeling time t_f in s (< 0: the operating point is not reachable).
+    /// Freewheeling time t_f in s (0 at the limit D = 1, up to rounding).
     t_f: f64,
     /// Output-inductor current I_0 at the lagging-leg transition in A.
     i_0: f64,
 }
 
-/// Iteration limit of the bracket search and of the root finder of
-/// [`FullBridgeOperatingPoint::waveforms`] (module docs, step 3).
-const MAX_ITERATIONS: usize = 200;
-
 impl FullBridgeOperatingPoint {
-    /// The intervals for a trial output inductance `l_o` (H): the commutation, the
-    /// power-transfer and the freewheeling interval with the valley current that makes the
-    /// mean of the piecewise-linear inductor current I_out (module docs, step 3). `None` if
-    /// the trial has no such waveform (n·V_in ≤ L_lk·V_out/L_o, or no real valley current).
-    fn trial_intervals(&self, t_h: f64, l_o: f64) -> Option<Intervals> {
-        let (n, v_in, v_out, d_i) = (self.n, self.v_in, self.v_out, self.i_ripple);
-        let a = v_out / l_o;
-        let l_eff = l_o + self.l_lk / (n * n);
-        let den = n * v_in - self.l_lk * a;
-        if den.is_nan() || den <= 0.0 {
-            return None;
-        }
-        // t_c = k·I_v, I_0 = (1 + a·k)·I_v, t_f = c_0 − c_1·I_v.
-        let k = 2.0 * self.l_lk / den;
-        let t_p = d_i * l_eff / (v_in / n - v_out);
-        let c_0 = d_i * l_eff / v_out;
-        let c_1 = a * k * l_eff / v_out;
-        // Mean over the three segments equal to I_out: q_2·I_v² + q_1·I_v + q_0 = 0.
-        let g = 2.0 + a * k;
-        let q_2 = (k - c_1) * g;
-        let q_1 = 2.0 * t_p + 2.0 * c_0 - 2.0 * self.i_out * (k - c_1);
-        let q_0 = (t_p + c_0) * (d_i - 2.0 * self.i_out);
-        let disc = q_1 * q_1 - 4.0 * q_2 * q_0;
-        if disc.is_nan() || disc < 0.0 {
-            return None;
-        }
-        // The smaller root (the one that tends to I_out − ΔI/2 for L_lk → 0), in the form
-        // without cancellation.
-        let i_v = -2.0 * q_0 / (q_1 + disc.sqrt());
-        let t_c = k * i_v;
-        let t_f = c_0 - c_1 * i_v;
-        let iv = Intervals {
-            l_out: Some(l_o),
-            i_v,
-            t_c,
-            t_p,
-            d_eff: t_p / t_h,
-            t_f,
-            i_0: (1.0 + a * k) * i_v,
-        };
-        [i_v, t_c, t_p, t_f, iv.i_0]
-            .iter()
-            .all(|x| x.is_finite())
-            .then_some(iv)
-    }
-
-    /// Residual t_c + t_p + t_f − T_h in s of [`Self::trial_intervals`].
-    fn interval_residual(&self, t_h: f64, l_o: f64) -> Option<(f64, Intervals)> {
-        self.trial_intervals(t_h, l_o)
-            .map(|iv| (iv.t_c + iv.t_p + iv.t_f - t_h, iv))
-    }
-
-    /// Exact intervals for L_lk > 0 and ΔI > 0 (module docs, step 3): the root in L_o of
-    /// [`Self::interval_residual`], bracketed from the first-order L_o = V_out·(1 −
-    /// n·V_out/V_in)·T_h/ΔI and refined by regula falsi (Illinois variant) to the floating
-    /// point limit.
+    /// Exact intervals for L_lk > 0 and ΔI > 0 in closed form (module docs, step 3).
     fn exact_intervals(&self, t_h: f64) -> Result<Intervals> {
-        let unreachable = || {
-            Error::InvalidParameter(format!(
-                "full-bridge: the duty-cycle loss leaves no operating point with D ≤ 1 for \
-                 L_lk = {} H, ΔI = {} A (reduce L_lk or n·V_out/V_in)",
-                self.l_lk, self.i_ripple
-            ))
+        let bad = |m: String| Err(Error::InvalidParameter(format!("full-bridge: {m}")));
+        let (n, v_in, v_out, d_i) = (self.n, self.v_in, self.v_out, self.i_ripple);
+        let d = n * v_out / v_in;
+        let lambda = self.l_lk / (n * n * v_out);
+        // Reachable up to s = 1. The tolerance keeps the limit itself, D = 1, inside.
+        let demand = d + 2.0 * self.l_lk * (self.i_out + 0.5 * d_i) / (n * v_in * t_h);
+        if demand.is_nan() || demand > 1.0 + 8.0 * f64::EPSILON {
+            return bad(format!(
+                "the duty-cycle loss leaves no operating point with D ≤ 1: n·V_out/V_in + \
+                 4·L_lk·f_sw·(I_out + ΔI/2)/(n·V_in) = {demand} (reduce L_lk, f_sw or \
+                 n·V_out/V_in)"
+            ));
+        }
+        let half_drop = lambda * d_i * d_i / (2.0 * t_h);
+        let a = d_i * (1.0 - d) / (2.0 * d) - half_drop;
+        let b = n * v_in * (1.0 - d) * t_h / (2.0 * self.l_lk) - d_i / (2.0 * d) - 0.5 * d_i
+            + half_drop;
+        let c = self.i_out - 0.5 * d_i;
+        // The root where the mean grows with s, in the form without cancellation; divided by B
+        // so that a tiny L_lk (huge B) does not overflow.
+        let s = if b > 0.0 {
+            let r = c / b;
+            2.0 * r / (1.0 + (1.0 + 4.0 * (a / b) * r).sqrt())
+        } else {
+            ((b * b + 4.0 * a * c).sqrt() - b) / (2.0 * a)
         };
-        let d_eff = self.n * self.v_out / self.v_in;
-        let mut l = self.v_out * (1.0 - d_eff) * t_h / self.i_ripple;
-        // A valid start (the trial may have no waveform at the first-order L_o).
-        let mut start = None;
-        for _ in 0..MAX_ITERATIONS {
-            if let Some(r) = self.interval_residual(t_h, l) {
-                start = Some((l, r.0));
-                break;
-            }
-            l *= 2.0;
+        if !s.is_finite() {
+            return bad("the intervals are not finite".into());
         }
-        let (l, f) = start.ok_or_else(unreachable)?;
-        // Bracket [lo, hi] with residual(lo) < 0 < residual(hi). The residual grows with L_o
-        // (t_p and t_f are proportional to L_o + L_lk/n²); towards the lower limit
-        // L_lk·V_out/(n·V_in) the commutation takes over and the trial loses its waveform.
-        let (mut lo, mut f_lo, mut hi, mut f_hi) = (l, f, l, f);
-        let l_min = self.l_lk * self.v_out / (self.n * self.v_in);
-        let mut k = 0;
-        while f_lo >= 0.0 && f_hi > 0.0 {
-            k += 1;
-            if k > MAX_ITERATIONS {
-                return Err(unreachable());
-            }
-            let x = l_min + 0.5 * (lo - l_min);
-            let (fx, _) = self.interval_residual(t_h, x).ok_or_else(unreachable)?;
-            (hi, f_hi) = (lo, f_lo);
-            (lo, f_lo) = (x, fx);
+        let s = s.min(1.0);
+        let w = (1.0 - d) * (t_h + lambda * s * d_i);
+        // ΔI·L_o/V_out: the time in which V_out alone takes the ripple down.
+        let t_o = w - lambda * d_i;
+        // From the mean of the current (step 1 gives the same value, but 0·∞ for L_lk → 0).
+        let i_v = c - half_drop * s * (1.0 - s);
+        let iv = Intervals {
+            l_out: Some(v_out * t_o / d_i),
+            i_v,
+            t_c: s * t_o,
+            t_p: d * (t_h + lambda * s * d_i),
+            d_eff: d * (t_h + lambda * s * d_i) / t_h,
+            t_f: (1.0 - s) * w,
+            i_0: i_v + s * d_i,
+        };
+        if [iv.t_c, iv.t_p, iv.t_f, i_v, v_out * t_o / d_i]
+            .iter()
+            .any(|x| !x.is_finite())
+        {
+            return bad("the intervals are not finite".into());
         }
-        while f_hi < 0.0 {
-            k += 1;
-            if k > MAX_ITERATIONS {
-                return Err(unreachable());
-            }
-            let x = 2.0 * hi;
-            let (fx, _) = self.interval_residual(t_h, x).ok_or_else(unreachable)?;
-            (lo, f_lo) = (hi, f_hi);
-            (hi, f_hi) = (x, fx);
+        if t_o <= 0.0 || i_v < 0.0 {
+            return bad(format!(
+                "the output inductor is in DCM (no valley current ≥ 0 A for I_out = {} A, ΔI = \
+                 {d_i} A and L_lk = {} H); only CCM is modelled",
+                self.i_out, self.l_lk
+            ));
         }
-        // Regula falsi with the Illinois modification (Dowell & Jarratt, BIT 11, 1971).
-        let mut side = 0i8;
-        let mut best = None;
-        for _ in 0..MAX_ITERATIONS {
-            if f_lo == 0.0 || f_hi == 0.0 {
-                best = Some(if f_lo == 0.0 { lo } else { hi });
-                break;
-            }
-            let mut x = (lo * f_hi - hi * f_lo) / (f_hi - f_lo);
-            if !(x > lo && x < hi) {
-                x = 0.5 * (lo + hi);
-            }
-            let Some((fx, _)) = self.interval_residual(t_h, x) else {
-                return Err(unreachable());
-            };
-            if fx.abs() <= 4.0 * f64::EPSILON * t_h || hi - lo <= 4.0 * f64::EPSILON * hi {
-                best = Some(x);
-                break;
-            }
-            if (fx < 0.0) == (f_lo < 0.0) {
-                (lo, f_lo) = (x, fx);
-                if side == -1 {
-                    f_hi *= 0.5;
-                }
-                side = -1;
-            } else {
-                (hi, f_hi) = (x, fx);
-                if side == 1 {
-                    f_lo *= 0.5;
-                }
-                side = 1;
-            }
-        }
-        let best = best.ok_or(Error::NoConvergence {
-            iterations: MAX_ITERATIONS,
-        })?;
-        let (_, iv) = self.interval_residual(t_h, best).ok_or_else(unreachable)?;
         Ok(iv)
     }
 
     /// Checks the operating point: all fields finite; `v_in`, `v_out`, `n`, `f_sw` > 0;
     /// `i_out`, `l_lk`, `i_ripple`, `c_oss` ≥ 0; n·V_out/V_in < 1; output inductor in
-    /// CCM (ΔI ≤ 2·I_out); an interval solution (module docs, step 3) with
-    /// `n·V_in > L_lk·V_out/L_o` (the primary current rises faster than the reflected
-    /// inductor current falls) and D = D_eff + ΔD ≤ 1 (the duty-cycle loss leaves
-    /// the operating point reachable). Returns [`Error::InvalidParameter`] otherwise.
+    /// CCM (valley current ≥ 0; ΔI ≤ 2·I_out is necessary) and D = D_eff + ΔD ≤ 1 (the
+    /// duty-cycle loss leaves the operating point reachable; module docs, step 3). Returns
+    /// [`Error::InvalidParameter`] otherwise.
     pub fn validate(&self) -> Result<()> {
         self.waveforms().map(drop)
     }
@@ -538,8 +472,7 @@ impl FullBridgeOperatingPoint {
     /// # Errors
     ///
     /// [`Error::InvalidParameter`] for an operating point that [`Self::validate`] rejects or
-    /// a non-finite result; [`Error::NoConvergence`] if the interval root finder stops
-    /// without reaching its tolerance (not observed).
+    /// a non-finite result.
     pub fn waveforms(&self) -> Result<FullBridgeWaveforms> {
         self.check_fields()?;
         let bad = |m: String| Err(Error::InvalidParameter(format!("full-bridge: {m}")));
@@ -567,6 +500,15 @@ impl FullBridgeOperatingPoint {
             // L_lk = 0 or ΔI = 0: the intervals in closed form (module docs, step 3).
             let m_f = self.i_ripple / ((1.0 - d_eff) * t_h);
             let t_c = 2.0 * self.l_lk * i_v / (n * self.v_in);
+            // The exact intervals have their own limit. Rounding at D = 1 is not a violation.
+            let duty_loss = t_c / t_h;
+            let duty = d_eff + duty_loss;
+            if duty > 1.0 + 8.0 * f64::EPSILON {
+                return bad(format!(
+                    "the duty-cycle loss ΔD = {duty_loss} makes D = D_eff + ΔD = {duty} > 1: the \
+                     operating point is not reachable (reduce L_lk or n·V_out/V_in)"
+                ));
+            }
             Intervals {
                 l_out: (self.i_ripple > 0.0)
                     .then_some(self.v_out * (1.0 - d_eff) * t_h / self.i_ripple),
@@ -588,13 +530,8 @@ impl FullBridgeOperatingPoint {
             ..
         } = iv;
         let duty_loss = t_c / t_h;
-        let duty = d_eff + duty_loss;
-        if iv.t_f < 0.0 || duty > 1.0 {
-            return bad(format!(
-                "the duty-cycle loss ΔD = {duty_loss} makes D = D_eff + ΔD = {duty} > 1: the \
-                 operating point is not reachable (reduce L_lk or n·V_out/V_in)"
-            ));
-        }
+        // Rounding at the limit D = 1.
+        let duty = (d_eff + duty_loss).min(1.0);
         let i_p = i_v + self.i_ripple;
         let t_f = iv.t_f.max(0.0);
         // Primary current segments of the positive half period (A).
@@ -923,8 +860,8 @@ mod tests {
     /// to 1e-15, confirmed by a brute-force simulation of the ideal circuit), as listed in
     /// `tests/reference/topology/full-bridge-psfb-duty-loss` (case.json, README): valley
     /// 17.999 562 7 A, peak 21.999 562 7 A, I_0 = n·4.543 799 7 A, D = 0.502 719, D_eff =
-    /// 0.480 110, ΔD = 0.022 609, L_o = 30.8946 µH. Both are root finders on the same
-    /// equations (different algorithms), so they agree to far below the case's 1e-6.
+    /// 0.480 110, ΔD = 0.022 609, L_o = 30.8946 µH. The code solves the same
+    /// equations in closed form, so they agree to far below the case's 1e-6.
     #[test]
     fn default_point_matches_the_interval_oracle() {
         let o = op();
@@ -987,6 +924,186 @@ mod tests {
         assert!(rel(w.l_out.unwrap(), 8.352_509_506_453_232e-6) < 1e-9);
     }
 
+    /// Duty-cycle losses of 29 %, 23 % and 47 %. Expected: `solve()` of the oracle
+    /// `tests/oracle/v23_full_bridge.py`; its brute-force circuit simulation reproduces I_out and
+    /// ΔI to 2e-11. The search used up to version 3.6.0 refused the last point.
+    #[test]
+    fn very_large_duty_loss_matches_the_interval_oracle() {
+        let points = [
+            (
+                FullBridgeOperatingPoint {
+                    v_in: 400.0,
+                    v_out: 48.0,
+                    i_out: 20.0,
+                    n: 4.0,
+                    l_lk: 60e-6,
+                    i_ripple: 4.0,
+                    f_sw: 100e3,
+                    c_oss: 0.0,
+                },
+                [
+                    20.381656111519384,
+                    17.97007343980978,
+                    21.97007343980978,
+                    1.4381898581748436e-06,
+                    0.7857248416727907,
+                    0.2876379716349687,
+                    2.862564655245843e-05,
+                ],
+            ),
+            (
+                FullBridgeOperatingPoint {
+                    v_in: 800.0,
+                    v_out: 400.0,
+                    i_out: 25.0,
+                    n: 1.2,
+                    l_lk: 30e-6,
+                    i_ripple: 10.0,
+                    f_sw: 80e3,
+                    c_oss: 0.0,
+                },
+                [
+                    26.786013398866345,
+                    19.910489950850245,
+                    29.91048995085025,
+                    1.4592657296786435e-06,
+                    0.8678601339886635,
+                    0.23348251674858295,
+                    8.489626954001342e-05,
+                ],
+            ),
+            (
+                FullBridgeOperatingPoint {
+                    v_in: 400.0,
+                    v_out: 20.0,
+                    i_out: 20.0,
+                    n: 4.0,
+                    l_lk: 100e-6,
+                    i_ripple: 20.0,
+                    f_sw: 100e3,
+                    c_oss: 0.0,
+                },
+                [
+                    28.326459508355953,
+                    9.377577684366514,
+                    29.377577684366518,
+                    2.356502324545154e-06,
+                    0.9081614877088987,
+                    0.47130046490903077,
+                    2.487220455997359e-06,
+                ],
+            ),
+        ];
+        for (o, [i_0, i_v, i_p, t_c, duty, duty_loss, l_o]) in points {
+            let w = o.waveforms().unwrap();
+            assert!(rel(w.i_commutation, i_0) < 1e-9, "{w:?}");
+            assert!(rel(w.i_valley, i_v) < 1e-9);
+            assert!(rel(w.i_peak, i_p) < 1e-9);
+            assert!(rel(w.t_commutation, t_c) < 1e-9);
+            assert!(rel(w.duty, duty) < 1e-9);
+            assert!(rel(w.duty_loss, duty_loss) < 1e-9);
+            assert!(rel(w.l_out.unwrap(), l_o) < 1e-9);
+        }
+    }
+
+    /// The interval equations of the module documentation, steps 1 to 3, over the whole range of
+    /// the duty-cycle loss up to its limit, with d = n·V_out/V_in, the ripple and the turns ratio
+    /// varied. Written out here from the slopes, not from the closed form. Tolerance: only
+    /// rounding, 1e-11, and more in proportion to 1/d below d = 0.1 (L_o and t_p are small
+    /// differences there).
+    #[test]
+    fn intervals_hold_up_to_the_limit_of_the_duty_loss() {
+        for d in [0.001, 0.01, 0.1, 0.48, 0.8, 0.95] {
+            for ripple in [0.01, 0.2, 1.0] {
+                for n in [0.4, 4.0] {
+                    for share in [0.01, 0.3, 0.6, 0.9, 0.999, 1.0] {
+                        let (v_in, i_out, f_sw) = (400.0, 20.0, 100e3);
+                        let (d_i, t_h, v_out) = (ripple * i_out, 0.5 / f_sw, d * v_in / n);
+                        // Limit: a commutation from −I_p/n to I_p/n and t_p fill T_h (D = 1).
+                        let l_max = n * v_in * (1.0 - d) * t_h / (2.0 * (i_out + 0.5 * d_i));
+                        let o = FullBridgeOperatingPoint {
+                            v_in,
+                            v_out,
+                            i_out,
+                            n,
+                            l_lk: share * l_max,
+                            i_ripple: d_i,
+                            f_sw,
+                            c_oss: 0.0,
+                        };
+                        let w = o.waveforms().unwrap_or_else(|e| panic!("{o:?}: {e}"));
+                        let (i_0, i_v, i_p) = (w.i_commutation, w.i_valley, w.i_peak);
+                        let l_o = w.l_out.unwrap();
+                        let l_eff = l_o + o.l_lk / (n * n);
+                        let t_c = w.t_commutation;
+                        let t_p = w.duty_eff * t_h;
+                        let t_f = t_h - t_c - t_p;
+                        let near = |a: f64, b: f64, scale: f64, what: &str| {
+                            assert!(
+                                (a - b).abs() < 1e-12 / d.min(0.1) * scale,
+                                "{what} {a} {b}: {o:?}"
+                            );
+                        };
+                        near(i_p - i_v, d_i, i_p, "ripple");
+                        near(
+                            (i_0 + i_v) / n,
+                            v_in * t_c / o.l_lk,
+                            i_p / n,
+                            "primary slope",
+                        );
+                        near(i_0 - i_v, v_out / l_o * t_c, i_p, "commutation");
+                        near(i_p - i_v, (v_in / n - v_out) / l_eff * t_p, i_p, "transfer");
+                        near(i_p - i_0, v_out / l_eff * t_f, i_p, "freewheeling");
+                        let q = t_c * (i_0 + i_v) + t_p * (i_v + i_p) + t_f * (i_p + i_0);
+                        near(q / (2.0 * t_h), i_out, i_out, "mean");
+                        near(v_in * w.i_in_avg, v_out * i_out, v_out * i_out, "energy");
+                        if share == 1.0 {
+                            near(w.duty, 1.0, 1.0, "D at the limit");
+                            near(i_0, i_p, i_p, "I_0 at the limit");
+                        }
+                        let beyond = FullBridgeOperatingPoint {
+                            l_lk: 1.000_001 * l_max,
+                            ..o
+                        };
+                        assert!(matches!(beyond.validate(), Err(Error::InvalidParameter(_))));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A valley current below zero is DCM also below ΔI = 2·I_out: the leakage lowers the
+    /// valley at a given mean of the current (module docs, step 3), here to 0 A at ΔI ≈ 68.5 A.
+    #[test]
+    fn valley_below_zero_is_dcm() {
+        let o = FullBridgeOperatingPoint {
+            v_in: 140.302,
+            v_out: 25.1035,
+            i_out: 46.6033,
+            n: 0.452_275,
+            l_lk: 2.4545e-7,
+            i_ripple: 93.2,
+            f_sw: 510_369.0,
+            c_oss: 0.0,
+        };
+        let e = o.validate().unwrap_err().to_string();
+        assert!(e.contains("DCM"), "{e}");
+        // Just inside CCM: the interval equations hold with a small valley current.
+        let o = FullBridgeOperatingPoint {
+            i_ripple: 68.0,
+            ..o
+        };
+        let w = o.waveforms().unwrap();
+        let (i_0, i_v, i_p, t_c) = (w.i_commutation, w.i_valley, w.i_peak, w.t_commutation);
+        assert!(i_v > 0.0 && i_v < 0.5, "{w:?}");
+        assert!(rel((i_0 + i_v) / o.n, o.v_in * t_c / o.l_lk) < 1e-11);
+        assert!(rel(i_0 - i_v, o.v_out / w.l_out.unwrap() * t_c) < 1e-11);
+        let t_h = 0.5 / o.f_sw;
+        let (t_p, t_f) = (w.duty_eff * t_h, (1.0 - w.duty) * t_h);
+        let q = t_c * (i_0 + i_v) + t_p * (i_v + i_p) + t_f * (i_p + i_0);
+        assert!(rel(q / (2.0 * t_h), o.i_out) < 1e-11);
+    }
+
     /// The exact solution is continuous into its closed-form limits: L_lk → 0 (buck
     /// triangle, D = n·V_out/V_in) and ΔI → 0 (textbook ΔD = 4·L_lk·f_sw·I_out/(n·V_in)); the
     /// deviations are first order in L_lk/(n²·L_o) and in ΔI/I_out. At the CCM boundary
@@ -1001,6 +1118,15 @@ mod tests {
         assert!(rel(w.duty, 0.48) < 1e-6, "{}", w.duty);
         assert!(rel(w.i_valley, 18.0) < 1e-6);
         assert!(rel(w.l_out.unwrap(), 31.2e-6) < 1e-6);
+        // So small that the square of n·V_in·T_h/L_lk overflows: still the buck triangle.
+        for l_lk in [1e-160, 1e-300, 5e-324] {
+            let w = FullBridgeOperatingPoint { l_lk, ..op() }
+                .waveforms()
+                .unwrap();
+            assert!(rel(w.i_valley, 18.0) < 1e-12, "{l_lk}: {w:?}");
+            assert!(rel(w.duty, 0.48) < 1e-12);
+            assert!(rel(w.l_out.unwrap(), 31.2e-6) < 1e-12);
+        }
         let tiny_ripple = FullBridgeOperatingPoint {
             i_ripple: 1e-7,
             ..op()
@@ -1064,7 +1190,6 @@ mod tests {
     /// Energy balance of the lossless ideal circuit: P_in = V_in·I_in = V_out·I_out
     /// (conservation; the leakage energy taken during the commutation is returned during the
     /// power transfer), at the default point and at a point with a large duty-cycle loss.
-    /// Limited by the root finder (residual ≈ 1e-16 of T_h).
     #[test]
     fn energy_balance() {
         for o in [

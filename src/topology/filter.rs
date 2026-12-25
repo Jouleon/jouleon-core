@@ -395,8 +395,8 @@ impl FullBridgeOperatingPoint {
     ///
     /// [`Error::InvalidParameter`] for an invalid inductance or operating point, for I_out = 0
     /// (only ΔI = 0, an infinite L_o, keeps CCM) or when L_o is so small that the inductor
-    /// would enter DCM (ΔI > 2·I_out) or the duty-cycle loss of the leakage leaves no
-    /// operating point.
+    /// would enter DCM (valley current below 0 A, at ΔI = 2·I_out or, with
+    /// leakage, below it) or the duty-cycle loss of the leakage leaves no operating point.
     pub fn with_output_inductance(&self, l_o: f64) -> Result<Self> {
         crate::passives::check_positive("output inductance L_o (H)", l_o)?;
         let base = Self {
@@ -451,7 +451,7 @@ impl FullBridgeOperatingPoint {
                 return Err(Error::InvalidParameter(format!(
                     "full-bridge: L_o = {l_o} H is too small: the model has no CCM operating \
                      point with it (ΔI would exceed 2·I_out = {di_max} A or the largest ripple \
-                     the duty-cycle loss allows)"
+                     that the leakage inductance allows)"
                 )))
             }
         }

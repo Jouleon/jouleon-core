@@ -17,8 +17,9 @@
 //!   t_f = (I_v + ΔI − I_0)·L′/V_o, t_c + t_p + t_f = T_h, mean of i_L = I_out;
 //! - output voltage V_o = V_out (the template's duty and L_o are the exact mode-1 values),
 //!   less the averaged on-state drops of the conducting devices (Erickson & Maksimović
-//!   ch. 3): 2·R_SR·I_out on the secondary all period, 2·R_DS(on)·I_out/n on the primary
-//!   during t_p, referred to the secondary by 1/n;
+//!   ch. 3): 2·R_SR·i_L on the secondary while one rectifier pair conducts and R_SR·i_L during
+//!   the commutation (the two rectifiers of a leg together carry i_L), 2·R_DS(on)·I_out/n on
+//!   the primary during t_p, referred to the secondary by 1/n;
 //! - output inductor ripple ΔI = V_fw·(t_f/L′ + t_c/L_o) with V_fw = V_o plus the rectifier
 //!   drop 2·R_SR·I_out.
 //!
@@ -29,7 +30,10 @@
 //! - output ripple: C_out for ΔV = 1e-4·V_o (ΔV = ΔI/(16·f_sw·C) at the ripple frequency
 //!   2·f_sw);
 //! - on-state drops (R_DS(on),25 = 20 mΩ primary, 2 mΩ synchronous rectifier, TC 0.007 1/K):
-//!   in the output voltage (corrected above) and in the slopes (≤ 0.2 V of 50 V or more);
+//!   in the output voltage (corrected above) and in the slopes (≤ 0.2 V of 20 V or
+//!   more). They also shorten the commutation by a relative 7e-4, which raises V_o by
+//!   (V_in/n)·δt_c/T_h: negligible at the first two points, 0.03 V of 20 V at the third
+//!   (ΔD = 47 %), where the output voltage uses about half of its tolerance;
 //! - leakage in series with L_o: part of the exact mode-1 intervals (V23-CORE-08; the
 //!   first-order model of V23-CORE-04 shifted the peak and valley by ε·ΔI/2, ε =
 //!   L_lk/(n²·L_o + L_lk), up to 0.5 % of the peak current at the second point);
@@ -44,7 +48,8 @@
 //!   the tolerances here.
 //!
 //! Tolerances: losses rel 1e-2 (snubber, magnetizing current and on-state drops),
-//! waveforms rel 5e-3 (each closed form above includes its first-order effect).
+//! waveforms rel 5e-3 (the closed forms above include the first-order effects, except the
+//! shorter commutation named in the budget).
 
 mod common;
 
@@ -84,8 +89,9 @@ fn example_mosfet(r: f64) -> MosfetParams {
 }
 
 /// Operating points: the registry default (400 V → 48 V, 20 A, n = 4, L_lk = 5 µH,
-/// ΔI = 4 A, 100 kHz) and one with a larger duty-cycle loss (ΔD = 5.5 %).
-fn points() -> [FullBridgeOperatingPoint; 2] {
+/// ΔI = 4 A, 100 kHz), one with a larger duty-cycle loss (ΔD = 5.5 %) and one with a very large
+/// one (ΔD = 47 %, L_lk/(n²·L_o) = 2.5; versions up to 3.6.0 refused it).
+fn points() -> [FullBridgeOperatingPoint; 3] {
     [
         FullBridgeOperatingPoint {
             v_in: 400.0,
@@ -105,6 +111,16 @@ fn points() -> [FullBridgeOperatingPoint; 2] {
             l_lk: 12e-6,
             i_ripple: 9.0,
             f_sw: 80e3,
+            c_oss: 0.0,
+        },
+        FullBridgeOperatingPoint {
+            v_in: 400.0,
+            v_out: 20.0,
+            i_out: 20.0,
+            n: 4.0,
+            l_lk: 100e-6,
+            i_ripple: 20.0,
+            f_sw: 100e3,
             c_oss: 0.0,
         },
     ]
@@ -282,7 +298,7 @@ fn mode3_waveforms_match_closed_forms() {
         let w = &r.m1.waveforms;
         // Closed forms, evaluated here independently of the code under test.
         let t_h = 0.5 / op.f_sw;
-        let (_, i_v, t_c, t_p, l_o) = exact_intervals(op);
+        let (i_0, i_v, t_c, t_p, l_o) = exact_intervals(op);
         assert_close(w.t_commutation, t_c, 1e-9, 0.0);
         assert_close(w.i_valley, i_v, 1e-9, 0.0);
         assert_close(w.l_out.unwrap(), l_o, 1e-9, 0.0);
@@ -291,7 +307,9 @@ fn mode3_waveforms_match_closed_forms() {
         assert_close(w.duty, duty, 1e-9, 0.0);
         let l_sec = op.l_lk / (op.n * op.n);
         let r_th = |r25: f64| r25 * (1.0 + 0.007 * (T_J - 25.0));
-        let v_sr = 2.0 * r_th(R_RECTIFIER) * op.i_out;
+        // Charge of i_L during the commutation, where the drop is R_SR·i_L instead of 2·R_SR·i_L.
+        let q_c = 0.5 * t_c * (i_0 + i_v);
+        let v_sr = r_th(R_RECTIFIER) * (2.0 * op.i_out - q_c / t_h);
         let v_pri = d_eff * 2.0 * r_th(R_PRIMARY) * op.i_out / (op.n * op.n);
 
         // Output voltage: V_o = V_out less the averaged drops.
