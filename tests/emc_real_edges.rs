@@ -3,8 +3,9 @@
 //! IGBTs, and the losses of the IGBTs, against ngspice (`tests/ngspice/transformer_igbt_emission.py`).
 
 use jouleon_core::circuit::detailed::{
-    CapacitanceCurve, DiodeModel, GateDrive, IgbtModel, MosfetModel, Package, Recovery,
-    WindowDevice, WindowDeviceKind, WindowIgbt,
+    CapacitanceCurve, DetailedCircuit, DetailedOptions, DeviceStart, DiodeModel, GateDrive,
+    GateSignal, IgbtModel, MosfetModel, Package, Recovery, WindowDevice, WindowDeviceKind,
+    WindowIgbt,
 };
 use jouleon_core::circuit::{Circuit, Control, NodeId, Pwm, TransformerWinding, Waveform};
 use jouleon_core::emc::{
@@ -336,7 +337,12 @@ fn half_bridge_with_igbts_matches_ngspice() {
     // Without the models it is refused.
     let e = conducted_emission(&c, ports, &o, &mut |_| Control::Continue).unwrap_err();
     assert!(matches!(e, Error::Unsupported(_)), "{e}");
+    // A model without a diode cannot replace the drawn one.
     let mut x = EmissionExtras::default();
+    x.igbts = igbts.clone();
+    x.igbts[1].model.diode = None;
+    let e = conducted_emission_with(&c, ports, &o, &x, &mut |_| Control::Continue).unwrap_err();
+    assert!(e.to_string().contains("Q2 has no diode"), "{e}");
     x.igbts = igbts;
     let d = conducted_emission_with(&c, ports, &o, &x, &mut |_| Control::Continue).unwrap();
     compare(&d, &IGBT, &[0, 1, 2, 3], f64::INFINITY);
@@ -370,4 +376,63 @@ fn static_characteristic_of_the_igbt() {
         .validate()
         .is_err());
     assert!(IgbtModel::new(mosfet(), 0.9, 0.2, 1e-7).validate().is_err());
+}
+
+/// Tail in a clamped inductive turn-off of 40 A at 600 V. When the channel is off, i = Q/τ decays with
+/// e^(−t/τ). The tail adds V·κ·I·τ to the turn-off energy and takes κ times the energy of the
+/// falling current away: 1.2 mJ less a part of 0.2·E_off(κ = 0).
+#[test]
+fn tail_energy_and_decay_in_closed_form() {
+    let (v, i_0, kappa) = (600.0, 40.0, 0.2);
+    let run = |kappa: f64| {
+        let mut m = igbt();
+        m.tail_fraction = kappa;
+        m.diode = None;
+        let mut c = Circuit::new();
+        let (p, sw) = (c.add_node("p"), c.add_node("sw"));
+        c.voltage_source("V", p, GND, dc(v))
+            .current_source("I", p, sw, dc(i_0));
+        let mut c = DetailedCircuit::new(c);
+        let signal = GateSignal {
+            start_on: true,
+            edges: vec![(1e-6, false)],
+        };
+        let start = |v_ds, i_d| DeviceStart {
+            v_ds,
+            i_d,
+            i_body: 0.0,
+        };
+        c.igbt(
+            "Q",
+            sw,
+            GND,
+            &m,
+            &Package::default(),
+            &drive(-8.0, 10.0),
+            &signal,
+            25.0,
+            start(2.1, i_0),
+        )
+        .unwrap();
+        let mut d = diode(0.8, 0.01, 0.0, 0.0);
+        d.c_j = Some(CapacitanceCurve::constant(100e-12));
+        d.recovery = None;
+        c.diode("D", sw, p, &d, 25.0, start(v - 2.1, 0.0)).unwrap();
+        let mut o = DetailedOptions::new(0.0, 6e-6);
+        (o.rel_tol, o.h_max) = (1e-5, 5e-9);
+        let r = c.run(&o).unwrap();
+        let i = &r.device("Q").unwrap().i_channel;
+        let at = |t: f64| {
+            let k = r.times.partition_point(|x| *x <= t);
+            let w = (t - r.times[k - 1]) / (r.times[k] - r.times[k - 1]);
+            i[k - 1] * (1.0 - w) + i[k] * w
+        };
+        let heat = r.heat_between("Q", 0.95e-6, 6e-6).unwrap();
+        (heat, at(2.25e-6) / at(2.0e-6))
+    };
+    let (e_0, _) = run(0.0);
+    let (e, ratio) = run(kappa);
+    assert!((ratio / (-1.0f64).exp() - 1.0).abs() < 1e-3, "{ratio}");
+    let tail = v * kappa * i_0 * 250e-9;
+    assert!(e - e_0 < tail && e - e_0 > tail - kappa * e_0, "{e} {e_0}");
 }

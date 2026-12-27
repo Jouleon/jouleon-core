@@ -210,6 +210,12 @@ impl DetailWindow {
             });
         }
         for d in igbts {
+            if d.diode.is_some() && d.model.diode.is_none() {
+                return Err(bad(format!(
+                    "detail window: the model of {} has no diode to replace the drawn one",
+                    d.element
+                )));
+            }
             found.push(Found {
                 name: &d.element,
                 t_j: d.t_j,
