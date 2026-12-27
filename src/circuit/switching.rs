@@ -1987,8 +1987,8 @@ pub enum Control {
 
 fn too_many_values(max_values: usize) -> Error {
     Error::InvalidParameter(format!(
-        "the waveforms of this run need more than {max_values} stored values: raise h_max, \
-         shorten the run or start recording later"
+        "the waveforms of this run need more than {max_values} stored values: allow larger steps, \
+         shorten the run or record less of it"
     ))
 }
 
