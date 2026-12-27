@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::emission::check_fundamental;
 use super::{Disturbance, Trace, F_MAX};
-use crate::circuit::detailed::{DetailWindow, DetailedOptions, WindowDevice};
+use crate::circuit::detailed::{DetailWindow, DetailedOptions, WindowDevice, WindowIgbt};
 use crate::circuit::{
     periodic_steady_state_observed, Circuit, Control, ElementKind, NodeId, PeriodicMode,
     PeriodicOptions, Progress, SwitchingOptions, SwitchingResult, Waveform,
@@ -131,6 +131,50 @@ pub struct EmissionRun {
     pub steps: usize,
 }
 
+/// Further input of [`conducted_emission_with`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct EmissionExtras {
+    /// Models of the IGBTs for [`EdgeModel::Real`]; not used with ideal edges.
+    pub igbts: Vec<WindowIgbt>,
+    /// Names of the elements whose current is wanted. Switches and diodes that a real device
+    /// replaces have no element current.
+    pub currents: Vec<String>,
+}
+
+/// Current of an element over the evaluated period.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElementCurrent {
+    /// Name of the element.
+    pub element: String,
+    /// Current in A (first → second terminal) at [`EmissionRun::times`], with the drift over the
+    /// period removed as a straight line around its middle.
+    pub i: Vec<f64>,
+}
+
+/// Mean loss of a real device over the evaluated period.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceLoss {
+    /// Name of the device.
+    pub element: String,
+    /// Heat in the chip in W: conduction, switching and recovery losses together, the antiparallel
+    /// diode included, without the gate drive.
+    pub p: f64,
+}
+
+/// Result of [`conducted_emission_with`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct EmissionDetail {
+    /// Disturbance voltage.
+    pub run: EmissionRun,
+    /// Currents in the order of [`EmissionExtras::currents`].
+    pub currents: Vec<ElementCurrent>,
+    /// Losses of all devices with real edges, first those of [`RealEdges::devices`], then the
+    /// IGBTs; empty with ideal edges.
+    pub losses: Vec<DeviceLoss>,
+}
+
 /// Disturbance voltage of the circuit `c` at `ports`.
 ///
 /// 1. The periodic steady state with ideal switches ([`periodic_steady_state_observed`]).
@@ -150,7 +194,7 @@ pub struct EmissionRun {
 /// stop the calculation ([`Error::Cancelled`]).
 ///
 /// Errors: [`Error::Unsupported`] for a fundamental below [`super::F_0_MIN`], and with real
-/// edges for IGBTs and transformers; [`Error::InvalidParameter`] for invalid options, ports or
+/// edges for IGBTs (use [`conducted_emission_with`]); [`Error::InvalidParameter`] for invalid options, ports or
 /// models, edges that follow each other too closely, or a run of more than 3 million time steps;
 /// those of the simulations.
 pub fn conducted_emission(
@@ -159,6 +203,21 @@ pub fn conducted_emission(
     opts: &EmissionOptions,
     observer: &mut dyn FnMut(Progress) -> Control,
 ) -> Result<EmissionRun> {
+    conducted_emission_with(c, ports, opts, &EmissionExtras::default(), observer).map(|d| d.run)
+}
+
+/// [`conducted_emission`] with models for IGBTs, and with the currents of elements and the losses of
+/// the real devices in the evaluated period.
+///
+/// Errors: as [`conducted_emission`]; [`Error::InvalidParameter`] for a current of an element that
+/// does not exist or that a real device replaces.
+pub fn conducted_emission_with(
+    c: &Circuit,
+    ports: MeasuringPorts,
+    opts: &EmissionOptions,
+    extras: &EmissionExtras,
+    observer: &mut dyn FnMut(Progress) -> Control,
+) -> Result<EmissionDetail> {
     let period = opts.period;
     if !(period.is_finite() && period > 0.0) {
         return Err(bad(format!(
@@ -210,11 +269,28 @@ pub fn conducted_emission(
                 .collect::<Vec<f64>>()
         })
     };
-    let (start, times, volts, steps) = match &opts.edges {
+    let currents = |elements: &[String], element_currents: &[Vec<f64>]| {
+        extras
+            .currents
+            .iter()
+            .map(|name| {
+                let j = elements.iter().position(|e| e == name).ok_or_else(|| {
+                    bad(format!(
+                        "{name}: no current of an element of this name in the calculation"
+                    ))
+                })?;
+                Ok(element_currents[j].clone())
+            })
+            .collect::<Result<Vec<Vec<f64>>>>()
+    };
+    let mut losses = Vec::new();
+    let (start, times, volts, amps, steps) = match &opts.edges {
         EdgeModel::Ideal => {
             let start = quiet_instant(c, &ideal, recorded, period, 0.0, QUIET_PART * period)?;
             let v = voltages(&ideal.node_voltages, ideal.times.len());
-            (start, ideal.times.clone(), v, ideal.steps_accepted)
+            let names: Vec<String> = c.elements.iter().map(|e| e.name.clone()).collect();
+            let i = currents(&names, &ideal.element_currents)?;
+            (start, ideal.times.clone(), v, i, ideal.steps_accepted)
         }
         EdgeModel::Real(real) => {
             let start = quiet_instant(c, &ideal, recorded, period, real.t_dead, QUIET_TIME)?;
@@ -224,7 +300,8 @@ pub fn conducted_emission(
                 t_dead: real.t_dead,
                 devices: real.devices.clone(),
             };
-            let detailed = window.circuit(&with_stray(c, &real.stray)?, &ideal)?;
+            let detailed =
+                window.circuit_with(&with_stray(c, &real.stray)?, &ideal, &extras.igbts)?;
             let mut o = DetailedOptions::new(window.t_start, window.t_stop);
             o.h_max = h_max;
             o.rel_tol = real.rel_tol;
@@ -232,7 +309,16 @@ pub fn conducted_emission(
             let r = detailed.run_observed(&o, observer)?;
             // The nodes of `c` keep their numbers.
             let v = voltages(&r.node_voltages, r.times.len());
-            (start, r.times, v, r.steps_accepted)
+            let i = currents(&r.elements, &r.element_currents)?;
+            for d in &r.devices {
+                let to = start + last + period;
+                let e = r.heat_between(&d.name, to - period, to).unwrap_or(0.0);
+                losses.push(DeviceLoss {
+                    element: d.name.clone(),
+                    p: e / period,
+                });
+            }
+            (start, r.times, v, i, r.steps_accepted)
         }
     };
     let evaluate = |from: f64| -> Result<Evaluated> {
@@ -252,21 +338,41 @@ pub fn conducted_emission(
         Ok((d, t, v, gap))
     };
     let (before, ..) = evaluate(start + last - period)?;
-    let (disturbance, times, [v_1, v_2], period_gap) = evaluate(start + last)?;
+    let (disturbance, evaluated, [v_1, v_2], period_gap) = evaluate(start + last)?;
+    let currents = extras
+        .currents
+        .iter()
+        .zip(&amps)
+        .map(|(name, y)| {
+            let (t, mut i) = slice(&times, y, start + last, period);
+            let g = i[i.len() - 1] - i[0];
+            for (x, i) in t.iter().zip(&mut i) {
+                *i -= g * (x / period - 0.5);
+            }
+            ElementCurrent {
+                element: name.clone(),
+                i,
+            }
+        })
+        .collect();
     let repeat_change = [Trace::Line1, Trace::Line2]
         .iter()
         .flat_map(|&x| disturbance.levels(x).iter().zip(before.levels(x)))
         .filter(|(a, b)| a.max(**b) >= REPEAT_LEVEL)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0, f64::max);
-    Ok(EmissionRun {
-        disturbance,
-        times,
-        v_1,
-        v_2,
-        repeat_change,
-        period_gap,
-        steps,
+    Ok(EmissionDetail {
+        run: EmissionRun {
+            disturbance,
+            times: evaluated,
+            v_1,
+            v_2,
+            repeat_change,
+            period_gap,
+            steps,
+        },
+        currents,
+        losses,
     })
 }
 

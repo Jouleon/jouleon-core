@@ -15,6 +15,9 @@ const T_REF: f64 = 25.0;
 /// current is constant at a value far under any leakage (e^−60 ≈ 1e-26 of the smoothing).
 const U_MIN: f64 = -60.0;
 
+/// Voltage in V below which the tail current of [`IgbtModel`] ceases.
+const V_TAIL: f64 = 0.2;
+
 fn bad(m: String) -> Error {
     Error::InvalidParameter(m)
 }
@@ -643,6 +646,166 @@ impl MosfetModel {
     /// and drain-source voltage `v` (V). Errors as [`CapacitanceCurve::c`].
     pub fn e_oss(&self, v: f64) -> Result<f64> {
         Ok(self.c_gd.energy(v)? + self.c_ds.energy(v)?)
+    }
+}
+
+/// IGBT for the detailed transient, with parameters that a datasheet gives.
+///
+/// **Current.** An IGBT is a MOSFET that drives the base of a bipolar transistor (B. J. Baliga,
+/// *Fundamentals of Power Semiconductor Devices*, ch. 9). Its static characteristic is that of the
+/// MOSFET behind a junction:
+///
+/// ```text
+/// I_s = I_mos(V_GE, v'),     v' = s·ln(1 + e^((V_CE − V_CE0)/s))
+/// ```
+///
+/// with the channel law of [`MosfetModel`]: the transfer characteristic, and V_CE0 + r_CE·I in
+/// saturation. The part `tail_fraction` = κ of the current is carried by the charge Q in the
+/// base and follows with the time constant τ:
+///
+/// ```text
+/// dQ/dt = κ·I_s − Q/τ,     I_C = (1 − κ)·I_s + Q/τ
+/// ```
+///
+/// In the steady state I_C = I_s. When the gate cuts the channel at turn-off, the collector
+/// current falls at once to κ·I and then decays with τ: the tail current (A. R. Hefner,
+/// "An investigation of the drive circuit requirements for the power insulated gate bipolar
+/// transistor (IGBT)", IEEE Trans. Power Electronics 6(2), 1991, describes both phases). Read κ
+/// and τ from the turn-off waveform of the data sheet. The tail does not depend on the voltage or
+/// the junction temperature here, and there is no tail for V_CE < 0.
+///
+/// **Capacitances and gate**: as for the MOSFET, with C_GE, C_GC and C_CE.
+///
+/// **Diode**: the antiparallel diode of the package, at the same junction temperature.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct IgbtModel {
+    /// Transfer characteristic, capacitances and gate resistance, and the slope resistance r_CE as
+    /// its R_DS(on) with its temperature coefficient; drain = collector, source = emitter. Its
+    /// `body` must be `None`.
+    pub mos: MosfetModel,
+    /// Threshold voltage V_CE0 of the output characteristic at 25 °C in V (> 0).
+    pub v_ce0: f64,
+    /// Temperature coefficient of V_CE0 in V/K.
+    pub v_ce0_tc: f64,
+    /// Width s of the rounded corner at V_CE0 in V (> 0).
+    pub v_ce_smooth: f64,
+    /// Part κ of the current that flows on as tail current (dimensionless, 0 ≤ κ < 1).
+    pub tail_fraction: f64,
+    /// Time constant τ of the tail current in s (> 0).
+    pub tail_tau: f64,
+    /// Antiparallel diode.
+    pub diode: Option<DiodeModel>,
+}
+
+impl IgbtModel {
+    /// IGBT with the channel, capacitances and slope resistance `mos`, the threshold voltage `v_ce0`
+    /// in V and a tail of the part `tail_fraction` with the time constant `tail_tau` in s; V_CE0
+    /// independent of the temperature, corner width 50 mV, no diode.
+    pub fn new(mos: MosfetModel, v_ce0: f64, tail_fraction: f64, tail_tau: f64) -> Self {
+        Self {
+            mos,
+            v_ce0,
+            v_ce0_tc: 0.0,
+            v_ce_smooth: 0.05,
+            tail_fraction,
+            tail_tau,
+            diode: None,
+        }
+    }
+
+    /// Checks the ranges documented on the fields ([`Error::InvalidParameter`]).
+    pub fn validate(&self) -> Result<()> {
+        self.mos.validate()?;
+        if self.mos.body.is_some() {
+            return Err(bad(
+                "IGBT: the MOSFET part must not have a body diode; use the field diode".into(),
+            ));
+        }
+        positive("v_ce0", self.v_ce0, "V")?;
+        finite("v_ce0_tc", self.v_ce0_tc, "V/K")?;
+        positive("v_ce_smooth", self.v_ce_smooth, "V")?;
+        positive("tail_tau", self.tail_tau, "s")?;
+        if !(0.0..1.0).contains(&self.tail_fraction) {
+            return Err(bad(format!(
+                "tail_fraction must be in [0, 1), got {}",
+                self.tail_fraction
+            )));
+        }
+        self.diode.as_ref().map_or(Ok(()), DiodeModel::validate)
+    }
+
+    /// The IGBT at junction temperature `t_j` (°C).
+    pub(super) fn at(&self, t_j: f64) -> Result<(Channel, Bipolar)> {
+        self.validate()?;
+        let ch = self.mos.channel(t_j)?;
+        let v_ce0 = self.v_ce0 + self.v_ce0_tc * (t_j - T_REF);
+        positive("v_ce0 at t_j", v_ce0, "V")?;
+        let b = Bipolar {
+            v_ce0,
+            s: self.v_ce_smooth,
+            kappa: self.tail_fraction,
+            tau: self.tail_tau,
+        };
+        Ok((ch, b))
+    }
+
+    /// Static collector current in A (without diode) at `v_ge`, `v_ce` (V) and junction temperature
+    /// `t_j` (°C).
+    pub fn collector_current(&self, v_ge: f64, v_ce: f64, t_j: f64) -> Result<f64> {
+        finite("v_ge", v_ge, "V").and(finite("v_ce", v_ce, "V"))?;
+        let (ch, b) = self.at(t_j)?;
+        let i = b.static_current(&ch, v_ge, v_ce).i;
+        finite("collector current", i, "A")?;
+        Ok(i)
+    }
+}
+
+/// Bipolar part of an [`IgbtModel`] at one junction temperature.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Bipolar {
+    v_ce0: f64,
+    s: f64,
+    pub kappa: f64,
+    pub tau: f64,
+}
+
+impl Bipolar {
+    /// Static current I_s and its derivatives.
+    pub fn static_current(&self, ch: &Channel, v_ge: f64, v_ce: f64) -> ChannelCurrent {
+        let (y, dy) = softplus((v_ce - self.v_ce0) / self.s);
+        let c = ch.current(v_ge, self.s * y);
+        ChannelCurrent {
+            g_ds: c.g_ds * dy,
+            ..c
+        }
+    }
+
+    /// Part of Q/τ that flows at the collector-emitter voltage `v` (V), and its derivative (1/V):
+    /// 1 − exp(−(v/0.2 V)²) for v > 0. The channel conducts only from V_CE0 on, where it is 1.
+    pub fn tail(&self, v: f64) -> (f64, f64) {
+        if v <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let x = v / V_TAIL;
+        let e = (-x * x).exp();
+        (1.0 - e, 2.0 * x / V_TAIL * e)
+    }
+
+    /// Collector current with its derivatives and the charge Q (C) at the end of a stage of length
+    /// `dh` (s) with the charge history `hist` (C): Q = hist + dh·(κ·I_s − Q/τ) solved for Q.
+    pub fn stage(&self, ch: &Channel, v: [f64; 2], hist: f64, dh: f64) -> (ChannelCurrent, f64) {
+        let s = self.static_current(ch, v[0], v[1]);
+        let decay = 1.0 + dh / self.tau;
+        let q = (hist + dh * self.kappa * s.i) / decay;
+        let (g, dg) = self.tail(v[1]);
+        let k = 1.0 - self.kappa + dh * self.kappa / (decay * self.tau) * g;
+        let i = ChannelCurrent {
+            i: (1.0 - self.kappa) * s.i + q / self.tau * g,
+            g_m: k * s.g_m,
+            g_ds: k * s.g_ds + q / self.tau * dg,
+        };
+        (i, q)
     }
 }
 

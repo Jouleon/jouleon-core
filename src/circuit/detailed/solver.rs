@@ -1,12 +1,13 @@
 //! Time integration of the detailed transient: TR-BDF2 with Newton iterations.
 
-use super::model::{Channel, DiodeAt};
+use super::model::{Bipolar, Channel, DiodeAt};
 use super::{
     CapacitanceCurve, DetailedCircuit, DetailedOptions, DetailedResult, DeviceKind, DeviceTrace,
 };
 use crate::circuit::analysis::layout;
 use crate::circuit::lu::Lu;
 use crate::circuit::stamp::{History, MnaSystem, StepMethod};
+use crate::circuit::transformer::Magnetics;
 use crate::circuit::{Control, ElementKind, NodeId, Progress, Waveform};
 use crate::{Error, Result};
 
@@ -88,14 +89,21 @@ struct Dev {
     s: NodeId,
     has_gate: bool,
     channel: Option<Channel>,
+    /// Bipolar part of an IGBT.
+    bipolar: Option<Bipolar>,
     junction: Option<Junction>,
     c_gs: f64,
     c_gd: Option<Curve>,
     c_ds: Option<Curve>,
 }
 
-/// Integrated quantities of a device: charges of C_GS, C_GD, C_DS, stored diode charge (C).
-type Charges = [f64; 4];
+/// Integrated quantities of a device: charges of C_GS, C_GD, C_DS, stored diode charge and tail
+/// charge of an IGBT (C).
+type Charges = [f64; N_Q];
+const N_Q: usize = 5;
+/// Index of the stored diode charge and of the tail charge.
+const Q_M: usize = 3;
+const Q_T: usize = 4;
 
 /// Device currents (A) at one instant.
 #[derive(Clone, Copy, Default)]
@@ -118,12 +126,13 @@ struct DevStamp {
 }
 
 impl Dev {
-    fn charges(&self, v_gs: f64, v_ds: f64, q_m: f64) -> Charges {
+    fn charges(&self, v_gs: f64, v_ds: f64, q_m: f64, q_t: f64) -> Charges {
         [
             self.c_gs * v_gs,
             self.c_gd.as_ref().map_or(0.0, |c| c.at(v_ds - v_gs).0),
             self.c_ds.as_ref().map_or(0.0, |c| c.at(v_ds).0),
             q_m,
+            q_t,
         ]
     }
 
@@ -131,12 +140,13 @@ impl Dev {
     /// (q(v) − hist)/dh.
     fn stage(&self, v: [f64; 2], hist: &Charges, dh: f64) -> DevStamp {
         let [v_gs, v_ds] = v;
-        let ch = self
-            .channel
-            .map(|c| c.current(v_gs, v_ds))
-            .unwrap_or_default();
+        let (ch, q_t) = match (&self.channel, &self.bipolar) {
+            (Some(c), Some(b)) => b.stage(c, v, hist[Q_T], dh),
+            (Some(c), None) => (c.current(v_gs, v_ds), 0.0),
+            _ => Default::default(),
+        };
         let (i_b, g_b, q_m) = match &self.junction {
-            Some(j) => j.stage(-v_ds, hist[3], dh),
+            Some(j) => j.stage(-v_ds, hist[Q_M], dh),
             None => (0.0, 0.0, 0.0),
         };
         let (q_gd, c_gd) = self.c_gd.as_ref().map_or((0.0, 0.0), |c| c.at(v_ds - v_gs));
@@ -159,7 +169,7 @@ impl Dev {
                 a_gs + a_gd,
                 -a_gd,
             ],
-            q: [q_gs, q_gd, q_ds, q_m],
+            q: [q_gs, q_gd, q_ds, q_m, q_t],
             cur: DevCurrents {
                 channel: ch.i,
                 body: i_b,
@@ -217,8 +227,10 @@ struct Engine<'a> {
     /// 1/h², so it takes part neither in the error control nor in the Newton test.
     scale: Vec<f64>,
     scale_dev: Vec<[f64; 2]>,
-    /// Running maximum of the stored diode charge q_M per device in C.
-    scale_q: Vec<f64>,
+    /// Running maximum of the stored diode charge and of the tail charge per device in C.
+    scale_q: Vec<[f64; 2]>,
+    /// Transformers of the circuit.
+    mag: Magnetics,
     newton: usize,
 }
 
@@ -240,6 +252,7 @@ impl<'a> Engine<'a> {
                     s: *source,
                     has_gate: true,
                     channel: Some(model.channel(d.t_j)?),
+                    bipolar: None,
                     junction: match &model.body {
                         Some(b) => Some(Junction { d: b.at(d.t_j)? }),
                         None => None,
@@ -248,6 +261,29 @@ impl<'a> Engine<'a> {
                     c_gd: Some(Curve::new(&model.c_gd)?),
                     c_ds: Some(Curve::new(&model.c_ds)?),
                 },
+                DeviceKind::Igbt {
+                    collector,
+                    gate,
+                    emitter,
+                    model,
+                } => {
+                    let (channel, bipolar) = model.at(d.t_j)?;
+                    Dev {
+                        d: *collector,
+                        g: *gate,
+                        s: *emitter,
+                        has_gate: true,
+                        channel: Some(channel),
+                        bipolar: Some(bipolar),
+                        junction: match &model.diode {
+                            Some(b) => Some(Junction { d: b.at(d.t_j)? }),
+                            None => None,
+                        },
+                        c_gs: model.mos.c_gs,
+                        c_gd: Some(Curve::new(&model.mos.c_gd)?),
+                        c_ds: Some(Curve::new(&model.mos.c_ds)?),
+                    }
+                }
                 DeviceKind::Diode {
                     anode,
                     cathode,
@@ -258,6 +294,7 @@ impl<'a> Engine<'a> {
                     s: *anode,
                     has_gate: false,
                     channel: None,
+                    bipolar: None,
                     junction: Some(Junction {
                         d: model.at(d.t_j)?,
                     }),
@@ -267,6 +304,13 @@ impl<'a> Engine<'a> {
                 },
             });
         }
+        // The devices and drivers connect nodes that the linear elements do not.
+        let edges: Vec<(NodeId, NodeId)> = devs
+            .iter()
+            .flat_map(|d| [(d.d, d.s), (d.g, d.s)])
+            .chain(dc.drivers.iter().map(|d| (d.out, d.reference)))
+            .collect();
+        let mag = Magnetics::new(c, &edges);
         Ok(Self {
             dc,
             devs,
@@ -274,7 +318,8 @@ impl<'a> Engine<'a> {
             sys: MnaSystem::new(c.node_count(), nb),
             scale: vec![0.0; c.elements.len()],
             scale_dev: vec![[0.0; 2]; dc.devices.len()],
-            scale_q: vec![0.0; dc.devices.len()],
+            scale_q: vec![[0.0; 2]; dc.devices.len()],
+            mag,
             map,
             newton: 0,
         })
@@ -303,12 +348,14 @@ impl<'a> Engine<'a> {
                     .as_ref()
                     .and_then(|j| j.d.recovery)
                     .map_or(0.0, |r| r.tau);
-                dev.charges(d.start.v_gs, d.start.v_ds, tau * d.start.i_body.max(0.0))
+                let q_t = dev.bipolar.map_or(0.0, |b| b.tau * b.kappa * d.start.i_on);
+                let q_m = tau * d.start.i_body.max(0.0);
+                dev.charges(d.start.v_gs, d.start.v_ds, q_m, q_t)
             })
             .collect();
         State {
             dx: vec![0.0; x.len()],
-            dq: vec![[0.0; 4]; q.len()],
+            dq: vec![[0.0; N_Q]; q.len()],
             x,
             q,
             v,
@@ -337,6 +384,8 @@ impl<'a> Engine<'a> {
         for (e, br) in c.elements.iter().zip(&self.map) {
             e.stamp_transient(sys, *br, dh, StepMethod::BackwardEuler);
         }
+        self.mag
+            .stamp_matrix(sys, &self.map, dh, StepMethod::BackwardEuler);
         for (dev, st) in self.devs.iter().zip(stamps) {
             let (d, g, s) = (dev.d, dev.g, dev.s);
             // i_d enters at the drain, i_g at the gate, both leave at the source (a diode has
@@ -375,13 +424,23 @@ impl<'a> Engine<'a> {
         let c = &self.dc.circuit;
         // Right-hand side of the linear elements, the same in every iteration.
         self.sys.b.iter_mut().for_each(|b| *b = 0.0);
-        for ((e, br), h) in c.elements.iter().zip(&self.map).zip(hx) {
-            let hist = History {
+        let hist: Vec<History> = hx
+            .iter()
+            .map(|h| History {
                 x: *h,
                 ..History::default()
-            };
-            e.stamp_rhs(&mut self.sys, *br, t, dh, StepMethod::BackwardEuler, &hist);
+            })
+            .collect();
+        for ((e, br), h) in c.elements.iter().zip(&self.map).zip(&hist) {
+            e.stamp_rhs(&mut self.sys, *br, t, dh, StepMethod::BackwardEuler, h);
         }
+        self.mag.stamp_rhs(
+            &mut self.sys,
+            &self.map,
+            dh,
+            StepMethod::BackwardEuler,
+            |j| &hist[j],
+        );
         for drv in &self.dc.drivers {
             let i = drv.voltage(t) / drv.resistance(t_side);
             add_b(&mut self.sys, drv.out, i);
@@ -454,7 +513,12 @@ impl<'a> Engine<'a> {
         for (j, (e, br)) in c.elements.iter().zip(&self.map).enumerate() {
             x[j] = match (&e.kind, br) {
                 (ElementKind::Capacitor { .. }, _) => self.sys.voltage(&sol, e.a, e.b),
-                (ElementKind::Inductor { .. }, Some(br)) => sol[self.sys.branch_row(*br)],
+                (
+                    ElementKind::Inductor { .. }
+                    | ElementKind::Transformer { .. }
+                    | ElementKind::Winding { .. },
+                    Some(br),
+                ) => sol[self.sys.branch_row(*br)],
                 _ => continue,
             };
             dx[j] = (x[j] - hx[j]) / dh;
@@ -464,8 +528,8 @@ impl<'a> Engine<'a> {
         let mut cur = Vec::with_capacity(hq.len());
         for ((dev, v), h) in self.devs.iter().zip(&v).zip(hq) {
             let st = dev.stage(*v, h, dh);
-            let mut d = [0.0; 4];
-            for m in 0..4 {
+            let mut d = [0.0; N_Q];
+            for m in 0..N_Q {
                 d[m] = (st.q[m] - h[m]) / dh;
             }
             q.push(st.q);
@@ -480,10 +544,17 @@ impl<'a> Engine<'a> {
     }
 
     /// Largest ratio of the filtered local error of the states to its tolerance. `ex` and `eq` are the
-    /// errors of the integrated quantities; the solve with the stage matrix turns them into
+    /// errors of the integrated quantities, `v` the device voltages; the solve with the stage matrix turns them into
     /// errors of the node voltages and branch currents and damps the stiff ones (Hosea &
     /// Shampine 1996, sec. 5; Hairer & Wanner, *Solving ODEs II*, §IV.8).
-    fn error_ratio(&mut self, lu: &Lu, dh: f64, ex: &[f64], eq: &[Charges]) -> Result<f64> {
+    fn error_ratio(
+        &mut self,
+        lu: &Lu,
+        dh: f64,
+        ex: &[f64],
+        eq: &[Charges],
+        v: &[[f64; 2]],
+    ) -> Result<f64> {
         let c = &self.dc.circuit;
         self.sys.b.iter_mut().for_each(|b| *b = 0.0);
         for ((e, br), err) in c.elements.iter().zip(&self.map).zip(ex) {
@@ -498,12 +569,28 @@ impl<'a> Engine<'a> {
                 _ => {}
             }
         }
-        for (dev, e) in self.devs.iter().zip(eq) {
+        for g in &self.mag.groups {
+            for (k, &ek) in g.elements.iter().enumerate() {
+                let y: f64 = g
+                    .elements
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &ej)| g.l(k, j) * ex[ej])
+                    .sum();
+                if let Some(br) = self.map[ek] {
+                    self.sys.branch_rhs(br, -y / dh);
+                }
+            }
+        }
+        for ((dev, e), v) in self.devs.iter().zip(eq).zip(v) {
             let i_m = match dev.junction.as_ref().and_then(|j| j.d.recovery) {
-                Some(r) => e[3] / (r.t_m * (1.0 + dh / r.tau) + dh),
+                Some(r) => e[Q_M] / (r.t_m * (1.0 + dh / r.tau) + dh),
                 None => 0.0,
             };
-            let j_d = (e[1] + e[2]) / dh - i_m;
+            let i_t = dev
+                .bipolar
+                .map_or(0.0, |b| e[Q_T] * b.tail(v[1]).0 / (b.tau + dh));
+            let j_d = (e[1] + e[2]) / dh - i_m - i_t;
             let j_g = (e[0] - e[1]) / dh;
             add_b(&mut self.sys, dev.d, j_d);
             if dev.has_gate {
@@ -523,14 +610,23 @@ impl<'a> Engine<'a> {
         // circuit imposes, no other error shows it.
         for ((dev, e), scale) in self.devs.iter().zip(eq).zip(&self.scale_q) {
             if let Some(rec) = dev.junction.as_ref().and_then(|j| j.d.recovery) {
-                let tol = self.opts.abs_tol_i * rec.tau + self.opts.rel_tol * scale;
-                r = r.max(e[3].abs() / tol);
+                let tol = self.opts.abs_tol_i * rec.tau + self.opts.rel_tol * scale[0];
+                r = r.max(e[Q_M].abs() / tol);
+            }
+            if let Some(b) = &dev.bipolar {
+                let tol = self.opts.abs_tol_i * b.tau + self.opts.rel_tol * scale[1];
+                r = r.max(e[Q_T].abs() / tol);
             }
         }
         for (j, (el, br)) in c.elements.iter().zip(&self.map).enumerate() {
             let err = match (&el.kind, br) {
                 (ElementKind::Capacitor { .. }, _) => self.sys.voltage(&e, el.a, el.b),
-                (ElementKind::Inductor { .. }, Some(br)) => e[self.sys.branch_row(*br)],
+                (
+                    ElementKind::Inductor { .. }
+                    | ElementKind::Transformer { .. }
+                    | ElementKind::Winding { .. },
+                    Some(br),
+                ) => e[self.sys.branch_row(*br)],
                 _ => continue,
             };
             r = r.max(err.abs() / self.tol(j));
@@ -561,7 +657,8 @@ impl<'a> Engine<'a> {
             }
         }
         for (m, q) in self.scale_q.iter_mut().zip(&s.st.q) {
-            *m = m.max(q[3].abs());
+            m[0] = m[0].max(q[Q_M].abs());
+            m[1] = m[1].max(q[Q_T].abs());
         }
     }
 
@@ -588,7 +685,7 @@ impl<'a> Engine<'a> {
                     *x += h * w * d;
                 }
                 for (q, d) in q.iter_mut().zip(&s.dq) {
-                    for m in 0..4 {
+                    for m in 0..N_Q {
                         q[m] += h * w * d[m];
                     }
                 }
@@ -630,7 +727,7 @@ impl<'a> Engine<'a> {
             })
             .collect();
         self.update_scale(&s2);
-        let r = self.error_ratio(&lu, dh, &ex, &eq)?;
+        let r = self.error_ratio(&lu, dh, &ex, &eq, &s2.st.v)?;
         Ok(Some((s1, s2, r)))
     }
 

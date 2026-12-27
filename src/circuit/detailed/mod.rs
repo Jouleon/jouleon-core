@@ -17,7 +17,7 @@
 //!   voltages, currents and gate edges of the run at an instant, replaces the ideal switches
 //!   by [`MosfetModel`]s and simulates a short window.
 //!
-//! **Device models** ([`MosfetModel`], [`DiodeModel`]): parameters that a datasheet gives, see
+//! **Device models** ([`MosfetModel`], [`IgbtModel`], [`DiodeModel`]): parameters that a datasheet gives, see
 //! there. Every device sits in a [`DetailedCircuit`] next to the linear elements of a
 //! [`Circuit`].
 //!
@@ -38,7 +38,11 @@
 //! filtered error of the capacitor voltages, inductor currents and device voltages, and the
 //! error of the stored diode charges.
 //!
-//! **Limits.** No transformers and no ideal switches in the circuit; sources with finite edges
+//! Transformers are the coupled inductors of the rest of the engine (module `transformer`), their
+//! winding currents are states like inductor currents. Capacitances between the windings are
+//! capacitors in the circuit.
+//!
+//! **Limits.** No ideal switches in the circuit; sources with finite edges
 //! only (no [`super::Waveform::Step`] or [`super::Waveform::Pulse`] edge inside the run);
 //! constant junction temperature; no avalanche breakdown (a voltage above the rating is
 //! computed, not limited); C_GS does not depend on V_GS; the recovery parameters do not depend
@@ -60,10 +64,10 @@ pub use double_pulse::{
     VOLTAGE_LIMIT,
 };
 pub use model::{
-    transfer_from_points, CapacitanceCurve, CapacitancePoint, DiodeModel, MosfetModel, Recovery,
-    RecoveryPoint,
+    transfer_from_points, CapacitanceCurve, CapacitancePoint, DiodeModel, IgbtModel, MosfetModel,
+    Recovery, RecoveryPoint,
 };
-pub use window::{DetailWindow, WindowDevice, WindowDeviceKind};
+pub use window::{DetailWindow, WindowDevice, WindowDeviceKind, WindowIgbt};
 
 fn bad(m: String) -> Error {
     Error::InvalidParameter(m)
@@ -265,6 +269,12 @@ enum DeviceKind {
         source: NodeId,
         model: Box<MosfetModel>,
     },
+    Igbt {
+        collector: NodeId,
+        gate: NodeId,
+        emitter: NodeId,
+        model: Box<IgbtModel>,
+    },
     Diode {
         anode: NodeId,
         cathode: NodeId,
@@ -278,6 +288,17 @@ struct ChipStart {
     v_gs: f64,
     v_ds: f64,
     i_body: f64,
+    /// Current of the transistor itself.
+    i_on: f64,
+}
+
+/// Gate connection of a transistor.
+struct Gate<'a> {
+    package: &'a Package,
+    drive: &'a GateDrive,
+    signal: &'a GateSignal,
+    /// Internal gate resistance in Ω.
+    r_g_int: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -292,7 +313,8 @@ struct Device {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DetailedCircuit {
     /// Linear elements and nodes. Allowed: resistors, capacitors and inductors with their
-    /// start values, sources without jumps, controlled sources, operational amplifiers.
+    /// start values, transformers, sources without jumps, controlled sources, operational
+    /// amplifiers.
     pub circuit: Circuit,
     devices: Vec<Device>,
     drivers: Vec<GateDriver>,
@@ -331,11 +353,82 @@ impl DetailedCircuit {
         start: DeviceStart,
     ) -> Result<()> {
         model.validate()?;
+        let gate = Gate {
+            package,
+            drive,
+            signal,
+            r_g_int: model.r_g_int,
+        };
+        self.gated(name, [drain, source], gate, t_j, start, |[d, g, s]| {
+            DeviceKind::Mosfet {
+                drain: d,
+                gate: g,
+                source: s,
+                model: Box::new(model.clone()),
+            }
+        })
+    }
+
+    /// Adds an IGBT `name` between the terminals `collector` and `emitter`, otherwise as
+    /// [`Self::mosfet`]: the chip nodes are `{name}.d` (collector), `{name}.s` (emitter) and
+    /// `{name}.g`, and `start` and the waveforms of the result use the names of the MOSFET (V_DS =
+    /// V_CE, channel current = collector current without the capacitances, body diode =
+    /// antiparallel diode). At the start the charge of the tail belongs to the collector current
+    /// `start.i_d` + `start.i_body`, if the IGBT is on.
+    ///
+    /// Errors ([`Error::InvalidParameter`]): as [`Self::mosfet`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn igbt(
+        &mut self,
+        name: &str,
+        collector: NodeId,
+        emitter: NodeId,
+        model: &IgbtModel,
+        package: &Package,
+        drive: &GateDrive,
+        signal: &GateSignal,
+        t_j: f64,
+        start: DeviceStart,
+    ) -> Result<()> {
+        model.validate()?;
+        let gate = Gate {
+            package,
+            drive,
+            signal,
+            r_g_int: model.mos.r_g_int,
+        };
+        self.gated(name, [collector, emitter], gate, t_j, start, |[c, g, e]| {
+            DeviceKind::Igbt {
+                collector: c,
+                gate: g,
+                emitter: e,
+                model: Box::new(model.clone()),
+            }
+        })
+    }
+
+    /// Package, gate driver and device of a transistor between the terminals [drain, source].
+    /// `kind` gets the chip nodes [drain, gate, source].
+    fn gated(
+        &mut self,
+        name: &str,
+        [drain, source]: [NodeId; 2],
+        gate: Gate<'_>,
+        t_j: f64,
+        start: DeviceStart,
+        kind: impl FnOnce([NodeId; 3]) -> DeviceKind,
+    ) -> Result<()> {
+        let Gate {
+            package,
+            drive,
+            signal,
+            r_g_int,
+        } = gate;
         model::check_t_j(t_j)?;
         package.validate()?;
         drive.validate()?;
         signal.validate(name)?;
-        let (r_on, r_off) = (drive.r_g_on + model.r_g_int, drive.r_g_off + model.r_g_int);
+        let (r_on, r_off) = (drive.r_g_on + r_g_int, drive.r_g_off + r_g_int);
         if !(r_on > 0.0 && r_off > 0.0) {
             return Err(bad(format!(
                 "{name}: external plus internal gate resistance must be > 0 Ω"
@@ -377,17 +470,17 @@ impl DetailedCircuit {
         });
         self.devices.push(Device {
             name: name.to_string(),
-            kind: DeviceKind::Mosfet {
-                drain: d,
-                gate: g,
-                source: s,
-                model: Box::new(model.clone()),
-            },
+            kind: kind([d, g, s]),
             t_j,
             start: ChipStart {
                 v_gs: drive.level(signal.start_on),
                 v_ds: start.v_ds,
                 i_body: start.i_body,
+                i_on: if signal.start_on {
+                    (start.i_d + start.i_body).max(0.0)
+                } else {
+                    0.0
+                },
             },
         });
         Ok(())
@@ -420,6 +513,7 @@ impl DetailedCircuit {
                 v_gs: 0.0,
                 v_ds: start.v_ds,
                 i_body: start.i_body,
+                i_on: 0.0,
             },
         });
         Ok(())
@@ -428,9 +522,9 @@ impl DetailedCircuit {
     fn validate(&self) -> Result<()> {
         self.circuit.validate()?;
         for e in &self.circuit.elements {
-            if e.is_switched() || e.is_winding() {
+            if e.is_switched() {
                 return Err(Error::Unsupported(format!(
-                    "{}: ideal switches, ideal diodes and transformers in the detailed transient",
+                    "{}: ideal switches and ideal diodes in the detailed transient",
                     e.name
                 )));
             }
@@ -444,6 +538,12 @@ impl DetailedCircuit {
                     source,
                     ..
                 } => vec![*drain, *gate, *source],
+                DeviceKind::Igbt {
+                    collector,
+                    gate,
+                    emitter,
+                    ..
+                } => vec![*collector, *gate, *emitter],
                 DeviceKind::Diode { anode, cathode, .. } => vec![*anode, *cathode],
             };
             let distinct =
@@ -471,8 +571,8 @@ impl DetailedCircuit {
     /// Detailed transient (module docs) from the start values of the elements and devices.
     ///
     /// Errors: [`Error::InvalidParameter`] for the circuit, a device or the options (also a
-    /// source that jumps inside the run or a gate edge before its start), [`Error::Unsupported`] for ideal switches and
-    /// transformers, [`Error::SingularMatrix`] for a floating node,
+    /// source that jumps inside the run or a gate edge before its start), [`Error::Unsupported`] for ideal
+    /// switches, [`Error::SingularMatrix`] for a floating node,
     /// [`Error::StepTooSmall`] when the error control or Newton needs a step below
     /// [`DetailedOptions::h_min`], and [`Error::InvalidParameter`] with the time reached when
     /// [`DetailedOptions::max_steps`] is too small for the run.

@@ -438,8 +438,8 @@ mod tests {
         for (k, f) in f.iter().enumerate() {
             let w = 2.0 * PI * f;
             let i = Complex::new(r, w * l - 1.0 / (w * c)).recip();
-            for j in 1..4 {
-                assert!(close(x.element_currents[j][k], i, 1e-9), "{f}");
+            for part in &x.element_currents[1..] {
+                assert!(close(part[k], i, 1e-9), "{f}");
             }
             assert!(close(x.element_currents[0][k], -i, 1e-9));
             assert!(close(

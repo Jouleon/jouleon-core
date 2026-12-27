@@ -50,7 +50,8 @@ pub use filter::{
 };
 pub use network::{ArtificialNetwork, NetworkPort};
 pub use run::{
-    conducted_emission, EdgeModel, EmissionOptions, EmissionRun, MeasuringPorts, RealEdges,
+    conducted_emission, conducted_emission_with, DeviceLoss, EdgeModel, ElementCurrent,
+    EmissionDetail, EmissionExtras, EmissionOptions, EmissionRun, MeasuringPorts, RealEdges,
     StrayInductance, POINTS_PER_CYCLE, REPEAT_LEVEL,
 };
 pub use spectrum::{harmonics, Harmonics};

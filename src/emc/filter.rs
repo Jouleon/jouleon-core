@@ -293,9 +293,9 @@ pub fn output_impedance(
     supply.validate()?;
     let (mut c, ports) = prepare(c, ports, f)?;
     // The centre of the supply at the reference defines the potentials.
-    for k in 0..2 {
+    for (k, line) in ports.line.into_iter().enumerate() {
         let z = supply.times(0.5);
-        z.add_to(&mut c, &format!("out.Z{k}"), ports.line[k], GND);
+        z.add_to(&mut c, &format!("out.Z{k}"), line, GND);
     }
     let [a, b] = ports.converter;
     c.current_source("out.I", b, a, Waveform::Dc { value: 0.0 });

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bad, DetailedCircuit, DetailedOptions, DetailedResult, DeviceStart, DiodeModel, GateDrive,
-    GateSignal, MosfetModel, Package,
+    GateSignal, IgbtModel, MosfetModel, Package,
 };
 use crate::circuit::{Circuit, Control, ElementKind, Progress, SwitchingResult};
 use crate::{Error, Result};
@@ -37,6 +37,58 @@ pub struct WindowDevice {
     pub t_j: f64,
     /// Detailed model.
     pub kind: WindowDeviceKind,
+}
+
+/// Detailed model of an IGBT of the ideal circuit, for [`DetailWindow::circuit_with`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct WindowIgbt {
+    /// Name of the [`ElementKind::Igbt`] or [`ElementKind::Switch`] in the ideal circuit; the
+    /// detailed device has the same name.
+    pub element: String,
+    /// Name of the antiparallel [`ElementKind::Diode`] that belongs to the device (e.g.
+    /// `Q1.diode`); it is replaced too, by [`IgbtModel::diode`]. `None` if there is none.
+    pub diode: Option<String>,
+    /// Junction temperature in °C, constant in the window.
+    pub t_j: f64,
+    /// Device model.
+    pub model: Box<IgbtModel>,
+    /// Package inductances.
+    pub package: Package,
+    /// Gate drive.
+    pub drive: GateDrive,
+}
+
+impl WindowIgbt {
+    /// The IGBT `element` with its antiparallel diode `{element}.diode` as
+    /// [`Circuit::igbt`] names it, at the junction temperature `t_j` in °C, without
+    /// package inductances.
+    pub fn new(element: &str, model: IgbtModel, drive: GateDrive, t_j: f64) -> Self {
+        Self {
+            element: element.to_string(),
+            diode: Some(format!("{element}.diode")),
+            t_j,
+            model: Box::new(model),
+            package: Package::default(),
+            drive,
+        }
+    }
+}
+
+/// A device of the window with the elements it replaces.
+struct Found<'a> {
+    name: &'a str,
+    t_j: f64,
+    /// Index of the switch or diode, and of the antiparallel diode of a switch.
+    j: usize,
+    body: Option<usize>,
+    kind: FoundKind<'a>,
+}
+
+enum FoundKind<'a> {
+    Mosfet(&'a MosfetModel, &'a Package, &'a GateDrive),
+    Igbt(&'a IgbtModel, &'a Package, &'a GateDrive),
+    Diode(&'a DiodeModel),
 }
 
 /// A closer look at an instant of an ideal-switch run ([`Circuit::switching_transient`], also in
@@ -76,8 +128,21 @@ impl DetailWindow {
     /// Errors: [`Error::InvalidParameter`] for a window outside the recorded run or a start
     /// within `t_dead` after a turn-on, a device
     /// name that is not a switch or diode of `c`, or a switch or diode without a detailed
-    /// model; [`Error::Unsupported`] for IGBTs and transformers.
+    /// model; [`Error::Unsupported`] for IGBTs, which need [`Self::circuit_with`].
     pub fn circuit(&self, c: &Circuit, run: &SwitchingResult) -> Result<DetailedCircuit> {
+        self.circuit_with(c, run, &[])
+    }
+
+    /// [`Self::circuit`] with models for the IGBTs of the circuit. They follow the devices of
+    /// [`Self::devices`] in the result.
+    ///
+    /// Errors: as [`Self::circuit`]; [`Error::Unsupported`] for an IGBT without a model.
+    pub fn circuit_with(
+        &self,
+        c: &Circuit,
+        run: &SwitchingResult,
+        igbts: &[WindowIgbt],
+    ) -> Result<DetailedCircuit> {
         let (first, last) = match (run.times.first(), run.times.last()) {
             (Some(a), Some(b)) => (*a, *b),
             _ => return Err(bad("detail window: the ideal run has no points".into())),
@@ -105,45 +170,64 @@ impl DetailWindow {
                 .ok_or_else(|| bad(format!("detail window: no element called {name}")))
         };
         let mut replaced = vec![false; c.elements.len()];
-        let mut take = |name: &str, diode: bool| -> Result<usize> {
+        let mut take = |name: &str, what: &str| -> Result<usize> {
             let j = index(name)?;
             let fits = match c.elements[j].kind {
-                ElementKind::Switch { .. } => !diode,
-                ElementKind::Diode { .. } => diode,
+                ElementKind::Switch { .. } => what != "diode",
+                ElementKind::Igbt { .. } => what == "switch or IGBT",
+                ElementKind::Diode { .. } => what == "diode",
                 _ => false,
             };
             if !fits || replaced[j] {
                 return Err(bad(format!(
-                    "detail window: {name} must be a {} that is replaced once",
-                    if diode { "diode" } else { "switch" }
+                    "detail window: {name} must be a {what} that is replaced once"
                 )));
             }
             replaced[j] = true;
             Ok(j)
         };
-        // (element, body diode) of every device.
-        let mut found = Vec::with_capacity(self.devices.len());
+        let mut found = Vec::with_capacity(self.devices.len() + igbts.len());
         for d in &self.devices {
-            found.push(match &d.kind {
-                WindowDeviceKind::Mosfet { body, .. } => {
-                    let j = take(&d.element, false)?;
-                    let b = match body {
-                        Some(b) => Some(take(b, true)?),
-                        None => None,
-                    };
-                    if let Some(b) = b {
-                        let (sw, di) = (&c.elements[j], &c.elements[b]);
-                        if (di.a, di.b) != (sw.b, sw.a) {
-                            return Err(bad(format!(
-                                "detail window: {} is not antiparallel to {}",
-                                di.name, sw.name
-                            )));
-                        }
-                    }
-                    (j, b)
-                }
-                WindowDeviceKind::Diode(_) => (take(&d.element, true)?, None),
+            let (what, body, kind) = match &d.kind {
+                WindowDeviceKind::Mosfet {
+                    body,
+                    model,
+                    package,
+                    drive,
+                } => (
+                    "switch",
+                    body.as_ref(),
+                    FoundKind::Mosfet(model, package, drive),
+                ),
+                WindowDeviceKind::Diode(model) => ("diode", None, FoundKind::Diode(model)),
+            };
+            found.push(Found {
+                name: &d.element,
+                t_j: d.t_j,
+                j: take(&d.element, what)?,
+                body: body.map(|b| take(b, "diode")).transpose()?,
+                kind,
             });
+        }
+        for d in igbts {
+            found.push(Found {
+                name: &d.element,
+                t_j: d.t_j,
+                j: take(&d.element, "switch or IGBT")?,
+                body: d.diode.as_ref().map(|b| take(b, "diode")).transpose()?,
+                kind: FoundKind::Igbt(&d.model, &d.package, &d.drive),
+            });
+        }
+        for f in &found {
+            if let Some(b) = f.body {
+                let (sw, di) = (&c.elements[f.j], &c.elements[b]);
+                if (di.a, di.b) != (sw.b, sw.a) {
+                    return Err(bad(format!(
+                        "detail window: {} is not antiparallel to {}",
+                        di.name, sw.name
+                    )));
+                }
+            }
         }
         let t0 = self.t_start;
         let mut lin = Circuit {
@@ -154,9 +238,9 @@ impl DetailWindow {
             if replaced[j] {
                 continue;
             }
-            if e.is_winding() || matches!(e.kind, ElementKind::Igbt { .. }) {
+            if matches!(e.kind, ElementKind::Igbt { .. }) {
                 return Err(Error::Unsupported(format!(
-                    "{}: IGBTs and transformers in a detail window",
+                    "{}: an IGBT without a detailed device model in a detail window",
                     e.name
                 )));
             }
@@ -171,7 +255,9 @@ impl DetailWindow {
                 ElementKind::Capacitor { v0, .. } => {
                     *v0 = run.value_at(&run.element_voltage(c, j), t0)
                 }
-                ElementKind::Inductor { i0, .. } => {
+                ElementKind::Inductor { i0, .. }
+                | ElementKind::Transformer { i0, .. }
+                | ElementKind::Winding { i0, .. } => {
                     *i0 = run.value_at(&run.element_currents[j], t0)
                 }
                 _ => {}
@@ -179,46 +265,35 @@ impl DetailWindow {
             lin.elements.push(e);
         }
         let mut dc = DetailedCircuit::new(lin);
-        for (d, &(j, body)) in self.devices.iter().zip(&found) {
-            let e = &c.elements[j];
+        for f in &found {
+            let (j, e) = (f.j, &c.elements[f.j]);
             let v = run.value_at(&run.element_voltage(c, j), t0);
             let i = run.value_at(&run.element_currents[j], t0);
-            match &d.kind {
-                WindowDeviceKind::Mosfet {
-                    model,
-                    package,
-                    drive,
-                    ..
-                } => {
-                    let i_body = body.map_or(0.0, |b| run.value_at(&run.element_currents[b], t0));
-                    dc.mosfet(
-                        &d.element,
-                        e.a,
-                        e.b,
-                        model,
-                        package,
-                        drive,
-                        &self.gate(run, j)?,
-                        d.t_j,
-                        DeviceStart {
-                            v_ds: v,
-                            i_d: i - i_body,
-                            i_body: i_body.max(0.0),
-                        },
-                    )?;
+            let i_body = f
+                .body
+                .map_or(0.0, |b| run.value_at(&run.element_currents[b], t0));
+            let start = DeviceStart {
+                v_ds: v,
+                i_d: i - i_body,
+                i_body: i_body.max(0.0),
+            };
+            match f.kind {
+                FoundKind::Mosfet(m, package, drive) => {
+                    let g = self.gate(run, j)?;
+                    dc.mosfet(f.name, e.a, e.b, m, package, drive, &g, f.t_j, start)?;
                 }
-                WindowDeviceKind::Diode(model) => dc.diode(
-                    &d.element,
-                    e.a,
-                    e.b,
-                    model,
-                    d.t_j,
-                    DeviceStart {
+                FoundKind::Igbt(m, package, drive) => {
+                    let g = self.gate(run, j)?;
+                    dc.igbt(f.name, e.a, e.b, m, package, drive, &g, f.t_j, start)?;
+                }
+                FoundKind::Diode(m) => {
+                    let start = DeviceStart {
                         v_ds: -v,
                         i_d: -i,
                         i_body: i.max(0.0),
-                    },
-                )?,
+                    };
+                    dc.diode(f.name, e.a, e.b, m, f.t_j, start)?;
+                }
             }
         }
         Ok(dc)
