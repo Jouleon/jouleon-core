@@ -35,6 +35,17 @@ const WANT: [(usize, [f64; 4]); 16] = [
 /// (0.03 dB, more next to a resonance). Below −35 dBµV the exact solution itself loses digits.
 #[test]
 fn levels_behind_a_filter_match_the_exact_solution() {
+    compare(false);
+}
+
+/// MOSFETs with body diodes and a dead time next to the same start currents, 7.5 A in the inductors
+/// and none in the choke in series with them: they would have to jump at the start.
+#[test]
+fn start_currents_that_do_not_fit_together() {
+    compare(true);
+}
+
+fn compare(dead_time: bool) {
     let mut c = Circuit::new();
     let names = [
         "q", "p0", "n0", "p1", "n1", "x1", "a1", "a2", "k1", "k2", "y1", "y2", "d1", "sw",
@@ -83,21 +94,37 @@ fn levels_behind_a_filter_match_the_exact_solution() {
     choke
         .add_to(&mut c, "Lcm", [(a1, k1), (a2, k2)], &network)
         .unwrap();
-    let g = Pwm::new(100e3, 0.43);
+    let mut g = Pwm::new(100e3, 0.43);
     c.capacitor("Cy1", k1, y1, 15e-9, 195.0)
         .resistor("Ry1", y1, GND, 50e-3)
         .capacitor("Cy2", k2, y2, 15e-9, -195.0)
         .resistor("Ry2", y2, GND, 50e-3)
         .capacitor("Cdc", k1, d1, 10e-6, 390.0)
         .resistor("Rdc", d1, k2, 5e-3)
-        .switch("S1", k1, sw, 0.04, 1e8, g.clone())
-        .switch("S2", sw, k2, 0.04, 1e8, g.complement())
         .capacitor("Ccase", sw, GND, 100e-12, -195.0)
         .current_source("I", sw, k2, dc(15.0));
+    if dead_time {
+        g.t_dead = 200e-9;
+        c.mosfet("S1", k1, sw, 0.04, 1e8, g.clone(), 0.02, 2.5)
+            .mosfet("S2", sw, k2, 0.04, 1e8, g.complement(), 0.02, 2.5);
+    } else {
+        c.switch("S1", k1, sw, 0.04, 1e8, g.clone()).switch(
+            "S2",
+            sw,
+            k2,
+            0.04,
+            1e8,
+            g.complement(),
+        );
+    }
     let run = conducted_emission(&c, ports, &EmissionOptions::new(10e-6), &mut |_| {
         Control::Continue
     })
     .unwrap();
+    if dead_time {
+        assert!(run.repeat_change < 0.1, "{}", run.repeat_change);
+        return;
+    }
     let s = &run.disturbance;
     for (k, want) in WANT {
         let at = s.f.iter().position(|f| (f - k as f64 * 1e5).abs() < 1.0);

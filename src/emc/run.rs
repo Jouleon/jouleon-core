@@ -229,7 +229,9 @@ pub fn conducted_emission(
 /// Start state of the periodic steady state with ideal switches: from the state matrices of the
 /// switching sequence, else (a source that is not constant, a sequence that does not settle) by the
 /// search of `opts`. A drawn start state far from the steady state can need steps too small for the
-/// tolerance of the first try; the second has the one of `opts`.
+/// tolerance of the first try; the second has the one of `opts`. Then both start without
+/// currents: drawn currents that do not fit together (an inductor with a current in series with a
+/// choke without one) would have to jump.
 fn steady_start(
     c: &Circuit,
     period: f64,
@@ -239,7 +241,22 @@ fn steady_start(
     let mut o = SwitchingOptions::new(period, opts.h_max.min(period));
     o.abs_tol = opts.abs_tol;
     o.t_break = period;
-    for rel_tol in [opts.rel_tol.min(START_REL_TOL), opts.rel_tol] {
+    let mut no_currents = c.clone();
+    for e in &mut no_currents.elements {
+        match &mut e.kind {
+            ElementKind::Inductor { i0, .. }
+            | ElementKind::Transformer { i0, .. }
+            | ElementKind::Winding { i0, .. } => *i0 = 0.0,
+            _ => {}
+        }
+    }
+    let fine = opts.rel_tol.min(START_REL_TOL);
+    for (rel_tol, c) in [
+        (fine, c),
+        (opts.rel_tol, c),
+        (fine, &no_currents),
+        (opts.rel_tol, &no_currents),
+    ] {
         o.rel_tol = rel_tol;
         match periodic_start(c, &o, START_TOL, START_ROUNDS, observer) {
             Err(Error::StepTooSmall { .. }) => {}
