@@ -252,35 +252,3 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[patch.unused]]
-name = "jouleon-ai"
-version = "3.13.1"
-
-[[patch.unused]]
-name = "jouleon-llm"
-version = "3.13.1"
-
-[[patch.unused]]
-name = "jouleon-fem2d"
-version = "3.0.8"
-
-[[patch.unused]]
-name = "jouleon-io"
-version = "5.2.1"
-
-[[patch.unused]]
-name = "jouleon-surrogate"
-version = "5.2.1"
-
-[[patch.unused]]
-name = "jouleon-library"
-version = "3.5.0"
-
-[[patch.unused]]
-name = "jouleon-mcp"
-version = "3.3.1"
-
-[[patch.unused]]
-name = "jouleon-vcs"
-version = "3.1.3"
