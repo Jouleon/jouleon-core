@@ -56,6 +56,7 @@ pub use validity::{
     dc_bias_warnings, junction_temperature_warning, saturation_warning, FitQuantity, LossBalance,
     LossTotal, LossWarning, SteinmetzFitRange, DC_BIAS_RATIO_THRESHOLD,
 };
+pub(crate) use waveform::fourier;
 pub use waveform::{
     periodic_current_spectrum, InductorWaveformLosses, InductorWaveformThermalResult,
 };
