@@ -24,6 +24,13 @@ All notable changes to `jouleon-core` are listed here. The format follows
 - `emc::conducted_emission_with`: IGBTs with real edges, and the currents of elements and the
   losses of the devices over the evaluated period.
 
+### Fixed
+
+- Two inductors in series, a common-mode choke in both lines of a circuit without another path to the
+  reference, a winding in series with an output inductor and a current source in series with an
+  inductor no longer end with `SingularMatrix`: the switching transient solves cut sets of inductors
+  like it solves loops of capacitors.
+
 ### Changed
 
 - `emc::conducted_emission` with a line filter: the spectrum comes from the waveforms of the switches

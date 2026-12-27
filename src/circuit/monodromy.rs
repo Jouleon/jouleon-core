@@ -390,4 +390,34 @@ mod tests {
             assert!((x - y).abs() < 1e-7, "{x} {y}");
         }
     }
+
+    /// Two inductors in series as the input filter of the same kind of converter: one current follows
+    /// from the other. Reference: one inductor with the sum.
+    #[test]
+    fn start_state_with_an_inductor_cut_set() {
+        let build = |split: bool| {
+            let mut c = Circuit::new();
+            let [q, x, p, sw, out] = ["q", "x", "p", "sw", "out"].map(|n| c.add_node(n));
+            c.voltage_source("V", q, NodeId::GROUND, dc(100.0));
+            if split {
+                c.inductor("La", q, x, 2e-6, 0.0)
+                    .inductor("Lb", x, p, 3e-6, 0.0);
+            } else {
+                c.inductor("La", q, p, 5e-6, 0.0)
+                    .resistor("none", x, NodeId::GROUND, 1.0);
+            }
+            c.capacitor("Cf", p, NodeId::GROUND, 10e-6, 100.0)
+                .switch("S", p, sw, 10e-3, 1e8, Pwm::new(1.0 / T, 0.4))
+                .diode("D", NodeId::GROUND, sw, 20e-3, 1e8, 0.8)
+                .inductor("L", sw, out, 50e-6, 10.0)
+                .capacitor("C", out, NodeId::GROUND, 20e-6, 40.0)
+                .resistor("R", out, NodeId::GROUND, 4.0);
+            start(&c)
+        };
+        let (split, one) = (build(true), build(false));
+        assert!((split[0] - split[1]).abs() < 1e-6 * one[0].abs().max(1.0));
+        for (a, b) in split[1..].iter().zip(&one) {
+            assert!((a - b).abs() < 1e-4 * b.abs().max(1.0), "{a} {b}");
+        }
+    }
 }

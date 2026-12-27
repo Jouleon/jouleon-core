@@ -192,6 +192,27 @@ impl MnaSystem {
         self.b[k] = rhs;
     }
 
+    /// Replaces the law i = … of branch row `row_br` ([`Self::fixed_current`]) by one on voltages and
+    /// currents: `k`·(v_a − v_b) for each of `voltages` and `k`·i for each branch of `currents`, with the
+    /// right-hand side `rhs`. The KCL columns of the branch stay.
+    pub(crate) fn replace_current_row(
+        &mut self,
+        row_br: usize,
+        voltages: &[(NodeId, NodeId, f64)],
+        currents: &[(usize, f64)],
+        rhs: f64,
+    ) {
+        let k = self.n_nodes + row_br;
+        self.a.set(k, k, 0.0);
+        for &(a, b, v) in voltages {
+            self.control_row(row_br, [a, b], v);
+        }
+        for &(br, v) in currents {
+            self.add_branch_entry(row_br, br, v);
+        }
+        self.b[k] = rhs;
+    }
+
     /// Adds v to the right-hand side of branch row `br` (V or A).
     pub(crate) fn branch_rhs(&mut self, br: usize, v: f64) {
         let k = self.n_nodes + br;
