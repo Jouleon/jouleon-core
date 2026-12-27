@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::emission::check_fundamental;
 use super::linear::{LinearPart, Port};
-use super::{Disturbance, Trace, F_MAX};
+use super::{harmonics, Disturbance, Trace, F_MAX};
 use crate::circuit::detailed::{DetailWindow, DetailedOptions, WindowDevice, WindowIgbt};
 use crate::circuit::monodromy::periodic_start;
 use crate::circuit::{
@@ -446,13 +446,17 @@ pub fn conducted_emission_with(
         .iter()
         .zip(&amps)
         .map(|(name, y)| {
-            let settled = linear.as_ref().and_then(|l| l.current(name, &evaluated));
-            ElementCurrent {
+            let (t, integrated, _) = closed(&times, y, start + last, period, 0.5);
+            let mean = harmonics(&t, &integrated, 1)?.mean;
+            let settled = linear
+                .as_ref()
+                .and_then(|l| l.current(name, &evaluated, mean));
+            Ok(ElementCurrent {
                 element: name.clone(),
-                i: settled.unwrap_or_else(|| closed(&times, y, start + last, period, 0.5).1),
-            }
+                i: settled.unwrap_or(integrated),
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let repeat_change = [Trace::Line1, Trace::Line2]
         .iter()
         .flat_map(|&x| disturbance.levels(x).iter().zip(before.levels(x)))

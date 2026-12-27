@@ -24,7 +24,7 @@
 use super::harmonics;
 use crate::circuit::ac::Complex;
 use crate::circuit::{Circuit, Element, ElementKind, NodeId, Waveform};
-use crate::Result;
+use crate::{Error, Result};
 
 /// Waveforms of a two-terminal part over one period.
 pub(super) struct Port {
@@ -46,8 +46,10 @@ pub(super) struct LinearPart {
     voltages: Vec<Vec<Complex>>,
     /// The same in A per element.
     currents: Vec<Vec<Complex>>,
-    /// Direct current in A per element; 0 for elements that store no current.
-    direct: Vec<f64>,
+    /// Direct current in A per element, 0 for elements that store no current. `None` if the
+    /// circuit has no unique DC state: capacitors in series, or inductors without resistance in
+    /// parallel, share the direct voltage or current by their history.
+    direct: Option<Vec<f64>>,
 }
 
 impl LinearPart {
@@ -99,14 +101,21 @@ impl LinearPart {
                 Complex::new(c, s) * (std::f64::consts::SQRT_2 * h.rms[k])
             })
         })?;
-        let mut direct = vec![0.0; circuit.elements.len()];
-        let states = circuit.elements.iter().enumerate();
-        let states = states.filter(|(_, e)| e.is_state()).map(|(j, _)| j);
-        for (j, x) in states.zip(circuit.switching_dc_state(0.0, 1e-9)?) {
-            if !matches!(circuit.elements[j].kind, ElementKind::Capacitor { .. }) {
-                direct[j] = x;
+        let direct = match circuit.switching_dc_state(0.0, 1e-9) {
+            Ok(state) => {
+                let mut direct = vec![0.0; circuit.elements.len()];
+                let states = circuit.elements.iter().enumerate();
+                let states = states.filter(|(_, e)| e.is_state()).map(|(j, _)| j);
+                for (j, x) in states.zip(state) {
+                    if !matches!(circuit.elements[j].kind, ElementKind::Capacitor { .. }) {
+                        direct[j] = x;
+                    }
+                }
+                Some(direct)
             }
-        }
+            Err(Error::SingularMatrix | Error::NoConvergence { .. }) => None,
+            Err(e) => return Err(e),
+        };
         Ok(Self {
             circuit,
             f_0,
@@ -127,11 +136,13 @@ impl LinearPart {
     }
 
     /// Current in A of the capacitor, inductor or winding `name` at the times `t` (s) from the start
-    /// of the period; `None` if there is no such element.
-    pub fn current(&self, name: &str, t: &[f64]) -> Option<Vec<f64>> {
+    /// of the period; `None` if there is no such element. `mean` is its direct current in A, used
+    /// if the circuit alone does not determine it.
+    pub fn current(&self, name: &str, t: &[f64], mean: f64) -> Option<Vec<f64>> {
         let mut elements = self.circuit.elements.iter();
         let j = elements.position(|e| e.name == name && e.is_state())?;
         let w = 2.0 * std::f64::consts::PI * self.f_0;
+        let direct = self.direct.as_ref().map_or(mean, |d| d[j]);
         Some(
             t.iter()
                 .map(|t| {
@@ -142,7 +153,7 @@ impl LinearPart {
                         .iter()
                         .rev()
                         .fold(Complex::ZERO, |sum, i| (sum + *i) * z);
-                    self.direct[j] + sum.re
+                    direct + sum.re
                 })
                 .collect(),
         )
@@ -185,7 +196,7 @@ mod tests {
         };
         let linear = LinearPart::new(c, &[port], &t, 99).unwrap();
         let at = [1e-6, 2.5e-6, 4e-6, 6e-6];
-        let got = linear.current("L", &at).unwrap();
+        let got = linear.current("L", &at, f64::NAN).unwrap();
         for (got, want) in got
             .iter()
             .zip([half(1e-6), half(2.5e-6), half(4e-6), -half(1e-6)])
@@ -198,6 +209,6 @@ mod tests {
         let want = 4.0 * v / (3.0 * std::f64::consts::PI) * (w * l) / r.hypot(w * l);
         let z = linear.voltage(b, NodeId::GROUND)[2];
         assert!((z.abs() / want - 1.0).abs() < 1e-5, "{} {want}", z.abs());
-        assert!(linear.current("R", &at).is_none());
+        assert!(linear.current("R", &at, 0.0).is_none());
     }
 }

@@ -22,6 +22,7 @@
 //! e^X the round-off would hide the slow modes after some 40 squarings.
 
 use super::lu::Lu;
+use super::transformer::{find, union};
 use super::{Circuit, Control, ElementKind, Progress, SwitchingOptions, SwitchingResult, Waveform};
 use crate::{Error, Result};
 
@@ -146,11 +147,112 @@ impl Matrix {
     }
 }
 
+/// Sums of the states that no switching changes, as weights of the states: the charge of nodes that
+/// only capacitors connect to the rest (Σ ±C·v, e.g. the middle of two capacitors in series or an
+/// isolated secondary side with a capacitance to the primary one), and the flux of a loop of
+/// inductors (Σ ±L·i, inductors in parallel). The periodic steady state leaves them open; they keep
+/// the values of the start state.
+///
+/// Sources of a current count as a connection, because they change the charge.
+fn conserved(c: &Circuit) -> Vec<Vec<f64>> {
+    let states: Vec<_> = c.elements.iter().filter(|e| e.is_state()).collect();
+    let nodes = c.nodes.len() + 1;
+    let mut laws = Vec::new();
+    let mut part: Vec<usize> = (0..nodes).collect();
+    for e in &c.elements {
+        if !matches!(e.kind, ElementKind::Capacitor { .. }) {
+            union(&mut part, e.a.0, e.b.0);
+        }
+    }
+    let ground = find(&mut part, 0);
+    for p in 0..nodes {
+        if find(&mut part, p) != p || p == ground {
+            continue;
+        }
+        let law: Vec<f64> = states
+            .iter()
+            .map(|e| match e.kind {
+                ElementKind::Capacitor { c, .. } => {
+                    let inside =
+                        |n: usize, part: &mut Vec<usize>| f64::from(u8::from(find(part, n) == p));
+                    c * (inside(e.a.0, &mut part) - inside(e.b.0, &mut part))
+                }
+                _ => 0.0,
+            })
+            .collect();
+        if square(&law) > 0.0 {
+            laws.push(law);
+        }
+    }
+    // Forest of the inductors; each further one closes a loop through it.
+    let mut parent: Vec<Option<(usize, usize, f64)>> = vec![None; nodes];
+    let mut tree: Vec<usize> = (0..nodes).collect();
+    let mut edges: Vec<Vec<(usize, usize, f64)>> = vec![Vec::new(); nodes];
+    let mut closing = Vec::new();
+    for (j, e) in states.iter().enumerate() {
+        if matches!(e.kind, ElementKind::Inductor { .. }) && e.a != e.b {
+            if find(&mut tree, e.a.0) == find(&mut tree, e.b.0) {
+                closing.push((j, e.a.0, e.b.0));
+            } else {
+                union(&mut tree, e.a.0, e.b.0);
+                edges[e.a.0].push((e.b.0, j, 1.0));
+                edges[e.b.0].push((e.a.0, j, -1.0));
+            }
+        }
+    }
+    let mut depth = vec![usize::MAX; nodes];
+    for root in 0..nodes {
+        if depth[root] != usize::MAX {
+            continue;
+        }
+        depth[root] = 0;
+        let mut open = vec![root];
+        while let Some(n) = open.pop() {
+            for &(to, j, sign) in &edges[n] {
+                if depth[to] == usize::MAX {
+                    depth[to] = depth[n] + 1;
+                    // Sign of the inductor on the way from `to` to its parent.
+                    parent[to] = Some((n, j, -sign));
+                    open.push(to);
+                }
+            }
+        }
+    }
+    for (j, a, b) in closing {
+        // From a through the inductor to b and back through the tree.
+        let mut law = vec![0.0; states.len()];
+        law[j] = 1.0;
+        let (mut from, mut to) = (b, a);
+        while from != to {
+            let up = depth[from] >= depth[to];
+            let n = if up { from } else { to };
+            let Some((above, k, sign)) = parent[n] else {
+                break;
+            };
+            law[k] += if up { sign } else { -sign };
+            if up {
+                from = above;
+            } else {
+                to = above;
+            }
+        }
+        for (y, e) in law.iter_mut().zip(&states) {
+            if let ElementKind::Inductor { l, .. } = e.kind {
+                *y *= l;
+            }
+        }
+        laws.push(law);
+    }
+    laws
+}
+
 /// The map x(T) = M·x₀ + c of one period.
 struct PeriodMap {
     n: usize,
     /// \[M c; 0 1\].
     m: Matrix,
+    /// Weights L of the states for sums L·x that a period does not change: the voltages of
+    /// capacitor loops and [`conserved`].
     laws: Vec<Vec<f64>>,
 }
 
@@ -186,13 +288,13 @@ fn period_map(c: &Circuit, run: &SwitchingResult) -> Result<PeriodMap> {
     }
     let mut matrices: Vec<(Vec<bool>, Matrix)> = Vec::new();
     let mut m = Matrix::identity(n + 1);
-    let mut laws = Vec::new();
+    let mut loops = Vec::new();
     for (on, dt) in segments {
         let k = match matrices.iter().position(|(o, _)| *o == on) {
             Some(k) => k,
             None => {
                 let e = c.state_equations(&on, run.abs_tol)?;
-                laws = e.laws;
+                loops = e.laws;
                 // d/dt [x; 1] = [A b; 0 0]·[x; 1].
                 let mut a = Vec::with_capacity((n + 1) * (n + 1));
                 for (row, b) in e.a.chunks_exact(n).zip(&e.b) {
@@ -206,6 +308,8 @@ fn period_map(c: &Circuit, run: &SwitchingResult) -> Result<PeriodMap> {
         };
         m = matrices[k].1.exp(dt)?.times(&m);
     }
+    let mut laws = conserved(c);
+    laws.append(&mut loops);
     Ok(PeriodMap { n, m, laws })
 }
 
@@ -215,7 +319,7 @@ impl PeriodMap {
     /// A capacitor loop keeps the sum L·x of its capacitor voltages, so that L·(M − I) = 0 and the
     /// matrix is singular. The start states of a period satisfy the loop laws, a Newton step Δx must
     /// keep them: −LᵀL is added for every loop. It makes the matrix regular and gives L·Δx = 0 for a
-    /// right side with L·r = 0.
+    /// right side with L·r = 0. The same holds for the charges and fluxes of [`conserved`].
     fn newton_matrix(&self) -> Vec<f64> {
         let n = self.n;
         let mut out = Vec::with_capacity(n * n);
@@ -327,6 +431,29 @@ mod tests {
         o.t_break = T;
         o.rel_tol = 1e-7;
         periodic_start(c, &o, 1e-6, 10, &mut |_| Control::Continue).unwrap()
+    }
+
+    /// Two inductors in parallel keep the difference of their fluxes, two capacitors in series the
+    /// charge between them, whatever the start state is.
+    #[test]
+    fn start_state_keeps_the_flux_and_the_charge() {
+        let mut c = Circuit::new();
+        let [p, sw, o, m] = ["p", "sw", "o", "m"].map(|n| c.add_node(n));
+        let g = Pwm::new(1.0 / T, 0.5);
+        c.voltage_source("V", p, NodeId::GROUND, dc(100.0))
+            .switch("S1", p, sw, 1e-3, 1e8, g.clone())
+            .switch("S2", sw, NodeId::GROUND, 1e-3, 1e8, g.complement())
+            .inductor("L1", o, sw, 100e-6, -4.0)
+            .inductor("L2", sw, o, 50e-6, 1.0)
+            .resistor("R", o, NodeId::GROUND, 10.0)
+            .capacitor("C1", sw, m, 2e-9, 30.0)
+            .capacitor("C2", NodeId::GROUND, m, 1e-9, 10.0);
+        let x = start(&c);
+        // Flux difference 100 µH·4 A − 50 µH·1 A, charge −2 nF·30 V − 1 nF·10 V.
+        assert!((-100.0 * x[0] - 50.0 * x[1] - 350.0).abs() < 1e-3, "{x:?}");
+        assert!((2.0 * x[2] + x[3] - 70.0).abs() < 1e-3, "{x:?}");
+        // The sum of the currents is that of one inductor of 33.3 µH: mean 5 A.
+        assert!((x[1] - x[0] - 5.0).abs() < 4.0, "{x:?}");
     }
 
     /// A half bridge feeds R and L: i(0) = V/R·(e^(D·T/τ) − 1)/(e^(T/τ) − 1), τ = L/R.

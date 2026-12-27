@@ -10,8 +10,9 @@ use jouleon_core::circuit::detailed::{
 };
 use jouleon_core::circuit::{Circuit, Control, NodeId, Pwm, Waveform};
 use jouleon_core::emc::{
-    conducted_emission, dbuv, ArtificialNetwork, EdgeModel, EmissionOptions, EmissionRun,
-    MeasuringPorts, NetworkPort, RealEdges, StrayInductance, Trace,
+    conducted_emission, conducted_emission_with, dbuv, harmonics, ArtificialNetwork, EdgeModel,
+    EmissionExtras, EmissionOptions, EmissionRun, MeasuringPorts, NetworkPort, RealEdges,
+    StrayInductance, Trace,
 };
 use jouleon_core::Error;
 
@@ -458,4 +459,58 @@ fn edges_without_a_pause_are_an_error() {
         matches!(&e, Error::InvalidParameter(m) if m.contains("no pause")),
         "{e}"
     );
+}
+
+/// Capacitors in series and ideal inductors in parallel have no unique DC state. The spectrum does
+/// not need one, and the direct currents come from the integration.
+#[test]
+fn a_circuit_without_a_unique_dc_state() {
+    let run = |parts: &dyn Fn(&mut Circuit, NodeId, NodeId, NodeId)| {
+        let mut c = Circuit::new();
+        let (p, n, sw) = (c.add_node("p"), c.add_node("n"), c.add_node("sw"));
+        let ports = networks(&mut c, ArtificialNetwork::LINE_50_UH, p, n);
+        let g = Pwm::new(100e3, 0.5);
+        c.capacitor("Cx", p, n, 10e-6, 98.0)
+            .switch("S1", p, sw, 0.01, 1e8, g.clone())
+            .switch("S2", sw, n, 0.01, 1e8, g.complement())
+            .capacitor("Cp", sw, GND, 200e-12, 0.0);
+        parts(&mut c, p, n, sw);
+        let mut x = EmissionExtras::default();
+        x.currents = vec!["La".into()];
+        conducted_emission_with(&c, ports, &EmissionOptions::new(10e-6), &x, &mut |_| {
+            Control::Continue
+        })
+        .unwrap()
+    };
+    // Split DC link: as with a bleed resistor that makes the DC state unique.
+    let split = |bleed: bool| {
+        run(&|c, p, n, sw| {
+            let m = c.add_node("m");
+            c.capacitor("Ca", p, m, 1e-6, 49.0)
+                .capacitor("Cb", m, n, 1e-6, 49.0);
+            if bleed {
+                c.resistor("Rm", m, n, 1e6);
+            }
+            let o = c.add_node("o");
+            c.inductor("La", sw, o, 50e-6, 5.0)
+                .resistor("Ro", o, n, 10.0);
+        })
+    };
+    let (a, b) = (split(false), split(true));
+    let parallel = run(&|c, _, n, sw| {
+        let o = c.add_node("o");
+        c.inductor("La", sw, o, 100e-6, 2.5)
+            .inductor("Lb", sw, o, 100e-6, 2.5)
+            .resistor("Ro", o, n, 10.0);
+    });
+    for t in [Trace::Line1, Trace::Differential] {
+        let (a, b) = (a.run.disturbance.levels(t), b.run.disturbance.levels(t));
+        for (a, b) in a.iter().zip(b) {
+            assert!((a - b).abs() < 0.01 || a.max(*b) < 0.0, "{a} {b}");
+        }
+    }
+    // Direct current of each inductor: half of 100 V·D/R_o, D = 0.5.
+    let i = &parallel.currents[0].i;
+    let mean = harmonics(&parallel.run.times, i, 1).unwrap().mean;
+    assert!((mean / 2.5 - 1.0).abs() < 1e-3, "{mean}");
 }
