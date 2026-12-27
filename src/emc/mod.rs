@@ -38,7 +38,7 @@ mod spectrum;
 
 pub use choke::{
     check_permeability, permeability_at, ChokeLosses, ChokeNetwork, CommonModeChoke,
-    PermeabilityPoint,
+    PermeabilityPoint, PERMEABILITY_F,
 };
 pub use design::{
     corner_frequency, damping_branch, design_filter, required_attenuation, y_capacitance_limit,

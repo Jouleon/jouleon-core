@@ -49,7 +49,7 @@ const AUX_LEAKAGE: f64 = 1e-5;
 /// One point of a permeability curve.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PermeabilityPoint {
-    /// Frequency in Hz (finite, > 0).
+    /// Frequency in Hz ([`PERMEABILITY_F`]).
     pub f: f64,
     /// Real part µ' of the relative permeability (series form, dimensionless; finite).
     pub mu_re: f64,
@@ -57,12 +57,15 @@ pub struct PermeabilityPoint {
     pub mu_im: f64,
 }
 
-/// Checks a permeability curve: at least one point, frequencies ascending, µ' > 0 at the first
-/// point, µ'' ≥ 0 and µ ≠ 0 everywhere ([`Error::InvalidParameter`]).
+/// Frequencies in Hz that a permeability curve may have. Ferrites and iron powders lose their
+/// permeability far below the upper end; the range bounds the size of the fitted network.
+pub const PERMEABILITY_F: std::ops::RangeInclusive<f64> = 1.0..=1e11;
+
+/// Checks a permeability curve: at least one point, ascending frequencies in [`PERMEABILITY_F`],
+/// µ' > 0 at the first point, µ'' ≥ 0 and µ ≠ 0 everywhere ([`Error::InvalidParameter`]).
 pub fn check_permeability(curve: &[PermeabilityPoint]) -> Result<()> {
     let ok = |p: &PermeabilityPoint| {
-        p.f.is_finite()
-            && p.f > 0.0
+        PERMEABILITY_F.contains(&p.f)
             && p.mu_re.is_finite()
             && p.mu_im.is_finite()
             && p.mu_im >= 0.0
@@ -75,8 +78,8 @@ pub fn check_permeability(curve: &[PermeabilityPoint]) -> Result<()> {
         Ok(())
     } else {
         Err(Error::InvalidParameter(
-            "permeability curve: needs points with ascending f > 0 Hz, mu_re > 0 at the first \
-             one and mu_im >= 0"
+            "permeability curve: needs points with ascending f from 1 Hz to 1e11 Hz, mu_re > 0 \
+             at the first one and mu_im >= 0"
                 .into(),
         ))
     }
@@ -221,7 +224,8 @@ impl CommonModeChoke {
     /// Impedance in Ω of one winding with the other one open at `f` in Hz (finite, > 0): the curve
     /// "impedance over frequency" of data sheets, R + jω·L_σ + Z_m in parallel with the winding
     /// capacitance. The capacitance of the open winding is taken as acting on the core like the
-    /// one of the driven winding, so it counts twice.
+    /// one of the driven winding, so it counts twice. Above the last point of the curve
+    /// ([`permeability_at`]) the value says nothing about the choke.
     ///
     /// Errors: [`Error::InvalidParameter`] for invalid values.
     pub fn impedance(&self, f: f64) -> Result<Complex> {
@@ -640,6 +644,23 @@ mod tests {
     /// N = 12, A_e = 1 cm², L_m = 1.99 mH, L_σ = 10 µH; i_cm = 20 mA, i_dm = 10 A:
     /// B_1 = (1.99 mH·20 mA + 10 µH·10.01 A)/(12·1 cm²) = (39.8 + 100.1) µVs/1.2e-3 m² = 116.6 mT,
     /// B_2 = (39.8 − 99.9) µVs/1.2e-3 m² = −50.1 mT.
+    /// A curve that no material has is an error, not a network without end.
+    #[test]
+    fn curves_outside_the_range_are_errors() {
+        let point = |f, mu_re| PermeabilityPoint {
+            f,
+            mu_re,
+            mu_im: 1.0,
+        };
+        let mut choke = CommonModeChoke::from_data_sheet(1e-3, 1e-5, 0.01).unwrap();
+        for (a, b) in [(1e-200, 1e200), (0.9, 1e6), (1e4, 1.1e11)] {
+            choke.permeability = vec![point(a, 5000.0), point(b, 1.0)];
+            assert!(matches!(choke.network(), Err(Error::InvalidParameter(_))));
+        }
+        choke.permeability = vec![point(1.0, 5000.0), point(1e11, 1.0)];
+        assert!(choke.network().is_ok());
+    }
+
     #[test]
     fn flux_density_matches_the_hand_calculation() {
         let b = choke(Vec::new())
