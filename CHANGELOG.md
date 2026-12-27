@@ -31,6 +31,9 @@ All notable changes to `jouleon-core` are listed here. The format follows
   inductor no longer end with `SingularMatrix`: the switching transient solves cut sets of inductors
   like it solves loops of capacitors.
 
+- The periodic steady state from the state matrices keeps the charge of nodes that only capacitors
+  connect and the flux of inductors in parallel, instead of an arbitrary value.
+
 ### Changed
 
 - `emc::conducted_emission` with a line filter: the spectrum comes from the waveforms of the switches
