@@ -112,8 +112,8 @@ pub use shooting::{
 pub use step_response::{step_response, StepFigures, StepWindow};
 pub use switching::{
     Control, Progress, Pwm, SineModulation, SwitchingEvent, SwitchingOptions, SwitchingResult,
-    INTERPOLATION_POINTS, INTERPOLATION_SPACING_RATIO, MAX_EVENT_REFINEMENTS, MAX_SWITCHING_STEPS,
-    SDIRK_STAGES, TRAPEZOIDAL_RETRY_STEPS,
+    INTERPOLATION_POINTS, INTERPOLATION_SPACING_RATIO, MAX_EVENT_REFINEMENTS, MAX_RECORDED_VALUES,
+    MAX_SWITCHING_STEPS, SDIRK_STAGES, TRAPEZOIDAL_RETRY_STEPS,
 };
 pub use transformer::{
     transformer_losses, TransformerCore, TransformerLosses, TransformerWinding,

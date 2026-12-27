@@ -4,6 +4,16 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.0] - 2026-12-27
+
+### Security
+
+- Circuit transients have a memory limit: a run keeps at most `circuit::MAX_RECORDED_VALUES`
+  waveform values (2²⁷, 1 GiB). A run that needs more is refused with `InvalidParameter`, before
+  the first step where `t_stop / h_max` already shows it. Until now only the number of steps was
+  limited, so a large circuit could use all memory. Longer runs are possible with `record_from`.
+  Results of runs within the limit are unchanged.
+
 ## [3.6.1] - 2026-12-25
 
 ### Fixed

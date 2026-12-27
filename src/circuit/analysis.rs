@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::lu::Lu;
 use super::stamp::{alpha, beta, DcMode, History, MnaSystem, StepMethod};
+use super::switching::MAX_RECORDED_VALUES;
 use super::transformer::Magnetics;
 use super::{Circuit, ElementKind, NodeId};
 use crate::{Error, Result};
@@ -207,7 +208,9 @@ impl Circuit {
     /// initial values), all later steps `opts.method`. The LU factors are computed once per
     /// (h, method, topology) and reused for every step.
     ///
-    /// Errors: as [`Circuit::dc_operating_point`] (a singular companion system means a loop of
+    /// Errors: [`Error::InvalidParameter`] also for more than [`super::MAX_RECORDED_VALUES`]
+    /// stored values (time points × waveforms); as [`Circuit::dc_operating_point`] (a singular
+    /// companion system means a loop of
     /// voltage sources or a cut-set of current sources); [`Error::NonFinite`] if a solution
     /// value is not finite.
     pub fn transient(&self, opts: &TransientOptions) -> Result<TransientResult> {
@@ -217,6 +220,13 @@ impl Circuit {
         let n_nodes = self.node_count();
         let (map, nb) = layout(self, false);
         let steps = opts.steps();
+        if (steps + 1).saturating_mul(1 + n_nodes + nb) > MAX_RECORDED_VALUES {
+            return Err(Error::InvalidParameter(format!(
+                "{steps} steps x {} waveforms are more than {MAX_RECORDED_VALUES} stored values: \
+                 raise h or shorten the run",
+                1 + n_nodes + nb
+            )));
+        }
 
         // Initial state x_0 of every reactive element and the t = 0 solution.
         let mode = match opts.initial {
