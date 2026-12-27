@@ -4,6 +4,20 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.8.0] - 2026-12-27
+
+### Added
+
+- Conducted emission from 150 kHz to 30 MHz (module `emc`, jouleon/jouleon#435):
+  `conducted_emission` calculates the disturbance voltage of a circuit at two artificial networks
+  (`ArtificialNetwork`, 50 µH and 5 µH) in dBµV, with its common-mode and differential-mode parts,
+  with ideal switches or with real switching edges over whole periods. `LimitLine` and
+  `Disturbance::margins` compare it with a limit. A half bridge agrees with ngspice within 0.1 dB.
+  A fundamental frequency below 9 kHz (sine PWM, mains rectifiers) is refused: it needs a model of
+  the measuring receiver.
+- `emc::harmonics`: amplitude, phase and mean value of a signal over one period, exact for the
+  uneven time steps of the solver (core part of jouleon/jouleon#419).
+
 ## [3.7.0] - 2026-12-27
 
 ### Security

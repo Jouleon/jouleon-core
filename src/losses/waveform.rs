@@ -84,39 +84,27 @@ impl Corners {
     }
 }
 
-/// Spectrum of one period of a piecewise-linear current: times `t` in s (non-decreasing, a
-/// repeated time is a left/right limit pair; the period is `T = t[last] − t[0]` > 0) and
-/// currents `i` in A (finite), the waveform repeated with period T. Returns I_dc, the RMS
-/// amplitudes of the harmonics k = 1 … `n_harmonics` (≥ 1) at k·f_0, f_0 = 1/T, and the
-/// Parseval tail in A².
-///
-/// Exact per segment: with ω_k = 2πk/T, the antiderivative of `i(t)·e^{−jω t}` on a linear
-/// segment with slope s is `e^{−jω t}·(j·i(t)/ω + s/ω²)` (integration by parts), so
-///
-/// ```text
-/// c_k = (1/T) Σ_corners e^{−jω_k t_p} · [ j·(i_p⁻ − i_p⁺)/ω_k + (s_p⁻ − s_p⁺)/ω_k² ]
-/// I_k,rms = √2·|c_k|,   I_dc = (1/T)·Σ_seg Δt·(i_a + i_b)/2
-/// tail = (1/T)·Σ_seg Δt·(i_a² + i_a·i_b + i_b²)/3 − I_dc² − Σ_k I_k,rms²   (≥ 0)
-/// ```
-///
-/// (i_p⁻, i_p⁺ and s_p⁻, s_p⁺ are the values and slopes left/right of corner p; the end of
-/// the period wraps to its start, so a waveform that is not exactly periodic has a jump
-/// there). A triangle gives the closed form of
-/// [`super::magnetics::triangle_current_spectrum`].
-///
-/// # Errors
-///
-/// [`Error::InvalidParameter`] for fewer than 2 points, different lengths, non-finite values,
-/// decreasing times, a zero period or `n_harmonics = 0`; [`Error::NonFinite`] on overflow.
-pub fn periodic_current_spectrum(
-    t: &[f64],
-    i: &[f64],
-    n_harmonics: usize,
-) -> Result<CurrentSpectrum> {
+/// Fourier coefficients of one period of a piecewise-linear signal.
+pub(crate) struct Fourier {
+    /// Period T in s.
+    pub(crate) period: f64,
+    /// Mean value (unit of the signal).
+    pub(crate) mean: f64,
+    /// Mean of the square (unit of the signal squared).
+    pub(crate) mean_sq: f64,
+    /// Real parts of T·c_k, k = 1 … n (unit of the signal times s), phase counted from `t[0]`.
+    pub(crate) re: Vec<f64>,
+    /// Imaginary parts of T·c_k.
+    pub(crate) im: Vec<f64>,
+}
+
+/// Mean value, mean square and the coefficients T·c_k, k = 1 … `n_harmonics` (≥ 1), of the
+/// signal `y` over one period `t`; formula and errors as in [`periodic_current_spectrum`].
+pub(crate) fn fourier(t: &[f64], y: &[f64], n_harmonics: usize) -> Result<Fourier> {
     if n_harmonics == 0 {
         return Err(Error::InvalidParameter("n_harmonics must be ≥ 1".into()));
     }
-    let c = Corners::new(t, i)?;
+    let c = Corners::new(t, y)?;
     let period = c.period();
     let m = c.segments();
     let (mut mean, mut ms) = (0.0, 0.0);
@@ -125,8 +113,8 @@ pub fn periodic_current_spectrum(
         mean += dt * 0.5 * (a + b);
         ms += dt * (a * a + a * b + b * b) / 3.0;
     }
-    let i_dc = mean / period;
-    let ms = ms / period;
+    let mean = mean / period;
+    let mean_sq = ms / period;
     // Accumulate c_k·T·(per corner) with the rotation e^{−jω_k τ} = z^k, τ = t_p − t_0.
     let mut re = vec![0.0; n_harmonics];
     let mut im = vec![0.0; n_harmonics];
@@ -160,6 +148,51 @@ pub fn periodic_current_spectrum(
             im[k] += zr * bi + zi * br;
         }
     }
+    Ok(Fourier {
+        period,
+        mean,
+        mean_sq,
+        re,
+        im,
+    })
+}
+
+/// Spectrum of one period of a piecewise-linear current: times `t` in s (non-decreasing, a
+/// repeated time is a left/right limit pair; the period is `T = t[last] − t[0]` > 0) and
+/// currents `i` in A (finite), the waveform repeated with period T. Returns I_dc, the RMS
+/// amplitudes of the harmonics k = 1 … `n_harmonics` (≥ 1) at k·f_0, f_0 = 1/T, and the
+/// Parseval tail in A².
+///
+/// Exact per segment: with ω_k = 2πk/T, the antiderivative of `i(t)·e^{−jω t}` on a linear
+/// segment with slope s is `e^{−jω t}·(j·i(t)/ω + s/ω²)` (integration by parts), so
+///
+/// ```text
+/// c_k = (1/T) Σ_corners e^{−jω_k t_p} · [ j·(i_p⁻ − i_p⁺)/ω_k + (s_p⁻ − s_p⁺)/ω_k² ]
+/// I_k,rms = √2·|c_k|,   I_dc = (1/T)·Σ_seg Δt·(i_a + i_b)/2
+/// tail = (1/T)·Σ_seg Δt·(i_a² + i_a·i_b + i_b²)/3 − I_dc² − Σ_k I_k,rms²   (≥ 0)
+/// ```
+///
+/// (i_p⁻, i_p⁺ and s_p⁻, s_p⁺ are the values and slopes left/right of corner p; the end of
+/// the period wraps to its start, so a waveform that is not exactly periodic has a jump
+/// there). A triangle gives the closed form of
+/// [`super::magnetics::triangle_current_spectrum`].
+///
+/// # Errors
+///
+/// [`Error::InvalidParameter`] for fewer than 2 points, different lengths, non-finite values,
+/// decreasing times, a zero period or `n_harmonics = 0`; [`Error::NonFinite`] on overflow.
+pub fn periodic_current_spectrum(
+    t: &[f64],
+    i: &[f64],
+    n_harmonics: usize,
+) -> Result<CurrentSpectrum> {
+    let Fourier {
+        period,
+        mean: i_dc,
+        mean_sq: ms,
+        re,
+        im,
+    } = fourier(t, i, n_harmonics)?;
     let i_rms: Vec<f64> = re
         .iter()
         .zip(&im)

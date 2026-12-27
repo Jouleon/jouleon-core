@@ -1,0 +1,328 @@
+//! Verification of the conducted emission (`emc`): a linear circuit against its closed form, and
+//! a half bridge with real switching edges against ngspice
+//! (`tests/ngspice/conducted_emission.py`).
+
+use std::f64::consts::PI;
+
+use jouleon_core::circuit::detailed::{
+    CapacitanceCurve, DiodeModel, GateDrive, MosfetModel, Package, Recovery, WindowDevice,
+    WindowDeviceKind,
+};
+use jouleon_core::circuit::{Circuit, Control, NodeId, Pwm, Waveform};
+use jouleon_core::emc::{
+    conducted_emission, dbuv, ArtificialNetwork, EdgeModel, EmissionOptions, EmissionRun,
+    MeasuringPorts, NetworkPort, RealEdges, StrayInductance, Trace,
+};
+use jouleon_core::Error;
+
+const GND: NodeId = NodeId::GROUND;
+
+fn dc(value: f64) -> Waveform {
+    Waveform::Dc { value }
+}
+
+fn line(k: usize, d: &EmissionRun) -> usize {
+    let f = k as f64 * d.disturbance.f_0;
+    d.disturbance
+        .f
+        .iter()
+        .position(|x| (x - f).abs() < 1.0)
+        .unwrap()
+}
+
+/// Two networks between a supply of 100 V and the converter nodes `p`, `n`.
+fn networks(c: &mut Circuit, an: ArtificialNetwork, p: NodeId, n: NodeId) -> MeasuringPorts {
+    let (sp, sn) = (c.add_node("sp"), c.add_node("sn"));
+    c.voltage_source("V", sp, sn, dc(100.0));
+    let mut add = |name: &str, supply, equipment| {
+        an.add_to(
+            c,
+            name,
+            NetworkPort {
+                supply,
+                equipment,
+                reference: GND,
+            },
+        )
+        .unwrap()
+    };
+    MeasuringPorts {
+        line_1: add("AN1", sp, p),
+        line_2: add("AN2", sn, n),
+        reference: GND,
+    }
+}
+
+/// A switching node that jumps between the two lines feeds a common-mode current through C_p.
+///
+/// The bridge is ideal in effect (1 µΩ switches, 100 µF between the lines), so the node carries a
+/// square wave of ±V/2 against the middle of the lines. For the common mode the two lines are in
+/// parallel: V_k = (V/2)·4/(π k)/√2 (RMS, odd k) drives the loop of C_p and Z_AN/2, so the lines
+/// carry |V_x| = V_k·|Z_AN/2| / |Z_AN/2 + 1/(jωC_p)|. The measuring port gets
+/// |V_x|·R_m/|R_m + 1/(jωC_c)|. The supply between the networks does not matter for the common
+/// mode.
+#[test]
+fn common_mode_current_of_a_square_wave() {
+    let an = ArtificialNetwork::LINE_50_UH;
+    let (f_0, c_p) = (100e3, 200e-12);
+    let mut c = Circuit::new();
+    let (p, n, sw) = (c.add_node("p"), c.add_node("n"), c.add_node("sw"));
+    let ports = networks(&mut c, an, p, n);
+    let g = Pwm::new(f_0, 0.5);
+    c.capacitor("Cx", p, n, 100e-6, 100.0)
+        .switch("S1", p, sw, 1e-3, 1e9, g.clone())
+        .switch("S2", sw, n, 1e-3, 1e9, g.complement())
+        .capacitor("Cp", sw, GND, c_p, 0.0);
+    let run = conducted_emission(&c, ports, &EmissionOptions::new(1.0 / f_0), &mut |_| {
+        Control::Continue
+    })
+    .unwrap();
+    for k in [3usize, 5, 11, 51, 101, 201, 299] {
+        let w = 2.0 * PI * f_0 * k as f64;
+        let v_k = 50.0 * 4.0 / (PI * k as f64) / 2f64.sqrt();
+        let (r, x) = an.impedance(f_0 * k as f64).unwrap();
+        let (r, x) = (r / 2.0, x / 2.0);
+        let v_x = v_k * r.hypot(x) / r.hypot(x - 1.0 / (w * c_p));
+        let port = an.r_measure / an.r_measure.hypot(1.0 / (w * an.c_couple));
+        let want = dbuv(v_x * port);
+        let at = line(k, &run);
+        for trace in [Trace::Common, Trace::Line1, Trace::Line2] {
+            let got = run.disturbance.levels(trace)[at];
+            assert!(
+                (got - want).abs() < 0.15,
+                "{trace:?} k = {k}: {got} / {want}"
+            );
+        }
+    }
+    assert!(run.repeat_change < 0.1, "{}", run.repeat_change);
+}
+
+/// The 40 mΩ device of `tests/ngspice/double_pulse.py` (invented round values).
+fn device(element: &str) -> WindowDevice {
+    let curve = |c0, c1, v1| CapacitanceCurve {
+        points: vec![(0.0, c0), (v1, c1)],
+    };
+    WindowDevice {
+        element: element.into(),
+        t_j: 25.0,
+        kind: WindowDeviceKind::Mosfet {
+            body: Some(format!("{element}.body")),
+            model: Box::new(MosfetModel {
+                v_th: 5.0,
+                v_th_tc: -0.008,
+                k: 6.0,
+                alpha: 1.6,
+                mobility_exp: 0.5,
+                lambda: 0.003,
+                dibl: 0.0,
+                v_smooth: 0.2,
+                v_gs_on: 15.0,
+                r_ds_on_25: 0.040,
+                r_ds_on_tc: 0.005,
+                c_gs: 2e-9,
+                c_gd: curve(0.4e-9, 0.02e-9, 60.0),
+                c_ds: curve(1.5e-9, 0.15e-9, 100.0),
+                r_g_int: 2.0,
+                body: Some(DiodeModel {
+                    v_f0: 2.5,
+                    v_f0_tc: -0.002,
+                    r_f: 0.02,
+                    r_f_tc: 0.0,
+                    v_smooth: 0.05,
+                    c_j: None,
+                    recovery: Some(Recovery {
+                        tau: 20e-9,
+                        t_m: 12e-9,
+                    }),
+                }),
+            }),
+            package: Package {
+                l_d: 3e-9,
+                l_s: 5e-9,
+                l_g: 4e-9,
+                kelvin_source: true,
+            },
+            drive: GateDrive {
+                v_on: 15.0,
+                v_off: -4.0,
+                r_g_on: 10.0,
+                r_g_off: 10.0,
+                t_edge: 5e-9,
+            },
+        },
+    }
+}
+
+/// The half bridge of `tests/ngspice/conducted_emission.py`: 400 V, 15 A, 100 kHz, 5 µH networks,
+/// two capacitors with ESR and ESL, 4.7 nF from each line to the reference, 100 pF at the
+/// switching node.
+fn half_bridge() -> (Circuit, MeasuringPorts, RealEdges) {
+    let mut c = Circuit::new();
+    let names = ["q", "p0", "n0", "p1", "n1", "x1", "x2", "y1", "y2", "sw"];
+    let [q, p0, n0, p1, n1, x1, x2, y1, y2, sw] = names.map(|n| c.add_node(n));
+    c.voltage_source("Vs", q, n0, dc(400.0))
+        .resistor("Rs", q, p0, 1.0);
+    let mut add = |name: &str, supply, equipment| {
+        ArtificialNetwork::LINE_5_UH
+            .add_to(
+                &mut c,
+                name,
+                NetworkPort {
+                    supply,
+                    equipment,
+                    reference: GND,
+                },
+            )
+            .unwrap()
+    };
+    let ports = MeasuringPorts {
+        line_1: add("AN1", p0, p1),
+        line_2: add("AN2", n0, n1),
+        reference: GND,
+    };
+    let mut g = Pwm::new(100e3, 0.5);
+    g.t_dead = 200e-9;
+    c.capacitor("Cx", p1, x1, 10e-6, 392.0)
+        .resistor("Rx", x1, x2, 5e-3)
+        .voltage_source("Lx", x2, n1, dc(0.0))
+        .capacitor("Cd", p1, y1, 1e-6, 392.0)
+        .resistor("Rd", y1, y2, 20e-3)
+        .voltage_source("Ld", y2, n1, dc(0.0))
+        .capacitor("Cyp", p1, GND, 4.7e-9, 196.0)
+        .capacitor("Cyn", n1, GND, 4.7e-9, -196.0)
+        .mosfet("Q1", p1, sw, 0.04, 1e8, g.clone(), 0.02, 2.5)
+        .mosfet("Q2", sw, n1, 0.04, 1e8, g.complement(), 0.02, 2.5)
+        .capacitor("Cpar", sw, GND, 100e-12, -196.0)
+        .current_source("Iload", sw, n1, dc(15.0));
+    let stray = |element: &str, l| StrayInductance {
+        element: element.into(),
+        l,
+    };
+    let real = RealEdges {
+        devices: vec![device("Q1"), device("Q2")],
+        t_dead: 0.0,
+        stray: vec![stray("Lx", 20e-9), stray("Ld", 10e-9)],
+        rel_tol: 1e-4,
+    };
+    (c, ports, real)
+}
+
+/// Levels of `tests/ngspice/conducted_emission.py` with TMAX = 0.1 ns: harmonic of 100 kHz, then
+/// line 1, line 2, common mode and differential mode in dBµV.
+#[rustfmt::skip]
+const NGSPICE: [(usize, [f64; 4]); 19] = [
+    (2, [78.64, 79.85, 71.56, 78.48]),
+    (3, [93.32, 96.01, 94.42, 84.80]),
+    (5, [100.71, 99.78, 100.05, 87.23]),
+    (10, [103.56, 105.29, 103.89, 95.72]),
+    (11, [105.80, 107.76, 106.69, 93.49]),
+    (20, [100.88, 100.35, 100.61, 75.77]),
+    (21, [91.24, 90.17, 90.68, 72.27]),
+    (50, [81.01, 80.79, 76.37, 79.01]),
+    (51, [90.95, 92.61, 91.30, 82.69]),
+    (100, [85.21, 86.34, 75.80, 85.36]),
+    (101, [80.43, 89.48, 84.37, 83.52]),
+    (150, [88.23, 89.67, 75.18, 88.83]),
+    (151, [78.20, 88.57, 79.45, 84.84]),
+    (200, [90.70, 92.16, 74.37, 91.41]),
+    (201, [85.66, 89.27, 74.90, 87.60]),
+    (250, [93.30, 94.59, 73.49, 93.95]),
+    (251, [91.04, 92.05, 70.17, 91.55]),
+    (299, [96.52, 96.78, 63.20, 96.65]),
+    (300, [96.98, 97.92, 72.84, 97.46]),
+];
+
+#[test]
+fn half_bridge_with_real_edges_matches_ngspice() {
+    let (c, ports, real) = half_bridge();
+    let mut o = EmissionOptions::new(10e-6);
+    o.edges = EdgeModel::Real(Box::new(real));
+    let run = conducted_emission(&c, ports, &o, &mut |_| Control::Continue).unwrap();
+    let traces = [
+        Trace::Line1,
+        Trace::Line2,
+        Trace::Common,
+        Trace::Differential,
+    ];
+    for (k, want) in NGSPICE {
+        let at = line(k, &run);
+        for (trace, want) in traces.into_iter().zip(want) {
+            let got = run.disturbance.levels(trace)[at];
+            assert!(
+                (got - want).abs() < 0.15,
+                "{trace:?} k = {k}: {got} instead of {want}"
+            );
+        }
+    }
+    assert!(run.repeat_change < 0.5, "{}", run.repeat_change);
+    assert!((run.times[run.times.len() - 1] - 10e-6).abs() < 1e-15);
+}
+
+#[test]
+fn bad_cases_are_errors() {
+    let (c, ports, real) = half_bridge();
+    let run = |ports, o: &EmissionOptions| {
+        conducted_emission(&c, ports, o, &mut |_| Control::Continue).unwrap_err()
+    };
+    let o = EmissionOptions::new(10e-6);
+    let invalid = |e| matches!(e, Error::InvalidParameter(_));
+    // Several lines within the receiver bandwidth.
+    assert!(matches!(
+        run(ports, &EmissionOptions::new(1.0 / 50.0)),
+        Error::Unsupported(_)
+    ));
+    for period in [0.0, -1e-5, f64::NAN] {
+        assert!(invalid(run(ports, &EmissionOptions::new(period))));
+    }
+    for f_max in [1e5, 1e8, f64::NAN] {
+        assert!(invalid(run(ports, &EmissionOptions { f_max, ..o.clone() })));
+    }
+    let settle_periods = 0;
+    assert!(invalid(run(
+        ports,
+        &EmissionOptions {
+            settle_periods,
+            ..o.clone()
+        }
+    )));
+    let nowhere = MeasuringPorts {
+        line_2: NodeId(99),
+        ..ports
+    };
+    assert!(invalid(run(nowhere, &o)));
+    // A stray inductance in place of something else than a 0 V source.
+    for (element, l) in [("Vs", 1e-9), ("nothing", 1e-9), ("Lx", 0.0)] {
+        let mut real = real.clone();
+        real.stray = vec![StrayInductance {
+            element: element.into(),
+            l,
+        }];
+        let edges = EdgeModel::Real(Box::new(real));
+        assert!(invalid(run(ports, &EmissionOptions { edges, ..o.clone() })));
+    }
+    let mut negative = real;
+    negative.t_dead = -1e-9;
+    let edges = EdgeModel::Real(Box::new(negative));
+    assert!(invalid(run(ports, &EmissionOptions { edges, ..o.clone() })));
+    let stopped = conducted_emission(&c, ports, &o, &mut |_| Control::Stop);
+    assert_eq!(stopped.unwrap_err(), Error::Cancelled);
+}
+
+/// 12 MHz: the pause between two edges is 42 ns, too short for a quiet start.
+#[test]
+fn edges_without_a_pause_are_an_error() {
+    let mut c = Circuit::new();
+    let (p, n, sw) = (c.add_node("p"), c.add_node("n"), c.add_node("sw"));
+    let ports = networks(&mut c, ArtificialNetwork::LINE_50_UH, p, n);
+    let g = Pwm::new(12e6, 0.5);
+    c.capacitor("Cx", p, n, 1e-6, 100.0)
+        .switch("S1", p, sw, 1e-3, 1e9, g.clone())
+        .switch("S2", sw, n, 1e-3, 1e9, g.complement())
+        .capacitor("Cp", sw, GND, 1e-10, 0.0);
+    let o = EmissionOptions::new(1.0 / 12e6);
+    let e = conducted_emission(&c, ports, &o, &mut |_| Control::Continue).unwrap_err();
+    assert!(
+        matches!(&e, Error::InvalidParameter(m) if m.contains("no pause")),
+        "{e}"
+    );
+}

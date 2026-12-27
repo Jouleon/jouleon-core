@@ -25,6 +25,8 @@
 //! - [`passives`]: inductances and capacitances from model parameters (core and gap, A_L,
 //!   plate and multilayer capacitors, DC-bias derating, ESR, conductor parasitics, resonant
 //!   tanks), either given or computed ([`passives::InductanceInput`]).
+//! - [`emc`]: conducted emission from 150 kHz to 30 MHz: harmonics of a signal, artificial
+//!   networks (LISN), disturbance voltage in dBµV, limit lines.
 //! - [`coupling`]: electro-thermal fixed-point iteration (losses ↔ junction temperature),
 //!   for one device or several devices in one thermal network.
 //!
@@ -32,6 +34,7 @@
 
 pub mod circuit;
 pub mod coupling;
+pub mod emc;
 pub mod losses;
 pub mod measurement;
 pub mod mission;
