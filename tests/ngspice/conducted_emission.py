@@ -5,8 +5,11 @@
 Runs the bridge until it repeats and prints the levels of some harmonics in dBuV. It does not use
 jouleon-core; the Fourier integral is a sum over the straight lines between the time points.
 
-    python3 tests/ngspice/conducted_emission.py [TMAX in s]     # needs ngspice (version 42)
+    python3 tests/ngspice/conducted_emission.py [TMAX in s] [filter]   # needs ngspice (version 42)
 
+With "filter" a line filter lies between the networks and the bridge: in each line 50 uH with 10 pF and
+300 ohm in parallel, and 100 nF with 8 nH and 0.5 ohm from each line to the reference on the side of the
+networks.
 With TMAX = 0.1 ns instead of 0.2 ns (3 minutes) no level moves by more than 0.01 dB.
 """
 import cmath
@@ -19,7 +22,9 @@ from types import SimpleNamespace
 
 from double_pulse import COLD, mosfet, overdrive
 
-T, T_DEAD, T_EDGE, PERIODS = 10e-6, 200e-9, 5e-9, 21
+T, T_DEAD, T_EDGE = 10e-6, 200e-9, 5e-9
+# The filter needs longer to settle.
+PERIODS = 41 if "filter" in sys.argv else 21
 HARMONICS = [2, 3, 5, 10, 11, 20, 21, 50, 51, 100, 101, 150, 151, 200, 201, 250, 251, 299, 300]
 
 
@@ -47,12 +52,25 @@ Cc{k} {equipment} m{k} 0.1u ic={v0}
 Rm{k} m{k} 0 50"""
 
 
-def netlist(c, out, t_max):
+def line_filter(k, network_side, bridge_side, v0):
+    return f"""
+Lf{k} {network_side} {bridge_side} 50u ic=7.5
+Cf{k} {network_side} {bridge_side} 10p ic=0
+Rf{k} {network_side} {bridge_side} 300
+Cg{k} {network_side} g1{k} 100n ic={v0}
+Lg{k}y g1{k} g2{k} 8n ic=0
+Rg{k}y g2{k} 0 0.5"""
+
+
+def netlist(c, out, t_max, filtered):
+    # Nodes of the networks: the bridge itself, or the other side of the filter.
+    np, nn = ("f1", "f2") if filtered else ("p1", "n1")
+    parts = line_filter("p", np, "p1", 196) + line_filter("n", nn, "n1", -196) if filtered else ""
     return f"""conducted emission of a half bridge
 Vs q n0 400
 Rs q p0 1
-{network('p', 'p0', 'p1', 196)}
-{network('n', 'n0', 'n1', -196)}
+{network('p', 'p0', np, 196)}
+{network('n', 'n0', nn, -196)}{parts}
 * input capacitor and capacitor at the bridge, with ESR and ESL
 Cx p1 x1 10u ic=392
 Rx x1 x2 5m
@@ -105,13 +123,14 @@ def period(t, y, a):
 
 
 def main():
-    t_max = float(sys.argv[1]) if len(sys.argv) > 1 else 2e-10
+    args = [a for a in sys.argv[1:] if a != "filter"]
+    t_max = float(args[0]) if args else 2e-10
     c = SimpleNamespace(**COLD)
     ov = overdrive(c)
     c.KV = 2 * c.K * ov**c.ALPHA * c.R_ON / ov ** (c.ALPHA / 2)
     with tempfile.TemporaryDirectory() as tmp:
         out, cir = Path(tmp) / "out.txt", Path(tmp) / "ce.cir"
-        cir.write_text(netlist(c, out, t_max))
+        cir.write_text(netlist(c, out, t_max, "filter" in sys.argv))
         p = subprocess.run(["ngspice", "-b", str(cir)], capture_output=True, text=True)
         if not out.exists():
             raise SystemExit(p.stdout + p.stderr)

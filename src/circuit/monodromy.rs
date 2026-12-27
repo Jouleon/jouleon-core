@@ -1,0 +1,393 @@
+//! Monodromy matrix M = ∂x(T)/∂x₀ of a switched circuit from the state matrices of its segments, and
+//! the periodic steady state for a switching sequence.
+//!
+//! Between two switching events the circuit is linear, dx/dt = A·x + b(t), so a change of the
+//! start state goes through a segment of the length Δt with e^(A·Δt), and over the period
+//!
+//! ```text
+//! M = e^(A_n·Δt_n) · … · e^(A_1·Δt_1)
+//! ```
+//!
+//! At a gate edge the instant does not depend on x. At the turn-on and turn-off of a diode it does,
+//! but both circuits give the same dx/dt there (v = V_F0 and i = 0 satisfy both), so that the
+//! correction for the moved instant is zero (T. J. Aprille, T. N. Trick, Proc. IEEE 60(1), 1972; for
+//! the correction D. Giaouris et al., "Stability analysis of the continuous-conduction-mode buck
+//! converter via Filippov's method", IEEE Trans. Circuits Syst. I 55(4), 2008). What remains out
+//! is a commutation in which one event forces another one at the same instant; shooting then falls
+//! back on finite differences.
+//!
+//! The matrix exponential uses scaling and squaring with the diagonal Padé approximant of degree 6
+//! (N. J. Higham, *Functions of Matrices*, SIAM 2008, section 10.3).
+
+use super::lu::Lu;
+use super::{Circuit, Control, ElementKind, Progress, SwitchingOptions, SwitchingResult, Waveform};
+use crate::{Error, Result};
+
+/// Most segments of a period (count); more point to chattering, where finite differences are not
+/// slower.
+const MAX_SEGMENTS: usize = 2000;
+
+/// Degree of the numerator and denominator of the Padé approximant.
+const DEGREE: usize = 6;
+
+/// Largest 1-norm of the scaled matrix. The relative backward error of the approximant is
+/// (6!)²/(12!·13!)·‖A‖¹² ≈ 4e-17 there.
+const NORM: f64 = 0.5;
+
+/// Most squarings (count), for a norm of about 10²⁴.
+const MAX_SQUARINGS: i32 = 80;
+
+/// Square matrix, row-major.
+#[derive(Clone)]
+struct Matrix {
+    n: usize,
+    a: Vec<f64>,
+}
+
+impl Matrix {
+    fn identity(n: usize) -> Self {
+        let mut a = vec![0.0; n * n];
+        a.iter_mut().step_by(n + 1).for_each(|x| *x = 1.0);
+        Self { n, a }
+    }
+
+    fn times(&self, b: &Self) -> Self {
+        let n = self.n;
+        let mut a = vec![0.0; n * n];
+        for (row, out) in self.a.chunks_exact(n).zip(a.chunks_exact_mut(n)) {
+            for (&x, b_row) in row.iter().zip(b.a.chunks_exact(n)) {
+                if x != 0.0 {
+                    for (o, y) in out.iter_mut().zip(b_row) {
+                        *o += x * y;
+                    }
+                }
+            }
+        }
+        Self { n, a }
+    }
+
+    /// Largest column sum of the magnitudes.
+    fn norm(&self) -> f64 {
+        let mut sums = vec![0.0; self.n];
+        for row in self.a.chunks_exact(self.n) {
+            for (s, x) in sums.iter_mut().zip(row) {
+                *s += x.abs();
+            }
+        }
+        sums.into_iter().fold(0.0, f64::max)
+    }
+
+    /// e^(self·t).
+    fn exp(&self, t: f64) -> Result<Self> {
+        let norm = self.norm() * t;
+        if !norm.is_finite() {
+            return Err(Error::NonFinite("state matrix".into()));
+        }
+        let squarings = if norm > NORM {
+            ((norm / NORM).log2().ceil() as i32).min(MAX_SQUARINGS)
+        } else {
+            0
+        };
+        let n = self.n;
+        let scale = t * 0.5f64.powi(squarings);
+        let x = Self {
+            n,
+            a: self.a.iter().map(|a| a * scale).collect(),
+        };
+        // N(X) = Σ c_k·X^k, D(X) = N(−X).
+        let mut power = Self::identity(n);
+        let (mut num, mut den) = (power.clone(), power.clone());
+        let mut c = 1.0;
+        for k in 1..=DEGREE {
+            c *= (DEGREE + 1 - k) as f64 / (k * (2 * DEGREE + 1 - k)) as f64;
+            power = power.times(&x);
+            let sign = if k % 2 == 0 { c } else { -c };
+            for ((p, q), y) in num.a.iter_mut().zip(&mut den.a).zip(&power.a) {
+                *p += c * y;
+                *q += sign * y;
+            }
+        }
+        let lu = Lu::factor_dense(den.a, n)?;
+        let mut out = Self {
+            n,
+            a: vec![0.0; n * n],
+        };
+        let mut column = vec![0.0; n];
+        for j in 0..n {
+            for (i, c) in column.iter_mut().enumerate() {
+                *c = num.a[i * n + j];
+            }
+            for (i, v) in lu.solve(&column)?.into_iter().enumerate() {
+                out.a[i * n + j] = v;
+            }
+        }
+        for _ in 0..squarings {
+            out = out.times(&out);
+        }
+        if out.a.iter().all(|v| v.is_finite()) {
+            Ok(out)
+        } else {
+            Err(Error::NonFinite("state transition matrix".into()))
+        }
+    }
+}
+
+/// The map x(T) = M·x₀ + c of one period.
+struct PeriodMap {
+    n: usize,
+    /// \[M c; 0 1\].
+    m: Matrix,
+    laws: Vec<Vec<f64>>,
+}
+
+/// The period map for the switching sequence of `run`, a run of `c` over one period with all points
+/// recorded. Its c holds for constant sources only.
+///
+/// Errors: [`Error::Unsupported`] for more than [`MAX_SEGMENTS`] segments; [`Error::NonFinite`] and
+/// [`Error::SingularMatrix`] from the state equations.
+fn period_map(c: &Circuit, run: &SwitchingResult) -> Result<PeriodMap> {
+    let n = run.state_elements.len();
+    let state = |k: usize| -> Vec<bool> {
+        run.on_states
+            .iter()
+            .map(|s| s.get(k).copied().unwrap_or(false))
+            .collect()
+    };
+    let mut segments: Vec<(Vec<bool>, f64)> = Vec::new();
+    for k in 1..run.times.len() {
+        let dt = run.times[k] - run.times[k - 1];
+        if dt <= 0.0 {
+            continue;
+        }
+        let on = state(k);
+        match segments.last_mut() {
+            Some((last, t)) if *last == on => *t += dt,
+            _ => segments.push((on, dt)),
+        }
+        if segments.len() > MAX_SEGMENTS {
+            return Err(Error::Unsupported(format!(
+                "more than {MAX_SEGMENTS} switching states in a period"
+            )));
+        }
+    }
+    let mut matrices: Vec<(Vec<bool>, Matrix)> = Vec::new();
+    let mut m = Matrix::identity(n + 1);
+    let mut laws = Vec::new();
+    for (on, dt) in segments {
+        let k = match matrices.iter().position(|(o, _)| *o == on) {
+            Some(k) => k,
+            None => {
+                let e = c.state_equations(&on, run.abs_tol)?;
+                laws = e.laws;
+                // d/dt [x; 1] = [A b; 0 0]·[x; 1].
+                let mut a = Vec::with_capacity((n + 1) * (n + 1));
+                for (row, b) in e.a.chunks_exact(n).zip(&e.b) {
+                    a.extend_from_slice(row);
+                    a.push(*b);
+                }
+                a.resize((n + 1) * (n + 1), 0.0);
+                matrices.push((on, Matrix { n: n + 1, a }));
+                matrices.len() - 1
+            }
+        };
+        m = matrices[k].1.exp(dt)?.times(&m);
+    }
+    Ok(PeriodMap { n, m, laws })
+}
+
+impl PeriodMap {
+    /// The matrix M − I (row-major, n × n).
+    ///
+    /// A capacitor loop keeps the sum L·x of its capacitor voltages, so that L·(M − I) = 0 and the
+    /// matrix is singular. The start states of a period satisfy the loop laws, a Newton step Δx must
+    /// keep them: −LᵀL is added for every loop. It makes the matrix regular and gives L·Δx = 0 for a
+    /// right side with L·r = 0.
+    fn newton_matrix(&self) -> Vec<f64> {
+        let n = self.n;
+        let mut out = Vec::with_capacity(n * n);
+        for row in self.m.a.chunks_exact(n + 1).take(n) {
+            out.extend_from_slice(&row[..n]);
+        }
+        out.iter_mut().step_by(n + 1).for_each(|d| *d -= 1.0);
+        for l in &self.laws {
+            let size = square(l);
+            for (row, y) in out.chunks_exact_mut(n).zip(l) {
+                for (m, z) in row.iter_mut().zip(l) {
+                    *m -= y * z / size;
+                }
+            }
+        }
+        out
+    }
+}
+
+fn square(l: &[f64]) -> f64 {
+    l.iter().map(|y| y * y).sum()
+}
+
+/// The matrix M − I of the shooting method with the monodromy matrix M for the switching sequence of
+/// `run`, a run of `c` over one period with all points recorded.
+///
+/// Errors: those of [`period_map`].
+pub(super) fn newton_matrix(c: &Circuit, run: &SwitchingResult) -> Result<Vec<f64>> {
+    Ok(period_map(c, run)?.newton_matrix())
+}
+
+/// The start state with x(T) = x(0) for the switching sequence of `run`: x₀ = (I − M)⁻¹·c. The
+/// integration does not take part, so its tolerance does not limit the result.
+///
+/// Errors: [`Error::Unsupported`] for a source that is not constant, and those of [`period_map`].
+fn fixed_point(c: &Circuit, run: &SwitchingResult) -> Result<Vec<f64>> {
+    let varies = |e: &&super::Element| {
+        matches!(&e.kind, ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w)
+            if !matches!(w, Waveform::Dc { .. }))
+    };
+    if let Some(e) = c.elements.iter().find(varies) {
+        return Err(Error::Unsupported(format!(
+            "{}: the period map of a source that is not constant",
+            e.name
+        )));
+    }
+    let map = period_map(c, run)?;
+    let n = map.n;
+    let mut rhs: Vec<f64> = map.m.a.chunks_exact(n + 1).take(n).map(|r| -r[n]).collect();
+    for l in &map.laws {
+        // L·x of the loop, which the end of the run satisfies.
+        let s: f64 = l.iter().zip(&run.final_state).map(|(y, x)| y * x).sum();
+        for (r, y) in rhs.iter_mut().zip(l) {
+            *r -= y * s / square(l);
+        }
+    }
+    Lu::factor_dense(map.newton_matrix(), n)?.solve(&rhs)
+}
+
+/// Start state of the periodic steady state of `c` with constant sources, for calculations that
+/// settle on their own after it: the fixed point for a switching sequence, the sequence of a run from
+/// there, and so on, until the state changes by at most `tol`·max(|x|, 1).
+///
+/// Other than shooting it needs no small residual of the integration, which circuits with
+/// oscillations of a high quality factor far above the switching frequency (filters with parasitics)
+/// do not reach. Few sequences are needed: only the instants of the diodes change.
+///
+/// Errors: [`Error::NoConvergence`] after `rounds` sequences; [`Error::Unsupported`] for a source
+/// that is not constant; [`Error::Cancelled`]; [`Error::SingularMatrix`] and [`Error::NonFinite`].
+pub(crate) fn periodic_start(
+    c: &Circuit,
+    opts: &SwitchingOptions,
+    tol: f64,
+    rounds: usize,
+    observer: &mut dyn FnMut(Progress) -> Control,
+) -> Result<Vec<f64>> {
+    let mut x: Option<Vec<f64>> = None;
+    for _ in 0..rounds {
+        let run = c.switching_transient_observed(opts, x.as_deref(), observer)?;
+        let new = fixed_point(c, &run)?;
+        let settled = x.is_some_and(|x| {
+            x.iter()
+                .zip(&new)
+                .all(|(a, b)| (a - b).abs() <= tol * b.abs().max(1.0))
+        });
+        if settled {
+            return Ok(new);
+        }
+        x = Some(new);
+    }
+    Err(Error::NoConvergence { iterations: rounds })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit::{
+        periodic_steady_state, NodeId, PeriodicMode, PeriodicOptions, Pwm, SwitchingOptions,
+    };
+
+    const T: f64 = 10e-6;
+
+    fn dc(value: f64) -> Waveform {
+        Waveform::Dc { value }
+    }
+
+    fn start(c: &Circuit) -> Vec<f64> {
+        let mut o = SwitchingOptions::new(T, T / 200.0);
+        o.t_break = T;
+        o.rel_tol = 1e-7;
+        periodic_start(c, &o, 1e-6, 10, &mut |_| Control::Continue).unwrap()
+    }
+
+    /// A half bridge feeds R and L: i(0) = V/R·(e^(D·T/τ) − 1)/(e^(T/τ) − 1), τ = L/R.
+    #[test]
+    fn start_state_of_a_chopper_in_closed_form() {
+        let (v, r, l, d) = (100.0, 5.0, 100e-6, 0.3);
+        let mut c = Circuit::new();
+        let [p, sw, x] = ["p", "sw", "x"].map(|n| c.add_node(n));
+        let g = Pwm::new(1.0 / T, d);
+        c.voltage_source("V", p, NodeId::GROUND, dc(v))
+            .switch("S1", p, sw, 1e-6, 1e9, g.clone())
+            .switch("S2", sw, NodeId::GROUND, 1e-6, 1e9, g.complement())
+            .inductor("L", sw, x, l, 0.0)
+            .resistor("R", x, NodeId::GROUND, r);
+        let k = T * r / l;
+        let want = v / r * (d * k).exp_m1() / k.exp_m1();
+        let got = start(&c)[0];
+        assert!((got / want - 1.0).abs() < 1e-5, "{got} {want}");
+    }
+
+    /// Buck converter with a diode and an input filter; two capacitors in parallel form a loop, in
+    /// which one state follows from the other. Reference: shooting with finite differences.
+    #[test]
+    fn start_state_equals_shooting_with_finite_differences() {
+        let mut c = Circuit::new();
+        let [q, p, sw, out, b] = ["q", "p", "sw", "out", "b"].map(|n| c.add_node(n));
+        c.voltage_source("V", q, NodeId::GROUND, dc(100.0))
+            .inductor("Lf", q, p, 5e-6, 5.0)
+            .resistor("Rf", q, p, 3.0)
+            .capacitor("Cf", p, NodeId::GROUND, 10e-6, 100.0)
+            .switch("S", p, sw, 10e-3, 1e8, Pwm::new(1.0 / T, 0.4))
+            .diode("D", NodeId::GROUND, sw, 20e-3, 1e8, 0.8)
+            .inductor("L", sw, out, 50e-6, 10.0)
+            .capacitor("C1", out, NodeId::GROUND, 20e-6, 40.0)
+            .capacitor("C2", out, b, 10e-6, 40.0)
+            .voltage_source("short", b, NodeId::GROUND, dc(0.0))
+            .resistor("R", out, NodeId::GROUND, 4.0);
+        let mut o = PeriodicOptions::new(PeriodicMode::Shooting, T / 200.0);
+        o.rel_tol = 1e-7;
+        o.ss_tol = 1e-7;
+        let want = periodic_steady_state(&c, T, None, &o).unwrap().x0;
+        assert!(want.len() <= crate::circuit::MAX_FD_STATES);
+        for (got, want) in start(&c).iter().zip(&want) {
+            assert!(
+                (got - want).abs() < 1e-4 * want.abs().max(1.0),
+                "{got} {want}"
+            );
+        }
+    }
+
+    /// A damped oscillator and a stiff decay, e^(A·t) in closed form.
+    #[test]
+    fn exponential_in_closed_form() {
+        let (sigma, w, stiff) = (3e4f64, 2e6f64, 1e13f64);
+        let a = Matrix {
+            n: 3,
+            a: vec![-sigma, w, 0.0, -w, -sigma, 0.0, 0.0, 0.0, -stiff],
+        };
+        let t = 7e-6;
+        let e = a.exp(t).unwrap();
+        let d = (-sigma * t).exp();
+        let want = [
+            d * (w * t).cos(),
+            d * (w * t).sin(),
+            0.0,
+            -d * (w * t).sin(),
+            d * (w * t).cos(),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        for (x, y) in e.a.iter().zip(want) {
+            // 28 squarings for the stiff state amplify the round-off to about 2²⁸·1e-16 = 3e-8.
+            assert!((x - y).abs() < 1e-7, "{x} {y}");
+        }
+    }
+}

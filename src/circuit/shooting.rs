@@ -39,11 +39,13 @@
 //!   (Φ(x₀) = M·x₀ + b with M the product of the segment transition matrices), so the
 //!   difference quotient is exact up to the integration noise and Newton converges in one step
 //!   in CCM. With state-dependent events (diode turn-off in DCM) the event instants move
-//!   smoothly with x₀ and Newton converges quadratically near the solution. The exact
-//!   per-segment Jacobian (product of the segment transition matrices plus event-time
-//!   saltation terms) would need the internals of every step and event of the engine; finite
-//!   differences reuse the engine unchanged at the cost of `n` extra integrations per Newton
-//!   iteration, which is small for converter templates (2 states for the buck, 3 for the B6).
+//!   smoothly with x₀ and Newton converges quadratically near the solution. The cost of `n` extra
+//!   integrations per Newton iteration is small for converter templates (2 states for the buck, 3
+//!   for the B6).
+//! - **Monodromy matrix from the state matrices:** with more than [`MAX_FD_STATES`] states, e.g. a
+//!   circuit with an EMC filter and its parasitics, the matrix is the product of the segment
+//!   transition matrices of the last run (module `monodromy`), which costs one integration for any
+//!   number of states. Finite differences take over if a Newton step with it fails.
 //! - **Damping:** if a full step does not reduce the scaled residual, λ is halved (up to
 //!   [`MAX_LINE_SEARCH`] times). If that fails too, `fallback_periods` brute-force periods are
 //!   integrated and Newton restarts from there.
@@ -61,6 +63,7 @@ use serde::{Deserialize, Serialize};
 
 use super::losses::circuit_losses;
 use super::lu::Lu;
+use super::monodromy::newton_matrix;
 use super::{
     Circuit, Control, ElementKind, NodeId, Progress, SwitchingEvent, SwitchingOptions,
     SwitchingResult,
@@ -73,6 +76,9 @@ pub const MAX_FD_REFINEMENTS: usize = 4;
 
 /// Maximum number of step halvings of one Newton step.
 pub const MAX_LINE_SEARCH: usize = 4;
+
+/// Most states (count) for which the monodromy matrix always comes from finite differences.
+pub const MAX_FD_STATES: usize = 8;
 
 /// How [`periodic_steady_state`] finds the periodic steady state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,8 +431,14 @@ fn shooting(
 ) -> Result<PeriodicSolution> {
     let n = x.len();
     let mut phi = int.run(&x)?;
-    let mut r = scaled_residual(&x, &phi);
     let mut newton = 0;
+    let mut from_matrices = n > MAX_FD_STATES;
+    if from_matrices {
+        // The start values may violate the law of a capacitor loop, the end of a period does not.
+        x = phi;
+        phi = int.run(&x)?;
+    }
+    let mut r = scaled_residual(&x, &phi);
     loop {
         if r <= opts.ss_tol {
             let chk = int.check(&x)?;
@@ -447,19 +459,37 @@ fn shooting(
         }
         newton += 1;
         int.newton = newton;
-        // Monodromy matrix by finite differences; a = M − I (row-major).
-        let mut a = vec![0.0; n * n];
-        for j in 0..n {
-            let col = monodromy_column(int, &x, &phi, j, opts.rel_tol)?;
-            for i in 0..n {
-                a[i * n + j] = col[i] - if i == j { 1.0 } else { 0.0 };
+        // M − I (row-major) with the monodromy matrix M.
+        let exact = if from_matrices {
+            let run = int.integrate(&int.opts.clone(), &x, 1)?;
+            newton_matrix(int.c, &run).ok()
+        } else {
+            None
+        };
+        from_matrices = exact.is_some();
+        let a = match exact {
+            Some(m) => m,
+            None => {
+                let mut m = vec![0.0; n * n];
+                for j in 0..n {
+                    let col = monodromy_column(int, &x, &phi, j, opts.rel_tol)?;
+                    for i in 0..n {
+                        m[i * n + j] = col[i] - if i == j { 1.0 } else { 0.0 };
+                    }
+                }
+                m
             }
-        }
+        };
         let rhs: Vec<f64> = phi.iter().zip(&x).map(|(p, x)| x - p).collect();
-        let dx = Lu::factor_dense(a, n)?.solve(&rhs)?;
-        if dx.iter().any(|v| !v.is_finite()) {
-            return Err(Error::NonFinite("Newton shooting step".into()));
-        }
+        let dx = match Lu::factor_dense(a, n).and_then(|lu| lu.solve(&rhs)) {
+            Ok(dx) if dx.iter().all(|v| v.is_finite()) => dx,
+            _ if from_matrices => {
+                from_matrices = false;
+                continue;
+            }
+            Ok(_) => return Err(Error::NonFinite("Newton shooting step".into())),
+            Err(e) => return Err(e),
+        };
         let mut lambda = 1.0;
         let mut accepted = false;
         for _ in 0..=MAX_LINE_SEARCH {
@@ -473,7 +503,9 @@ fn shooting(
             }
             lambda *= 0.5;
         }
-        if !accepted {
+        if !accepted && from_matrices {
+            from_matrices = false;
+        } else if !accepted {
             for _ in 0..opts.fallback_periods {
                 x = phi;
                 phi = int.run(&x)?;

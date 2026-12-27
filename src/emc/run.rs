@@ -3,10 +3,12 @@
 use serde::{Deserialize, Serialize};
 
 use super::emission::check_fundamental;
+use super::linear::{LinearPart, Port};
 use super::{Disturbance, Trace, F_MAX};
 use crate::circuit::detailed::{DetailWindow, DetailedOptions, WindowDevice, WindowIgbt};
+use crate::circuit::monodromy::periodic_start;
 use crate::circuit::{
-    periodic_steady_state_observed, Circuit, Control, ElementKind, NodeId, PeriodicMode,
+    periodic_steady_state_observed, Circuit, Control, Element, ElementKind, NodeId, PeriodicMode,
     PeriodicOptions, Progress, SwitchingOptions, SwitchingResult, Waveform,
 };
 use crate::{Error, Result};
@@ -24,6 +26,17 @@ const QUIET_TIME: f64 = 50e-9;
 
 /// The same for ideal switches as a part of the period: only apart from the edges themselves.
 const QUIET_PART: f64 = 1e-6;
+
+/// Change of the start state (relative, against at least 1 V or 1 A) at which it counts as settled.
+/// The instants of the diodes, which the integration locates, move the states of a filter by up to
+/// about 1e-3.
+const START_TOL: f64 = 2e-3;
+
+/// Relative tolerance of the integration that locates the instants of the diodes for the start state.
+const START_REL_TOL: f64 = 1e-6;
+
+/// Most switching sequences that the search for the start state tries (count).
+const START_ROUNDS: usize = 12;
 
 /// Largest number of steps of a run (count).
 const MAX_STEPS: usize = 3_000_000;
@@ -147,8 +160,11 @@ pub struct EmissionExtras {
 pub struct ElementCurrent {
     /// Name of the element.
     pub element: String,
-    /// Current in A (first → second terminal) at [`EmissionRun::times`], with the drift over the
-    /// period removed as a straight line around its middle.
+    /// Current in A (first → second terminal) at [`EmissionRun::times`] in the periodic steady
+    /// state, from the harmonics up to [`EmissionOptions::f_max`]. A current that is no state of the
+    /// circuit (a source), and every current of a circuit with a source that is not constant, is that
+    /// of the integration, with the drift over the period removed as a straight line around its
+    /// middle.
     pub i: Vec<f64>,
 }
 
@@ -177,18 +193,24 @@ pub struct EmissionDetail {
 
 /// Disturbance voltage of the circuit `c` at `ports`.
 ///
-/// 1. The periodic steady state with ideal switches ([`periodic_steady_state_observed`]).
+/// 1. The periodic steady state with ideal switches: from the state matrices of the switching
+///    sequence, else by [`periodic_steady_state_observed`] with [`EmissionOptions::steady`].
 /// 2. [`EmissionOptions::settle_periods`] periods and the evaluated one, with time steps short
 ///    enough for `f_max`: with ideal switches, or with real devices from the state of the ideal
 ///    ones ([`DetailWindow`]). The evaluated period starts in the middle of the longest pause
 ///    between two switching edges.
-/// 3. The spectrum of the last period ([`Disturbance::from_voltages`]).
+/// 3. The spectrum of the last period. The switches and diodes become sources with their calculated
+///    waveforms (substitution theorem), and one AC analysis per harmonic gives the periodic steady
+///    state of everything else, the levels at the networks and the currents of
+///    [`EmissionExtras::currents`]. Thus a filter needs no time to settle, and its attenuation is not
+///    limited by the round-off of the integration. A circuit with a source that is not constant is
+///    evaluated by the waveforms at the ports ([`Disturbance::from_voltages`]).
 ///
-/// The real devices change the operating point a little (on-state voltages, dead time), and slow
-/// parts of the circuit such as the output filter do not settle within a few periods. The small
-/// drift that remains is removed as a straight line. The coupling capacitance of the network
-/// keeps such drifts away from the measuring port, and [`EmissionRun::repeat_change`] shows what
-/// is left.
+/// The real devices change the operating point a little (on-state voltages, dead time). Their
+/// waveforms repeat after a few periods; the small drift that remains is removed as a straight line,
+/// and [`EmissionRun::repeat_change`] shows what is left. The waveforms [`EmissionRun::v_1`] and
+/// [`EmissionRun::v_2`] are those of the integration: behind a filter they still hold the slow
+/// oscillation from the start, which the spectra do not.
 ///
 /// `observer` gets the progress ([`Progress::t`] is the time in the current integration) and may
 /// stop the calculation ([`Error::Cancelled`]).
@@ -204,6 +226,26 @@ pub fn conducted_emission(
     observer: &mut dyn FnMut(Progress) -> Control,
 ) -> Result<EmissionRun> {
     conducted_emission_with(c, ports, opts, &EmissionExtras::default(), observer).map(|d| d.run)
+}
+
+/// Start state of the periodic steady state with ideal switches: from the state matrices of the
+/// switching sequence, else (a source that is not constant, a sequence that does not settle) by the
+/// search of `opts`.
+fn steady_start(
+    c: &Circuit,
+    period: f64,
+    opts: &PeriodicOptions,
+    observer: &mut dyn FnMut(Progress) -> Control,
+) -> Result<Vec<f64>> {
+    let mut o = SwitchingOptions::new(period, opts.h_max.min(period));
+    o.rel_tol = opts.rel_tol.min(START_REL_TOL);
+    o.abs_tol = opts.abs_tol;
+    o.t_break = period;
+    match periodic_start(c, &o, START_TOL, START_ROUNDS, observer) {
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        Err(_) => periodic_steady_state_observed(c, period, None, opts, observer).map(|s| s.x0),
+        ok => ok,
+    }
 }
 
 /// [`conducted_emission`] with models for IGBTs, and with the currents of elements and the losses of
@@ -249,7 +291,7 @@ pub fn conducted_emission_with(
             opts.settle_periods
         )));
     }
-    let steady = periodic_steady_state_observed(c, period, None, &opts.steady, observer)?;
+    let x0 = steady_start(c, period, &opts.steady, observer)?;
     // The start moves by less than one period, so the run needs one more.
     let mut o = SwitchingOptions::new((opts.settle_periods + 2) as f64 * period, h_max);
     o.rel_tol = opts.steady.rel_tol;
@@ -260,7 +302,7 @@ pub fn conducted_emission_with(
     if recorded > 0.0 {
         o.record_from = recorded;
     }
-    let ideal = c.switching_transient_observed(&o, Some(&steady.x0), observer)?;
+    let ideal = c.switching_transient_observed(&o, Some(&x0), observer)?;
     let voltages = |node_voltages: &[Vec<f64>], points: usize| {
         let v = |n: NodeId, k: usize| n.0.checked_sub(1).map_or(0.0, |j| node_voltages[j][k]);
         [ports.line_1, ports.line_2].map(|n| {
@@ -284,13 +326,31 @@ pub fn conducted_emission_with(
             .collect::<Result<Vec<Vec<f64>>>>()
     };
     let mut losses = Vec::new();
-    let (start, times, volts, amps, steps) = match &opts.edges {
+    // The devices with their waveforms, and the circuit without them.
+    let across = |e: &Element, node_voltages: &[Vec<f64>], points: usize| -> Vec<f64> {
+        let v = |n: NodeId, k: usize| n.0.checked_sub(1).map_or(0.0, |j| node_voltages[j][k]);
+        (0..points).map(|k| v(e.a, k) - v(e.b, k)).collect()
+    };
+    let (start, times, volts, amps, steps, linear, devices) = match &opts.edges {
         EdgeModel::Ideal => {
             let start = quiet_instant(c, &ideal, recorded, period, 0.0, QUIET_PART * period)?;
             let v = voltages(&ideal.node_voltages, ideal.times.len());
             let names: Vec<String> = c.elements.iter().map(|e| e.name.clone()).collect();
             let i = currents(&names, &ideal.element_currents)?;
-            (start, ideal.times.clone(), v, i, ideal.steps_accepted)
+            let mut linear = c.clone();
+            linear.elements.retain(|e| !e.is_switched());
+            let switched = c.elements.iter().enumerate();
+            let devices = switched
+                .filter(|(_, e)| e.is_switched())
+                .map(|(j, e)| Port {
+                    a: e.a,
+                    b: e.b,
+                    v: across(e, &ideal.node_voltages, ideal.times.len()),
+                    i: ideal.element_currents[j].clone(),
+                })
+                .collect::<Vec<_>>();
+            let (times, steps) = (ideal.times, ideal.steps_accepted);
+            (start, times, v, i, steps, linear, devices)
         }
         EdgeModel::Real(real) => {
             let start = quiet_instant(c, &ideal, recorded, period, real.t_dead, QUIET_TIME)?;
@@ -300,8 +360,9 @@ pub fn conducted_emission_with(
                 t_dead: real.t_dead,
                 devices: real.devices.clone(),
             };
-            let detailed =
-                window.circuit_with(&with_stray(c, &real.stray)?, &ideal, &extras.igbts)?;
+            let mut linear = with_stray(c, &real.stray)?;
+            let detailed = window.circuit_with(&linear, &ideal, &extras.igbts)?;
+            linear.elements.retain(|e| !e.is_switched());
             let mut o = DetailedOptions::new(window.t_start, window.t_stop);
             o.h_max = h_max;
             o.rel_tol = real.rel_tol;
@@ -318,40 +379,74 @@ pub fn conducted_emission_with(
                     p: e / period,
                 });
             }
-            (start, r.times, v, i, r.steps_accepted)
+            let devices = r
+                .devices
+                .iter()
+                .filter_map(|d| {
+                    // A device sits with its body diode, package and driver between the terminals
+                    // of the element whose name it has.
+                    let e = c.elements.iter().find(|e| e.name == d.name)?;
+                    // The current of a diode model counts from the cathode to the anode.
+                    let diode = matches!(e.kind, ElementKind::Diode { .. });
+                    let sign = if diode { -1.0 } else { 1.0 };
+                    Some(Port {
+                        a: e.a,
+                        b: e.b,
+                        v: across(e, &r.node_voltages, r.times.len()),
+                        i: d.i_d.iter().map(|i| sign * i).collect(),
+                    })
+                })
+                .collect();
+            (start, r.times, v, i, r.steps_accepted, linear, devices)
         }
     };
+    let constant = |e: &Element| match &e.kind {
+        ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) => {
+            matches!(w, Waveform::Dc { .. })
+        }
+        _ => true,
+    };
+    // Other sources would need phasors of their own.
+    let by_harmonics = !devices.is_empty() && linear.elements.iter().all(constant);
     let evaluate = |from: f64| -> Result<Evaluated> {
         let mut gap = 0.0f64;
         let mut t = Vec::new();
         let v = [0, 1].map(|k| {
-            let (ts, mut y) = slice(&times, &volts[k], from, period);
-            let g = y[y.len() - 1] - y[0];
+            let (ts, y, g) = closed(&times, &volts[k], from, period, 0.0);
             gap = gap.max(g.abs());
-            for (x, y) in ts.iter().zip(&mut y) {
-                *y -= g * x / period;
-            }
             t = ts;
             y
         });
-        let d = Disturbance::from_voltages(&t, &v[0], &v[1], opts.f_max)?;
-        Ok((d, t, v, gap))
+        if !by_harmonics {
+            let d = Disturbance::from_voltages(&t, &v[0], &v[1], opts.f_max)?;
+            return Ok((d, t, v, gap, None));
+        }
+        let cut = |y: &[f64]| closed(&times, y, from, period, 0.0).1;
+        let ports_of: Vec<Port> = devices
+            .iter()
+            .map(|p| Port {
+                v: cut(&p.v),
+                i: cut(&p.i),
+                ..*p
+            })
+            .collect();
+        let n = Disturbance::lines(period, opts.f_max)?.1;
+        let linear = LinearPart::new(linear.clone(), &ports_of, &t, n)?;
+        let [p_1, p_2] = [ports.line_1, ports.line_2].map(|n| linear.voltage(n, ports.reference));
+        let d = Disturbance::from_phasors(period, opts.f_max, &p_1, &p_2)?;
+        Ok((d, t, v, gap, Some(linear)))
     };
     let (before, ..) = evaluate(start + last - period)?;
-    let (disturbance, evaluated, [v_1, v_2], period_gap) = evaluate(start + last)?;
+    let (disturbance, evaluated, [v_1, v_2], period_gap, linear) = evaluate(start + last)?;
     let currents = extras
         .currents
         .iter()
         .zip(&amps)
         .map(|(name, y)| {
-            let (t, mut i) = slice(&times, y, start + last, period);
-            let g = i[i.len() - 1] - i[0];
-            for (x, i) in t.iter().zip(&mut i) {
-                *i -= g * (x / period - 0.5);
-            }
+            let settled = linear.as_ref().and_then(|l| l.current(name, &evaluated));
             ElementCurrent {
                 element: name.clone(),
-                i,
+                i: settled.unwrap_or_else(|| closed(&times, y, start + last, period, 0.5).1),
             }
         })
         .collect();
@@ -376,8 +471,15 @@ pub fn conducted_emission_with(
     })
 }
 
-/// Spectra, times (s), voltages of both ports (V) and the removed gap (V) of one period.
-type Evaluated = (Disturbance, Vec<f64>, [Vec<f64>; 2], f64);
+/// Spectra, times (s), voltages of both ports (V) and the removed gap (V) of one period, and the
+/// linear part of the circuit.
+type Evaluated = (
+    Disturbance,
+    Vec<f64>,
+    [Vec<f64>; 2],
+    f64,
+    Option<LinearPart>,
+);
 
 fn bad(m: String) -> Error {
     Error::InvalidParameter(format!("conducted emission: {m}"))
@@ -452,6 +554,17 @@ fn with_stray(c: &Circuit, stray: &[StrayInductance]) -> Result<Circuit> {
         e.kind = ElementKind::Inductor { l: s.l, i0: 0.0 };
     }
     Ok(c)
+}
+
+/// [`slice`] without the gap between its end and its start, which is returned as well: a straight line
+/// over the period that is 0 at the part `zero` of it.
+fn closed(t: &[f64], y: &[f64], from: f64, period: f64, zero: f64) -> (Vec<f64>, Vec<f64>, f64) {
+    let (t, mut y) = slice(t, y, from, period);
+    let gap = y[y.len() - 1] - y[0];
+    for (x, y) in t.iter().zip(&mut y) {
+        *y -= gap * (x / period - zero);
+    }
+    (t, y, gap)
 }
 
 /// The points of the waveform `y` over `t` (s, non-decreasing) in [`from`, `from` + `period`],

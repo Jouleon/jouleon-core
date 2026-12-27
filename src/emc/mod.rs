@@ -31,6 +31,7 @@ mod choke;
 mod design;
 mod emission;
 mod filter;
+mod linear;
 mod network;
 mod run;
 mod spectrum;

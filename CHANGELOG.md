@@ -24,6 +24,17 @@ All notable changes to `jouleon-core` are listed here. The format follows
 - `emc::conducted_emission_with`: IGBTs with real edges, and the currents of elements and the
   losses of the devices over the evaluated period.
 
+### Changed
+
+- `emc::conducted_emission` with a line filter: the spectrum comes from the waveforms of the switches
+  and an AC analysis of the rest of the circuit, so that the oscillations of the filter need no
+  settling periods. A half bridge behind a filter agrees with ngspice within 0.2 dB after two
+  settling periods (the integration alone needs about 40). Without a filter the levels still
+  agree with it within 0.15 dB.
+- Shooting with more than `circuit::MAX_FD_STATES` states takes the monodromy matrix from the state
+  matrices instead of one period integration per state. The steady state is the same within the
+  tolerance.
+
 ## [3.8.0] - 2026-12-27
 
 ### Added

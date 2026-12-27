@@ -971,6 +971,17 @@ impl Sol {
     }
 }
 
+/// Result of [`Circuit::state_equations`].
+pub(super) struct StateEquations {
+    /// A, row-major.
+    pub a: Vec<f64>,
+    /// b.
+    pub b: Vec<f64>,
+    /// The capacitor loops, one row L over x each: L·x is the sum of the sources of the loop, so
+    /// that L·A = 0 for constant sources.
+    pub laws: Vec<Vec<f64>>,
+}
+
 /// Precomputed layouts of one circuit.
 struct Engine<'c> {
     c: &'c Circuit,
@@ -2054,6 +2065,40 @@ impl Circuit {
             return Err(Error::NonFinite("DC operating point".into()));
         }
         Ok(x)
+    }
+
+    /// The equations dx/dt = A·x + b (x per [`SwitchingResult::state_elements`]) while the switched
+    /// elements are in the states `on` (one entry per element), with the sources at t = 0.
+    ///
+    /// Errors: those of a consistent solution of this switch state.
+    pub(super) fn state_equations(&self, on: &[bool], abs_tol: f64) -> Result<StateEquations> {
+        let (eng, states) = Engine::new(self, abs_tol, false);
+        let n = states.len();
+        let rates = |x: &[f64]| -> Result<Vec<f64>> {
+            let sol = eng.consistent(0.0, x, on, None)?;
+            Ok(states.iter().map(|&j| eng.derivative(&sol, j)).collect())
+        };
+        let mut x = vec![0.0; n];
+        let b = rates(&x)?;
+        let mut a = vec![0.0; n * n];
+        for k in 0..n {
+            x[k] = 1.0;
+            for (i, (r, b)) in rates(&x)?.iter().zip(&b).enumerate() {
+                a[i * n + k] = r - b;
+            }
+            x[k] = 0.0;
+        }
+        let mut laws = Vec::new();
+        for l in eng.cap_loops.get().into_iter().flatten() {
+            let mut row = vec![0.0; n];
+            for &(j, y, _) in &l.caps {
+                if let Some(k) = eng.state_of[j] {
+                    row[k] = y;
+                }
+            }
+            laws.push(row);
+        }
+        Ok(StateEquations { a, b, laws })
     }
 
     /// [`Circuit::switching_transient`] with a progress observer: `observer` is called after

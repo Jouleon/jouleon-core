@@ -279,6 +279,16 @@ impl Circuit {
             }
             drive[j] = s.value;
         }
+        self.solve_ac(f, |j, _| drive[j])
+    }
+
+    /// [`Self::ac_analysis`] of a valid circuit without switches; `drive(j, k)` is the phasor of the
+    /// independent source `j` (index of the element) at `f[k]`.
+    pub(crate) fn solve_ac(
+        &self,
+        f: &[f64],
+        drive: impl Fn(usize, usize) -> Complex,
+    ) -> Result<AcResult> {
         let n = self.node_count();
         let mut branches = n;
         let branch: Vec<Option<usize>> = self
@@ -301,11 +311,12 @@ impl Circuit {
             node_voltages: vec![Vec::with_capacity(f.len()); n],
             element_currents: vec![Vec::with_capacity(f.len()); self.elements.len()],
         };
-        for &f in f {
+        for (at_f, &f) in f.iter().enumerate() {
             let w = 2.0 * std::f64::consts::PI * f;
             sys.a.clear_values();
             sys.b.iter_mut().for_each(|b| *b = 0.0);
-            for ((e, br), u) in self.elements.iter().zip(&branch).zip(&drive) {
+            for (j, (e, br)) in self.elements.iter().zip(&branch).enumerate() {
+                let u = drive(j, at_f);
                 let (a, b) = (row(e.a), row(e.b));
                 match (&e.kind, br) {
                     (ElementKind::Resistor { r }, _) => {
@@ -322,11 +333,11 @@ impl Circuit {
                     (ElementKind::VoltageSource(_), Some(k)) => {
                         sys.kcl(*k, a, b);
                         sys.law(*k, a, b, 1.0);
-                        sys.rhs(Some(*k), *u);
+                        sys.rhs(Some(*k), u);
                     }
                     (ElementKind::CurrentSource(_), _) => {
-                        sys.rhs(a, -*u);
-                        sys.rhs(b, *u);
+                        sys.rhs(a, -u);
+                        sys.rhs(b, u);
                     }
                     (ElementKind::Transformer { .. } | ElementKind::Winding { .. }, Some(k)) => {
                         let (r, _) = e.winding_r_i0().unwrap_or_default();
@@ -375,7 +386,7 @@ impl Circuit {
                     (_, Some(_)) => at(*br),
                     (ElementKind::Resistor { r }, _) => v(e.a, e.b) * (1.0 / r),
                     (ElementKind::Capacitor { c, .. }, _) => v(e.a, e.b) * Complex::new(0.0, w * c),
-                    (ElementKind::CurrentSource(_), _) => drive[j],
+                    (ElementKind::CurrentSource(_), _) => drive(j, at_f),
                     (ElementKind::Vccs { gm, control }, _) => v(control[0], control[1]) * *gm,
                     _ => Complex::ZERO,
                 });

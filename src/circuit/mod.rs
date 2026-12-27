@@ -78,6 +78,7 @@ pub mod detailed;
 pub mod electro_thermal;
 pub mod losses;
 pub(crate) mod lu;
+pub(crate) mod monodromy;
 #[cfg(test)]
 mod roundoff_tests;
 mod shooting;
@@ -112,7 +113,7 @@ pub use coupled::{
 };
 pub use shooting::{
     periodic_steady_state, periodic_steady_state_observed, PeriodicMode, PeriodicOptions,
-    PeriodicSolution, MAX_LINE_SEARCH,
+    PeriodicSolution, MAX_FD_STATES, MAX_LINE_SEARCH,
 };
 pub use step_response::{step_response, StepFigures, StepWindow};
 pub use switching::{

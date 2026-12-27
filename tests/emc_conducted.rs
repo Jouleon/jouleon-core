@@ -200,10 +200,16 @@ fn device(element: &str) -> WindowDevice {
 /// The half bridge of `tests/ngspice/conducted_emission.py`: 400 V, 15 A, 100 kHz, 5 µH networks,
 /// two capacitors with ESR and ESL, 4.7 nF from each line to the reference, 100 pF at the
 /// switching node.
-fn half_bridge() -> (Circuit, MeasuringPorts, RealEdges) {
+///
+/// `filtered` puts the line filter of the script between the networks and the bridge.
+fn half_bridge(filtered: bool) -> (Circuit, MeasuringPorts, RealEdges) {
     let mut c = Circuit::new();
     let names = ["q", "p0", "n0", "p1", "n1", "x1", "x2", "y1", "y2", "sw"];
     let [q, p0, n0, p1, n1, x1, x2, y1, y2, sw] = names.map(|n| c.add_node(n));
+    let (e1, e2) = match filtered {
+        true => (c.add_node("f1"), c.add_node("f2")),
+        false => (p1, n1),
+    };
     c.voltage_source("Vs", q, n0, dc(400.0))
         .resistor("Rs", q, p0, 1.0);
     let mut add = |name: &str, supply, equipment| {
@@ -220,8 +226,8 @@ fn half_bridge() -> (Circuit, MeasuringPorts, RealEdges) {
             .unwrap()
     };
     let ports = MeasuringPorts {
-        line_1: add("AN1", p0, p1),
-        line_2: add("AN2", n0, n1),
+        line_1: add("AN1", p0, e1),
+        line_2: add("AN2", n0, e2),
         reference: GND,
     };
     let mut g = Pwm::new(100e3, 0.5);
@@ -242,10 +248,24 @@ fn half_bridge() -> (Circuit, MeasuringPorts, RealEdges) {
         element: element.into(),
         l,
     };
+    let mut strays = vec![stray("Lx", 20e-9), stray("Ld", 10e-9)];
+    if filtered {
+        for (k, outside, inside, v) in [("p", e1, p1, 196.0), ("n", e2, n1, -196.0)] {
+            let name = |part: &str| format!("{part}{k}");
+            let (y1, y2) = (c.add_node(&name("g1")), c.add_node(&name("g2")));
+            c.inductor(&name("Lf"), outside, inside, 50e-6, 7.5)
+                .capacitor(&name("Cf"), outside, inside, 10e-12, 0.0)
+                .resistor(&name("Rf"), outside, inside, 300.0)
+                .capacitor(&name("Cg"), outside, y1, 100e-9, v)
+                .voltage_source(&name("Lg"), y1, y2, dc(0.0))
+                .resistor(&name("Rg"), y2, GND, 0.5);
+            strays.push(stray(&name("Lg"), 8e-9));
+        }
+    }
     let real = RealEdges {
         devices: vec![device("Q1"), device("Q2")],
         t_dead: 0.0,
-        stray: vec![stray("Lx", 20e-9), stray("Ld", 10e-9)],
+        stray: strays,
         rel_tol: 1e-4,
     };
     (c, ports, real)
@@ -276,35 +296,84 @@ const NGSPICE: [(usize, [f64; 4]); 19] = [
     (300, [96.98, 97.92, 72.84, 97.46]),
 ];
 
+/// The same with "filter".
+#[rustfmt::skip]
+const NGSPICE_FILTER: [(usize, [f64; 4]); 19] = [
+    (2, [85.58, 86.12, 85.81, 66.31]),
+    (3, [103.23, 103.50, 103.37, 67.37]),
+    (5, [84.58, 84.24, 84.41, 56.35]),
+    (10, [62.64, 53.76, 59.11, 53.47]),
+    (11, [61.63, 58.30, 59.85, 49.97]),
+    (20, [49.06, 48.82, 48.92, 25.67]),
+    (21, [39.05, 38.55, 38.72, 21.64]),
+    (50, [24.83, 25.78, 20.69, 23.50]),
+    (51, [34.80, 37.15, 35.55, 27.09]),
+    (100, [31.12, 32.55, 21.84, 31.44]),
+    (101, [25.65, 35.65, 30.43, 29.62]),
+    (150, [37.00, 38.57, 24.10, 37.67]),
+    (151, [27.10, 37.45, 28.29, 33.73]),
+    (200, [41.90, 43.48, 25.85, 42.67]),
+    (201, [37.02, 40.60, 26.25, 38.94]),
+    (250, [46.62, 47.98, 26.95, 47.31]),
+    (251, [44.49, 45.50, 23.89, 44.99]),
+    (299, [51.77, 52.00, 18.46, 51.89]),
+    (300, [52.22, 53.17, 27.98, 52.71]),
+];
+
 #[test]
 fn half_bridge_with_real_edges_matches_ngspice() {
-    let (c, ports, real) = half_bridge();
+    let run = matches_ngspice(false, &NGSPICE);
+    assert!((run.times[run.times.len() - 1] - 10e-6).abs() < 1e-15);
+}
+
+/// The same behind a line filter, 40 dB to 60 dB lower: the filter keeps ringing for far longer than
+/// the two settling periods of the calculation, while the script waits 40 periods.
+///
+/// Tolerance 0.2 dB of the voltage of the lines: the levels of the script itself move by up to 0.3 dB
+/// between TMAX = 0.4 ns and 0.2 ns, and a common mode 25 dB below the differential mode is the small
+/// difference of two large voltages.
+#[test]
+fn filtered_half_bridge_with_real_edges_matches_ngspice() {
+    matches_ngspice(true, &NGSPICE_FILTER);
+}
+
+fn matches_ngspice(filtered: bool, reference: &[(usize, [f64; 4])]) -> EmissionRun {
+    let (c, ports, real) = half_bridge(filtered);
     let mut o = EmissionOptions::new(10e-6);
     o.edges = EdgeModel::Real(Box::new(real));
     let run = conducted_emission(&c, ports, &o, &mut |_| Control::Continue).unwrap();
+    let tolerance = if filtered { 0.2 } else { 0.15 };
     let traces = [
         Trace::Line1,
         Trace::Line2,
         Trace::Common,
         Trace::Differential,
     ];
-    for (k, want) in NGSPICE {
+    for &(k, want) in reference {
         let at = line(k, &run);
+        let on_the_lines = want[0].max(want[1]);
         for (trace, want) in traces.into_iter().zip(want) {
             let got = run.disturbance.levels(trace)[at];
+            let error = if filtered {
+                // As a part of the voltage of the lines, in dB.
+                let volt = |level: f64| 10f64.powf(level / 20.0);
+                dbuv(1e-6 * (1.0 + (volt(got) - volt(want)).abs() / volt(on_the_lines)))
+            } else {
+                (got - want).abs()
+            };
             assert!(
-                (got - want).abs() < 0.15,
+                error < tolerance,
                 "{trace:?} k = {k}: {got} instead of {want}"
             );
         }
     }
     assert!(run.repeat_change < 0.5, "{}", run.repeat_change);
-    assert!((run.times[run.times.len() - 1] - 10e-6).abs() < 1e-15);
+    run
 }
 
 #[test]
 fn bad_cases_are_errors() {
-    let (c, ports, real) = half_bridge();
+    let (c, ports, real) = half_bridge(false);
     let run = |ports, o: &EmissionOptions| {
         conducted_emission(&c, ports, o, &mut |_| Control::Continue).unwrap_err()
     };
