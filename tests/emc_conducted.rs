@@ -344,17 +344,19 @@ fn bad_cases_are_errors() {
         let edges = EdgeModel::Real(Box::new(real));
         assert!(invalid(run(ports, &EmissionOptions { edges, ..o.clone() })));
     }
-    // 51 periods of 10 kHz need more than 3 million steps with real edges; found before the run.
-    let long = EmissionOptions {
-        settle_periods: 50,
-        edges: EdgeModel::Real(Box::new(real.clone())),
-        ..EmissionOptions::new(1e-4)
-    };
-    let e = run(ports, &long);
-    assert!(
-        matches!(&e, Error::InvalidParameter(m) if m.contains("fewer settling periods")),
-        "{e}"
-    );
+    // 51 periods of 10 kHz need more than 3 million steps; found before the run.
+    for edges in [EdgeModel::Ideal, EdgeModel::Real(Box::new(real.clone()))] {
+        let long = EmissionOptions {
+            settle_periods: 50,
+            edges,
+            ..EmissionOptions::new(1e-4)
+        };
+        let e = run(ports, &long);
+        assert!(
+            matches!(&e, Error::InvalidParameter(m) if m.contains("fewer settling periods")),
+            "{e}"
+        );
+    }
     let mut negative = real;
     negative.t_dead = -1e-9;
     let edges = EdgeModel::Real(Box::new(negative));

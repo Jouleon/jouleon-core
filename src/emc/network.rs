@@ -123,10 +123,13 @@ impl ArtificialNetwork {
             reference,
         } = port;
         let m = c.add_node(&format!("{name}.m"));
-        c.inductor(&format!("{name}.L"), supply, equipment, self.l, 0.0)
-            .capacitor(&format!("{name}.CS"), supply, reference, self.c_supply, 0.0)
-            .resistor(&format!("{name}.RB"), supply, reference, self.r_bleed)
-            .capacitor(&format!("{name}.CC"), equipment, m, self.c_couple, 0.0)
+        c.inductor(&format!("{name}.L"), supply, equipment, self.l, 0.0);
+        // A supply line at the reference shorts both.
+        if supply != reference {
+            c.capacitor(&format!("{name}.CS"), supply, reference, self.c_supply, 0.0)
+                .resistor(&format!("{name}.RB"), supply, reference, self.r_bleed);
+        }
+        c.capacitor(&format!("{name}.CC"), equipment, m, self.c_couple, 0.0)
             .resistor(&format!("{name}.RM"), m, reference, self.r_measure);
         Ok(m)
     }

@@ -28,8 +28,10 @@ pub fn dbuv(v: f64) -> f64 {
 #[serde(rename_all = "snake_case")]
 pub enum Trace {
     /// Line 1 (positive line or phase). Limits apply to the lines.
+    #[serde(rename = "line_1")]
     Line1,
     /// Line 2 (negative line or neutral).
+    #[serde(rename = "line_2")]
     Line2,
     /// Common mode, (V_1 + V_2)/2.
     Common,

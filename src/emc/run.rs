@@ -25,7 +25,7 @@ const QUIET_TIME: f64 = 50e-9;
 /// The same for ideal switches as a part of the period: only apart from the edges themselves.
 const QUIET_PART: f64 = 1e-6;
 
-/// Largest number of steps of a run with real edges (count).
+/// Largest number of steps of a run (count).
 const MAX_STEPS: usize = 3_000_000;
 
 /// The nodes at which the disturbance voltage is read.
@@ -151,8 +151,8 @@ pub struct EmissionRun {
 ///
 /// Errors: [`Error::Unsupported`] for a fundamental below [`super::F_0_MIN`], and with real
 /// edges for IGBTs and transformers; [`Error::InvalidParameter`] for invalid options, ports or
-/// models, edges that follow each other too closely, or a run with real edges of more than
-/// 3 million time steps; those of the simulations.
+/// models, edges that follow each other too closely, or a run of more than 3 million time steps;
+/// those of the simulations.
 pub fn conducted_emission(
     c: &Circuit,
     ports: MeasuringPorts,
@@ -182,15 +182,13 @@ pub fn conducted_emission(
     }
     let h_max = (1.0 / (POINTS_PER_CYCLE * opts.f_max)).min(period / 50.0);
     let real_edges = matches!(opts.edges, EdgeModel::Real(_));
-    if real_edges {
-        let steps = (opts.settle_periods + 1) as f64 * period / h_max;
-        if steps > MAX_STEPS as f64 {
-            return Err(bad(format!(
-                "{} settling periods of {period} s need at least {steps:.0} time steps with real \
-                 edges, more than {MAX_STEPS}: use fewer settling periods",
-                opts.settle_periods
-            )));
-        }
+    let steps = (opts.settle_periods + 1) as f64 * period / h_max;
+    if steps > MAX_STEPS as f64 {
+        return Err(bad(format!(
+            "{} settling periods of {period} s need at least {steps:.0} time steps, more than \
+             {MAX_STEPS}: use fewer settling periods",
+            opts.settle_periods
+        )));
     }
     let steady = periodic_steady_state_observed(c, period, None, &opts.steady, observer)?;
     // The start moves by less than one period, so the run needs one more.
