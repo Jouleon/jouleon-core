@@ -104,7 +104,8 @@ fn check_stages(stages: u32) -> Result<()> {
 
 /// Largest capacitance in F from one line to earth, of all stages together, for the leakage current
 /// `i_leak` in A (RMS) at the mains voltage `v` in V (RMS, line to earth) of the frequency
-/// `f_mains` in Hz: C = I/(2π·f·V).
+/// `f_mains` in Hz: C = I/(2π·f·V). These are nominal values: a capacitor of +20 % at 110 % of the
+/// voltage carries 1.32 times the current, so give a smaller `i_leak` for the worst case.
 ///
 /// Errors: [`Error::InvalidParameter`] for values that are not finite and > 0.
 pub fn y_capacitance_limit(i_leak: f64, v: f64, f_mains: f64) -> Result<f64> {
