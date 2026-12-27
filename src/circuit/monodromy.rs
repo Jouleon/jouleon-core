@@ -17,7 +17,9 @@
 //! back on finite differences.
 //!
 //! The matrix exponential uses scaling and squaring with the diagonal Padé approximant of degree 6
-//! (N. J. Higham, *Functions of Matrices*, SIAM 2008, section 10.3).
+//! (N. J. Higham, *Functions of Matrices*, SIAM 2008, section 10.3). It squares E = e^X − 1, with
+//! e^(2X) − 1 = 2·E + E², not e^X: a blocked inductor has a rate of 10¹⁹ 1/s, and beside the 1 of
+//! e^X the round-off would hide the slow modes after some 40 squarings.
 
 use super::lu::Lu;
 use super::{Circuit, Control, ElementKind, Progress, SwitchingOptions, SwitchingResult, Waveform};
@@ -94,17 +96,25 @@ impl Matrix {
             n,
             a: self.a.iter().map(|a| a * scale).collect(),
         };
-        // N(X) = Σ c_k·X^k, D(X) = N(−X).
+        // N(X) = Σ c_k·X^k, D(X) = N(−X), e^X − 1 = D⁻¹·(N − D).
         let mut power = Self::identity(n);
-        let (mut num, mut den) = (power.clone(), power.clone());
+        let mut num = Self {
+            n,
+            a: vec![0.0; n * n],
+        };
+        let mut den = power.clone();
         let mut c = 1.0;
         for k in 1..=DEGREE {
             c *= (DEGREE + 1 - k) as f64 / (k * (2 * DEGREE + 1 - k)) as f64;
             power = power.times(&x);
-            let sign = if k % 2 == 0 { c } else { -c };
+            let odd = k % 2 == 1;
             for ((p, q), y) in num.a.iter_mut().zip(&mut den.a).zip(&power.a) {
-                *p += c * y;
-                *q += sign * y;
+                if odd {
+                    *p += 2.0 * c * y;
+                    *q -= c * y;
+                } else {
+                    *q += c * y;
+                }
             }
         }
         let lu = Lu::factor_dense(den.a, n)?;
@@ -122,8 +132,12 @@ impl Matrix {
             }
         }
         for _ in 0..squarings {
-            out = out.times(&out);
+            let square = out.times(&out);
+            for (e, s) in out.a.iter_mut().zip(square.a) {
+                *e = 2.0 * *e + s;
+            }
         }
+        out.a.iter_mut().step_by(n + 1).for_each(|d| *d += 1.0);
         if out.a.iter().all(|v| v.is_finite()) {
             Ok(out)
         } else {
@@ -386,8 +400,24 @@ mod tests {
             0.0,
         ];
         for (x, y) in e.a.iter().zip(want) {
-            // 28 squarings for the stiff state amplify the round-off to about 2²⁸·1e-16 = 3e-8.
-            assert!((x - y).abs() < 1e-7, "{x} {y}");
+            assert!((x - y).abs() < 1e-11, "{x} {y}");
+        }
+    }
+
+    /// Two capacitors C with 1 V and 0 V over R, and an inductor that a blocked switch stops at the
+    /// rate 1e19 1/s, fed by the first: the sum of the voltages stays, the difference decays with
+    /// 2/(R·C). In closed form after 45 squarings.
+    #[test]
+    fn slow_modes_beside_a_blocked_inductor() {
+        let (g, stiff, t) = (1e5f64, 1e19f64, 3e-6);
+        let a = Matrix {
+            n: 3,
+            a: vec![-g, g, 0.0, g, -g, 0.0, 1e6, 0.0, -stiff],
+        };
+        let e = a.exp(t).unwrap();
+        let d = (-2.0 * g * t).exp();
+        for (x, y) in [(e.a[0], 0.5 * (1.0 + d)), (e.a[3], 0.5 * (1.0 - d))] {
+            assert!((x - y).abs() < 1e-11, "{x} {y}");
         }
     }
 

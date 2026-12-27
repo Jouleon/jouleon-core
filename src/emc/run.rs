@@ -28,9 +28,7 @@ const QUIET_TIME: f64 = 50e-9;
 const QUIET_PART: f64 = 1e-6;
 
 /// Change of the start state (relative, against at least 1 V or 1 A) at which it counts as settled.
-/// The instants of the diodes, which the integration locates, move the states of a filter by up to
-/// about 1e-3.
-const START_TOL: f64 = 2e-3;
+const START_TOL: f64 = 1e-4;
 
 /// Relative tolerance of the integration that locates the instants of the diodes for the start state.
 const START_REL_TOL: f64 = 1e-6;
@@ -230,7 +228,8 @@ pub fn conducted_emission(
 
 /// Start state of the periodic steady state with ideal switches: from the state matrices of the
 /// switching sequence, else (a source that is not constant, a sequence that does not settle) by the
-/// search of `opts`.
+/// search of `opts`. A drawn start state far from the steady state can need steps too small for the
+/// tolerance of the first try; the second has the one of `opts`.
 fn steady_start(
     c: &Circuit,
     period: f64,
@@ -238,14 +237,18 @@ fn steady_start(
     observer: &mut dyn FnMut(Progress) -> Control,
 ) -> Result<Vec<f64>> {
     let mut o = SwitchingOptions::new(period, opts.h_max.min(period));
-    o.rel_tol = opts.rel_tol.min(START_REL_TOL);
     o.abs_tol = opts.abs_tol;
     o.t_break = period;
-    match periodic_start(c, &o, START_TOL, START_ROUNDS, observer) {
-        Err(Error::Cancelled) => Err(Error::Cancelled),
-        Err(_) => periodic_steady_state_observed(c, period, None, opts, observer).map(|s| s.x0),
-        ok => ok,
+    for rel_tol in [opts.rel_tol.min(START_REL_TOL), opts.rel_tol] {
+        o.rel_tol = rel_tol;
+        match periodic_start(c, &o, START_TOL, START_ROUNDS, observer) {
+            Err(Error::StepTooSmall { .. }) => {}
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => break,
+            ok => return ok,
+        }
     }
+    periodic_steady_state_observed(c, period, None, opts, observer).map(|s| s.x0)
 }
 
 /// [`conducted_emission`] with models for IGBTs, and with the currents of elements and the losses of
