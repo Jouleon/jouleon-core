@@ -537,3 +537,23 @@ fn invalid_loops_and_controller_errors_are_reported() {
         Err(Error::NonFinite(_))
     ));
 }
+
+/// The trace of the controller counts as stored values too, also when no waveform is recorded.
+#[test]
+fn more_samples_than_the_memory_limit_are_refused() {
+    let c = leg(48.0, 12.0, 47e-6, &Pwm::new(100e3, 0.25));
+    let opts = SwitchingOptions {
+        record_from: 100.0,
+        ..SwitchingOptions::new(100.0, 1e-5)
+    };
+    let spec = current_loop(1e-6, 0.0);
+    let mut law =
+        |_: &ControlSample<'_>, _: &mut [f64]| -> Result<()> { panic!("no sample must be taken") };
+    let e = c
+        .switching_transient_controlled(&opts, None, &spec, &mut law, &mut go)
+        .unwrap_err();
+    assert!(
+        matches!(&e, Error::InvalidParameter(m) if m.contains("stored values")),
+        "{e}"
+    );
+}

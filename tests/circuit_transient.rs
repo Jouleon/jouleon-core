@@ -283,3 +283,27 @@ fn mixed_scale_circuit_is_not_singular() {
         assert_close(r.node_voltages[1][k], 10.0, 1e-12, 0.0);
     }
 }
+
+/// 1e7 steps are allowed, but not with 41 nodes: 1e7 x 43 values > 2^27 (1 GiB). Refused before
+/// memory is reserved.
+#[test]
+fn a_run_over_the_memory_limit_is_refused() {
+    let mut c = Circuit::new();
+    let mut a = c.add_node("in");
+    c.voltage_source("V", a, NodeId::GROUND, Waveform::Dc { value: 1.0 });
+    for k in 0..40 {
+        let b = c.add_node(&format!("n{k}"));
+        c.resistor(&format!("R{k}"), a, b, 1.0);
+        c.capacitor(&format!("C{k}"), b, NodeId::GROUND, 1e-6, 0.0);
+        a = b;
+    }
+    let e = c
+        .transient(&TransientOptions {
+            t_stop: 1.0,
+            h: 1e-7,
+            method: IntegrationMethod::Trapezoidal,
+            initial: InitialCondition::OperatingPoint,
+        })
+        .unwrap_err();
+    assert!(e.to_string().contains("stored values"), "{e}");
+}

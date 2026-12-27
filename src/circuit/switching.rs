@@ -308,6 +308,12 @@ use crate::{Error, Result};
 /// Upper limit of accepted plus rejected steps per [`Circuit::switching_transient`] run.
 pub const MAX_SWITCHING_STEPS: usize = 20_000_000;
 
+/// Upper limit of the waveform values one [`Circuit::switching_transient`] run keeps (count of
+/// `f64`, 2²⁷ = 1 GiB): recorded points × (time + node voltages + element currents), and for a
+/// closed loop samples × (time + inputs + duties). A memory guard: [`MAX_SWITCHING_STEPS`] alone
+/// lets a large circuit fill the memory.
+pub const MAX_RECORDED_VALUES: usize = 1 << 27;
+
 /// Maximum number of retakes to locate one diode sign change inside a step.
 pub const MAX_EVENT_REFINEMENTS: usize = 6;
 
@@ -1979,6 +1985,13 @@ pub enum Control {
     Stop,
 }
 
+fn too_many_values(max_values: usize) -> Error {
+    Error::InvalidParameter(format!(
+        "the waveforms of this run need more than {max_values} stored values: raise h_max, \
+         shorten the run or start recording later"
+    ))
+}
+
 impl Circuit {
     /// Adaptive-step transient of a circuit that may contain switches and diodes, from
     /// `opts.t_start` to `opts.t_stop` (s); see the module `switching` docs for events and step
@@ -1990,7 +2003,8 @@ impl Circuit {
     /// start are settled from all-off; no event is reported at `t_start`.
     ///
     /// Errors: [`Error::InvalidParameter`] for invalid circuit, options or `x0` length, or more
-    /// than [`MAX_SWITCHING_STEPS`] steps; [`Error::StepTooSmall`] when the error control needs
+    /// than [`MAX_SWITCHING_STEPS`] steps or [`MAX_RECORDED_VALUES`] stored values (before the
+    /// first step if (t_stop − t_start)/h_max already needs more); [`Error::StepTooSmall`] when the error control needs
     /// h < `h_min`; [`Error::SingularMatrix`] (e.g. a floating node, a loop of voltage sources,
     /// a capacitor loop that closes through an ideal on-state switch; a loop of capacitors
     /// and voltage sources alone is solved, module docs, "Capacitor loops");
@@ -2055,7 +2069,8 @@ impl Circuit {
         x0: Option<&[f64]>,
         observer: &mut dyn FnMut(Progress) -> Control,
     ) -> Result<SwitchingResult> {
-        self.run_switching(opts, x0, None, observer).map(|r| r.0)
+        self.run_switching(opts, x0, None, observer, MAX_RECORDED_VALUES)
+            .map(|r| r.0)
     }
 
     /// [`Circuit::switching_transient_observed`] in closed loop: `controller` reads the inputs
@@ -2076,22 +2091,59 @@ impl Circuit {
         controller: &mut dyn Controller,
         observer: &mut dyn FnMut(Progress) -> Control,
     ) -> Result<ControlledResult> {
-        let (waveforms, trace) =
-            self.run_switching(opts, x0, Some((control, controller)), observer)?;
+        let (waveforms, trace) = self.run_switching(
+            opts,
+            x0,
+            Some((control, controller)),
+            observer,
+            MAX_RECORDED_VALUES,
+        )?;
         Ok(ControlledResult { waveforms, trace })
     }
 
-    /// The step loop of both runs; the trace is empty without a controller.
+    /// Most time points a run that keeps at most `max_values` waveform values may record.
+    ///
+    /// Errors: [`Error::InvalidParameter`] if steps of `opts.h_max`, the longest allowed, already
+    /// exceed that number or [`MAX_SWITCHING_STEPS`], or the samples of `control` the values.
+    fn recording_limit(
+        &self,
+        opts: &SwitchingOptions,
+        control: Option<&ControlLoop>,
+        max_values: usize,
+    ) -> Result<usize> {
+        let span = opts.t_stop - opts.t_start;
+        if span / opts.h_max > MAX_SWITCHING_STEPS as f64 {
+            return Err(Error::InvalidParameter(format!(
+                "(t_stop - t_start) / h_max = {:.3e} steps, more than {MAX_SWITCHING_STEPS}: raise \
+                 h_max or shorten the run",
+                span / opts.h_max
+            )));
+        }
+        let max_points = max_values / (1 + self.node_count() + self.elements.len());
+        let recorded = opts.t_stop - opts.t_start.max(opts.record_from);
+        let samples = control.map_or(0.0, |c| {
+            span / c.t_sample * (1 + c.inputs.len() + c.outputs.len()) as f64
+        });
+        if recorded / opts.h_max > max_points as f64 || samples > max_values as f64 {
+            return Err(too_many_values(max_values));
+        }
+        Ok(max_points)
+    }
+
+    /// The step loop of both runs, which keeps at most `max_values` waveform values; the trace is
+    /// empty without a controller.
     fn run_switching(
         &self,
         opts: &SwitchingOptions,
         x0: Option<&[f64]>,
         control: Option<(&ControlLoop, &mut dyn Controller)>,
         observer: &mut dyn FnMut(Progress) -> Control,
+        max_values: usize,
     ) -> Result<(SwitchingResult, ControlTrace)> {
         self.validate()?;
         opts.validate()?;
         let ne = self.elements.len();
+        let max_points = self.recording_limit(opts, control.as_ref().map(|c| c.0), max_values)?;
         let (mut eng, state_elements) = Engine::new(self, opts.abs_tol, false);
         eng.tau_stiff = STIFF_TIME_CONSTANT_FRACTION * opts.h_max;
         let mut controller = None;
@@ -2172,7 +2224,7 @@ impl Circuit {
         // them (the waveforms otherwise grow by repeated reallocation).
         let min_points = (opts.t_stop - opts.t_start.max(opts.record_from)) / opts.h_max;
         if min_points >= 1.0 {
-            let n = (min_points.ceil() as usize).min(MAX_SWITCHING_STEPS) + 1;
+            let n = (min_points.ceil() as usize).min(max_points) + 1;
             res.times.reserve(n);
             res.node_voltages.iter_mut().for_each(|w| w.reserve(n));
             res.element_currents.iter_mut().for_each(|w| w.reserve(n));
@@ -2268,6 +2320,9 @@ impl Circuit {
                 return Err(Error::InvalidParameter(format!(
                     "more than {MAX_SWITCHING_STEPS} steps: raise h_max or shorten the run"
                 )));
+            }
+            if res.times.len() >= max_points {
+                return Err(too_many_values(max_values));
             }
             let gate_bp = eng.next_gate_edge(t);
             let period_bp = next_multiple(t, opts.t_break);
@@ -3512,5 +3567,61 @@ mod tests {
         let p = res.average_power(&c, 1, 0.0, 1.0 / f).unwrap();
         // 1e-5: time discretisation of the transient at h = T/1000 (the exact value is 10 W).
         assert!((p - 10.0).abs() < 1e-5 * 10.0, "{p} W");
+    }
+
+    fn too_many(r: Result<impl std::fmt::Debug>) {
+        match r {
+            Err(Error::InvalidParameter(m)) => {
+                assert!(m.contains("stored values") || m.contains("steps"), "{m}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A run that cannot fit is refused before the first step and before memory is reserved.
+    #[test]
+    fn runs_over_the_memory_limit_are_refused_up_front() {
+        let steps = std::cell::Cell::new(0);
+        let run = |c: &Circuit, o: &SwitchingOptions| {
+            c.switching_transient_observed(o, None, &mut |_| {
+                steps.set(steps.get() + 1);
+                Control::Stop
+            })
+        };
+        // 1e10 steps; then 1e6 steps x 242 values = 2.4e8 > 2^27 = 1.3e8.
+        too_many(run(
+            &rc_ladder(1, 1.0, 1e-6, 1.0),
+            &SwitchingOptions::new(1000.0, 1e-7),
+        ));
+        let long = SwitchingOptions::new(1.0, 1e-6);
+        too_many(run(&rc_ladder(80, 1.0, 1e-6, 1.0), &long));
+        assert_eq!(steps.get(), 0);
+        // The same run fits when only its end is recorded: it starts (and is stopped here).
+        let end = SwitchingOptions {
+            record_from: 0.99,
+            ..long
+        };
+        assert!(matches!(
+            run(&rc_ladder(80, 1.0, 1e-6, 1.0), &end),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(steps.get(), 1);
+    }
+
+    /// The error control may take far shorter steps than `h_max`: the limit also holds there.
+    #[test]
+    fn the_memory_limit_holds_during_the_run() {
+        let c = rc_ladder(2, 1.0, 1e-6, 1.0);
+        let o = SwitchingOptions {
+            rel_tol: 1e-9,
+            ..SwitchingOptions::new(1e-4, 1e-4)
+        };
+        let full = c.switching_transient(&o, None).unwrap();
+        // Values per point: time, 3 nodes, 5 elements.
+        let values = 9 * full.times.len();
+        assert!(full.times.len() > 20, "{}", full.times.len());
+        let run = |max| c.run_switching(&o, None, None, &mut |_| Control::Continue, max);
+        assert_eq!(run(values).unwrap().0, full);
+        too_many(run(values / 2));
     }
 }
