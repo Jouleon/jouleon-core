@@ -16,6 +16,8 @@ use crate::{Error, Result};
 /// ```
 ///
 /// The disturbance voltage is the voltage over R_m, the input of the measuring receiver.
+/// The voltage over C_c, which a laboratory adds from the calibration of its network, is not added:
+/// with 0.1 µF the level is 0.2 dB too low at 150 kHz and less above.
 ///
 /// The 50 µH type is the 50 Ω/50 µH V-network of CISPR 16-1-2 for 150 kHz to 30 MHz, reduced to
 /// the parts that act there; the 5 µH type is the network of CISPR 25 for vehicles. Both give the

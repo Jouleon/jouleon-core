@@ -22,6 +22,9 @@ pub const REPEAT_LEVEL: f64 = 30.0;
 /// devices settle in it from the ideal on-state voltages to their own.
 const QUIET_TIME: f64 = 50e-9;
 
+/// The same for ideal switches as a part of the period: only apart from the edges themselves.
+const QUIET_PART: f64 = 1e-6;
+
 /// Largest number of steps of a run with real edges (count).
 const MAX_STEPS: usize = 3_000_000;
 
@@ -65,8 +68,10 @@ pub struct RealEdges {
 /// How the switching edges are calculated.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EdgeModel {
-    /// Ideal switches: edges of zero length. The spectrum is then too high where the real edges
-    /// limit it, from about 1/(π·t_edge) on, and has no ringing of the commutation loop.
+    /// Ideal switches: edges of zero length, no ringing, and a [`StrayInductance`] such as the ESL
+    /// of a capacitor does not act. From some MHz on the levels can be far too high (where the
+    /// real edges limit the spectrum, from about 1/(π·t_edge) on) or far too low (the
+    /// differential mode, which the ESL and the ringing decide).
     Ideal,
     /// Real devices over whole periods, started from the steady state with ideal switches.
     Real(Box<RealEdges>),
@@ -146,7 +151,8 @@ pub struct EmissionRun {
 ///
 /// Errors: [`Error::Unsupported`] for a fundamental below [`super::F_0_MIN`], and with real
 /// edges for IGBTs and transformers; [`Error::InvalidParameter`] for invalid options, ports or
-/// models, or edges that follow each other too closely; those of the simulations.
+/// models, edges that follow each other too closely, or a run with real edges of more than
+/// 3 million time steps; those of the simulations.
 pub fn conducted_emission(
     c: &Circuit,
     ports: MeasuringPorts,
@@ -174,14 +180,30 @@ pub fn conducted_emission(
     if nodes.iter().any(|n| n.0 > c.node_count()) {
         return Err(bad("a measuring port is not a node of the circuit".into()));
     }
-    let steady = periodic_steady_state_observed(c, period, None, &opts.steady, observer)?;
     let h_max = (1.0 / (POINTS_PER_CYCLE * opts.f_max)).min(period / 50.0);
+    let real_edges = matches!(opts.edges, EdgeModel::Real(_));
+    if real_edges {
+        let steps = (opts.settle_periods + 1) as f64 * period / h_max;
+        if steps > MAX_STEPS as f64 {
+            return Err(bad(format!(
+                "{} settling periods of {period} s need at least {steps:.0} time steps with real \
+                 edges, more than {MAX_STEPS}: use fewer settling periods",
+                opts.settle_periods
+            )));
+        }
+    }
+    let steady = periodic_steady_state_observed(c, period, None, &opts.steady, observer)?;
     // The start moves by less than one period, so the run needs one more.
     let mut o = SwitchingOptions::new((opts.settle_periods + 2) as f64 * period, h_max);
     o.rel_tol = opts.steady.rel_tol;
     o.abs_tol = opts.steady.abs_tol;
-    let ideal = c.switching_transient_observed(&o, Some(&steady.x0), observer)?;
     let last = opts.settle_periods as f64 * period;
+    // The window with real devices starts in the first period; else only the last periods count.
+    let recorded = if real_edges { 0.0 } else { last - period };
+    if recorded > 0.0 {
+        o.record_from = recorded;
+    }
+    let ideal = c.switching_transient_observed(&o, Some(&steady.x0), observer)?;
     let voltages = |node_voltages: &[Vec<f64>], points: usize| {
         let v = |n: NodeId, k: usize| n.0.checked_sub(1).map_or(0.0, |j| node_voltages[j][k]);
         [ports.line_1, ports.line_2].map(|n| {
@@ -192,12 +214,12 @@ pub fn conducted_emission(
     };
     let (start, times, volts, steps) = match &opts.edges {
         EdgeModel::Ideal => {
-            let start = quiet_instant(c, &ideal, period, 0.0)?;
+            let start = quiet_instant(c, &ideal, recorded, period, 0.0, QUIET_PART * period)?;
             let v = voltages(&ideal.node_voltages, ideal.times.len());
             (start, ideal.times.clone(), v, ideal.steps_accepted)
         }
         EdgeModel::Real(real) => {
-            let start = quiet_instant(c, &ideal, period, real.t_dead)?;
+            let start = quiet_instant(c, &ideal, recorded, period, real.t_dead, QUIET_TIME)?;
             let window = DetailWindow {
                 t_start: start,
                 t_stop: start + last + period,
@@ -257,9 +279,17 @@ fn bad(m: String) -> Error {
     Error::InvalidParameter(format!("conducted emission: {m}"))
 }
 
-/// The middle of the longest pause between two edges of the switches of `c` in the first period of
-/// `run`, in s. A turn-on edge ends `t_dead` (s) later. 0 without any edge.
-fn quiet_instant(c: &Circuit, run: &SwitchingResult, period: f64, t_dead: f64) -> Result<f64> {
+/// The middle of the longest pause between two edges of the switches of `c` in a period of `run`
+/// from `from` (s, a multiple of `period`) on, as a time in the period in s. It must be `quiet`
+/// (s) away from the edges. A turn-on edge ends `t_dead` (s) later. 0 without any edge.
+fn quiet_instant(
+    c: &Circuit,
+    run: &SwitchingResult,
+    from: f64,
+    period: f64,
+    t_dead: f64,
+    quiet: f64,
+) -> Result<f64> {
     if !(t_dead.is_finite() && t_dead >= 0.0) {
         return Err(bad(format!(
             "t_dead must be finite and >= 0 s, got {t_dead}"
@@ -268,7 +298,7 @@ fn quiet_instant(c: &Circuit, run: &SwitchingResult, period: f64, t_dead: f64) -
     let mut busy: Vec<(f64, f64)> = run
         .events
         .iter()
-        .filter(|e| e.t < 2.0 * period && c.elements[e.element].gate().is_some())
+        .filter(|e| e.t < from + 2.0 * period && c.elements[e.element].gate().is_some())
         .map(|e| (e.t, if e.on { e.t + t_dead } else { e.t }))
         .collect();
     if busy.is_empty() {
@@ -284,10 +314,10 @@ fn quiet_instant(c: &Circuit, run: &SwitchingResult, period: f64, t_dead: f64) -
         end = end.max(to);
     }
     match free {
-        Some((a, b)) if (b - a) / 2.0 >= QUIET_TIME => Ok(0.5 * (a + b) % period),
+        Some((a, b)) if (b - a) / 2.0 >= quiet => Ok(0.5 * (a + b) % period),
         _ => Err(bad(format!(
             "no pause of {} s between two switching edges: the evaluation cannot start",
-            2.0 * QUIET_TIME
+            2.0 * quiet
         ))),
     }
 }

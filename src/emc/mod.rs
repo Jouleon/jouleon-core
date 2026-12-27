@@ -48,5 +48,7 @@ pub const F_MAX: f64 = 30e6;
 ///
 /// At this spacing a neighbour line of the same amplitude is 24 dB down in a filter of Gaussian
 /// shape (6 dB · (9 kHz / 4.5 kHz)²), so that two of them change the peak value by at most
-/// 20·lg(1 + 2·10^(−24/20)) = 1.0 dB. At 20 kHz the effect is gone.
+/// 20·lg(1 + 2·10^(−24/20)) = 1.0 dB. Next to a stronger neighbour the reading rises more (20 dB
+/// stronger: about 7 dB), but there the neighbour has the smaller margin. At 20 kHz the effect is
+/// gone.
 pub const F_0_MIN: f64 = 9e3;

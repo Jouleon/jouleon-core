@@ -61,6 +61,9 @@ fn networks(c: &mut Circuit, an: ArtificialNetwork, p: NodeId, n: NodeId) -> Mea
 /// carry |V_x| = V_k·|Z_AN/2| / |Z_AN/2 + 1/(jωC_p)|. The measuring port gets
 /// |V_x|·R_m/|R_m + 1/(jωC_c)|. The supply between the networks does not matter for the common
 /// mode.
+///
+/// Tolerance 0.15 dB: 0.07 dB from the straight lines between the time steps at the highest
+/// frequency, the rest for the on-state resistance and the finite capacitor between the lines.
 #[test]
 fn common_mode_current_of_a_square_wave() {
     let an = ArtificialNetwork::LINE_50_UH;
@@ -95,6 +98,47 @@ fn common_mode_current_of_a_square_wave() {
         }
     }
     assert!(run.repeat_change < 0.1, "{}", run.repeat_change);
+}
+
+/// The same with a filter that brings the levels to and below the limits: 1 mH in each line and
+/// 4.7 nF from each line to the reference.
+///
+/// Closed form with the symbols above: the node "lines" has the admittance
+/// Y = jω·2·C_y + 2/(jωL_f + Z_AN) to the reference, V_x = V_k/(1 + Y/(jωC_p)), and a network gets
+/// V_x·Z_AN/(jωL_f + Z_AN). Z_AN = (jωL + (C_s ‖ R_b)) ‖ (R_m + 1/(jωC_c)). The numbers were
+/// calculated outside this crate. Tolerance: 0.07 dB from the straight lines between the time
+/// steps at the highest frequency, 0.05 dB of reserve below.
+#[test]
+fn filtered_common_mode_of_a_square_wave() {
+    let (f_0, c_p) = (100e3, 200e-12);
+    let mut c = Circuit::new();
+    let [p, n, sw, fp, fn_] = ["p", "n", "sw", "fp", "fn"].map(|x| c.add_node(x));
+    let ports = networks(&mut c, ArtificialNetwork::LINE_50_UH, fp, fn_);
+    let g = Pwm::new(f_0, 0.5);
+    c.inductor("Lf1", fp, p, 1e-3, 0.0)
+        .inductor("Lf2", fn_, n, 1e-3, 0.0)
+        .capacitor("Cy1", p, GND, 4.7e-9, 50.0)
+        .capacitor("Cy2", n, GND, 4.7e-9, -50.0)
+        .capacitor("Cx", p, n, 100e-6, 100.0)
+        .switch("S1", p, sw, 1e-3, 1e9, g.clone())
+        .switch("S2", sw, n, 1e-3, 1e9, g.complement())
+        .capacitor("Cp", sw, GND, c_p, 0.0);
+    let run = conducted_emission(&c, ports, &EmissionOptions::new(1.0 / f_0), &mut |_| {
+        Control::Continue
+    })
+    .unwrap();
+    for (k, want) in [
+        (3, 78.11),
+        (5, 69.39),
+        (11, 55.78),
+        (21, 44.56),
+        (51, 29.15),
+        (101, 17.29),
+        (201, 5.33),
+    ] {
+        let got = run.disturbance.common[line(k, &run)];
+        assert!((got - want).abs() < 0.12, "k = {k}: {got} / {want}");
+    }
 }
 
 /// The 40 mΩ device of `tests/ngspice/double_pulse.py` (invented round values).
@@ -300,6 +344,17 @@ fn bad_cases_are_errors() {
         let edges = EdgeModel::Real(Box::new(real));
         assert!(invalid(run(ports, &EmissionOptions { edges, ..o.clone() })));
     }
+    // 51 periods of 10 kHz need more than 3 million steps with real edges; found before the run.
+    let long = EmissionOptions {
+        settle_periods: 50,
+        edges: EdgeModel::Real(Box::new(real.clone())),
+        ..EmissionOptions::new(1e-4)
+    };
+    let e = run(ports, &long);
+    assert!(
+        matches!(&e, Error::InvalidParameter(m) if m.contains("fewer settling periods")),
+        "{e}"
+    );
     let mut negative = real;
     negative.t_dead = -1e-9;
     let edges = EdgeModel::Real(Box::new(negative));
@@ -308,7 +363,7 @@ fn bad_cases_are_errors() {
     assert_eq!(stopped.unwrap_err(), Error::Cancelled);
 }
 
-/// 12 MHz: the pause between two edges is 42 ns, too short for a quiet start.
+/// 12 MHz: the pause between two edges is 42 ns, too short for a quiet start of real devices.
 #[test]
 fn edges_without_a_pause_are_an_error() {
     let mut c = Circuit::new();
@@ -319,7 +374,14 @@ fn edges_without_a_pause_are_an_error() {
         .switch("S1", p, sw, 1e-3, 1e9, g.clone())
         .switch("S2", sw, n, 1e-3, 1e9, g.complement())
         .capacitor("Cp", sw, GND, 1e-10, 0.0);
-    let o = EmissionOptions::new(1.0 / 12e6);
+    let mut o = EmissionOptions::new(1.0 / 12e6);
+    assert!(conducted_emission(&c, ports, &o, &mut |_| Control::Continue).is_ok());
+    o.edges = EdgeModel::Real(Box::new(RealEdges {
+        devices: vec![device("S1"), device("S2")],
+        t_dead: 0.0,
+        stray: Vec::new(),
+        rel_tol: 1e-4,
+    }));
     let e = conducted_emission(&c, ports, &o, &mut |_| Control::Continue).unwrap_err();
     assert!(
         matches!(&e, Error::InvalidParameter(m) if m.contains("no pause")),

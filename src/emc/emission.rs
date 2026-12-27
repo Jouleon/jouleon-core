@@ -5,12 +5,18 @@ use serde::{Deserialize, Serialize};
 use super::{harmonics, F_0_MIN, F_MAX, F_MIN};
 use crate::{Error, Result};
 
+/// Relative distance in frequency within which a spectral line lies on a corner of a limit.
+const CORNER_TOL: f64 = 1e-6;
+
 /// Lowest level in dBµV that is reported; an amplitude of 0 has no level.
 pub const LEVEL_FLOOR: f64 = -40.0;
 
 /// Level of the RMS voltage `v` (V, finite, ≥ 0) in dBµV: 20·lg(v / 1 µV), at least [`LEVEL_FLOOR`].
+/// NaN stays NaN.
 pub fn dbuv(v: f64) -> f64 {
-    if v > 0.0 {
+    if v.is_nan() {
+        v
+    } else if v > 0.0 {
         (20.0 * (v / 1e-6).log10()).max(LEVEL_FLOOR)
     } else {
         LEVEL_FLOOR
@@ -189,7 +195,8 @@ pub struct LimitPoint {
 }
 
 /// Limit over frequency: straight between its corners over the logarithm of the frequency, as in
-/// the CISPR standards. Two corners at one frequency are a step; there the lower value applies.
+/// the CISPR standards. Two corners at one frequency are a step; there the lower value applies
+/// ("the lower limit applies at the band edges", 47 CFR 15.107).
 /// Two corners with a gap in between that the limit does not cover are not possible; use two
 /// limit lines.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -223,15 +230,18 @@ impl LimitLine {
 
     /// Limit in dBµV at `f` in Hz; `None` outside the line. The line must be valid
     /// ([`Self::validate`]).
+    ///
+    /// A frequency within 1e-6 of a corner counts as the corner: a harmonic is a multiple of
+    /// 1/period and misses it by rounding.
     pub fn level_at(&self, f: f64) -> Option<f64> {
         self.points
             .windows(2)
-            .filter(|w| w[0].f <= f && f <= w[1].f)
+            .filter(|w| w[0].f * (1.0 - CORNER_TOL) <= f && f <= w[1].f * (1.0 + CORNER_TOL))
             .map(|w| {
                 if w[1].f == w[0].f {
                     w[0].level.min(w[1].level)
                 } else {
-                    let x = (f / w[0].f).ln() / (w[1].f / w[0].f).ln();
+                    let x = ((f / w[0].f).ln() / (w[1].f / w[0].f).ln()).clamp(0.0, 1.0);
                     w[0].level + x * (w[1].level - w[0].level)
                 }
             })
@@ -326,6 +336,12 @@ mod tests {
         assert_eq!(l.level_at(5.01e6), Some(60.0));
         assert_eq!(l.level_at(30e6), Some(60.0));
         assert_eq!(l.level_at(149e3), None);
+        // Within rounding of a corner: the lower limit on both sides, and no gap at the ends.
+        for r in [1.0 - 1e-15, 1.0 + 1e-15] {
+            assert!((l.level_at(5e6 * r).unwrap() - 56.0).abs() < 1e-9);
+            assert!((l.level_at(150e3 * r).unwrap() - 66.0).abs() < 1e-9);
+            assert!((l.level_at(30e6 * r).unwrap() - 60.0).abs() < 1e-9);
+        }
         assert_eq!(l.level_at(31e6), None);
         for points in [
             vec![],
@@ -372,5 +388,33 @@ mod tests {
             (200e3, 5.0, Trace::Line2)
         );
         assert_eq!(m[2].margin, 20.0);
+    }
+
+    /// 1/period is not exactly the switching frequency, so the harmonics miss the corners of a
+    /// limit by rounding. CISPR 11 class A: 79 dBµV up to 500 kHz, 73 dBµV above; at 500 kHz the
+    /// lower value applies, and 150 kHz belongs to the range.
+    #[test]
+    fn harmonics_on_the_corners_of_a_limit() {
+        let point = |f, level| LimitPoint { f, level };
+        let limit = LimitLine {
+            points: vec![
+                point(150e3, 79.0),
+                point(500e3, 79.0),
+                point(500e3, 73.0),
+                point(30e6, 73.0),
+            ],
+        };
+        for period in [1e-5, 2e-5, 4e-6 / 3.0 * 5.0] {
+            let n = 4000;
+            let t: Vec<f64> = (0..=n).map(|k| period * k as f64 / n as f64).collect();
+            let v: Vec<f64> = t.iter().map(|x| (x / period - 0.5).abs()).collect();
+            let d = Disturbance::from_voltages(&t, &v, &v, 30e6).unwrap();
+            let m = d.margins(&limit).unwrap();
+            assert_eq!(m.len(), d.f.len(), "{period}");
+            for m in m {
+                let want = if m.f < 499e3 { 79.0 } else { 73.0 };
+                assert_eq!(m.limit, want, "{} Hz", m.f);
+            }
+        }
     }
 }
