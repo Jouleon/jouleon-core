@@ -27,7 +27,7 @@
 //! (equivalent T circuit of a line, D. M. Pozar, *Microwave Engineering*, 4th ed., Table 4.1), so the
 //! chain is exact at the ends of its sections.
 //!
-//! **What the result is.** The radiation does not damp the cable here, its real losses are missing, and
+//! **What the result is.** The radiation does not damp the cable here (see [`CableGeometry::height`]), its real losses are missing, and
 //! so are the housing, the protective conductor and every coupling that is not drawn. Lumped parasitics describe a
 //! layout only as long as it is short against the wavelength (1 m at 300 MHz). The current is an estimate,
 //! and a current probe on the first sample is the better source.
@@ -37,7 +37,7 @@ use std::f64::consts::PI;
 use serde::{Deserialize, Serialize};
 
 use super::linear::{add_source, Port};
-use super::radiated::{C_0, F_MAX, F_MIN, MAX_LENGTH, MIN_LENGTH};
+use super::radiated::{C_0, F_MAX, F_MIN, MAX_HEIGHT, MAX_LENGTH, MIN_LENGTH};
 use super::receiver::{tuned_frequencies, FILTER_REACH};
 use super::run::{
     closed, device_ports, is_constant, quiet_instant, real_edges_run, steady_start, with_stray,
@@ -56,12 +56,13 @@ use crate::{Error, Result};
 /// 10 dB below the common-mode current that brings a cable to the common limits.
 pub const REPEAT_CURRENT: f64 = 0.0;
 
-/// Sections of the cable per wavelength at [`F_MAX`] in the AC analysis (count): the largest current is
-/// at most half a section away from a calculated one, cos(π/16), 0.17 dB.
+/// Sections of the cable per wavelength at [`F_MAX`] (count). In the AC analysis the largest current is at
+/// most half a section away from a calculated one, cos(π/16), 0.17 dB. In the time domain a section
+/// delays the wave of this frequency by 0.7 % too much.
 const SECTIONS_PER_WAVELENGTH: f64 = 16.0;
 
-/// Most sections of the cable in the time domain (count).
-const MOST_SECTIONS: usize = 24;
+/// Longest way in m: the longest cable of [`super::radiated`] with its vertical pieces.
+const MAX_WAY: f64 = MAX_LENGTH + 2.0 * MAX_HEIGHT;
 
 fn bad(m: String) -> Error {
     Error::InvalidParameter(format!("current from the circuit: {m}"))
@@ -70,13 +71,16 @@ fn bad(m: String) -> Error {
 /// Two equal round wires side by side over a conducting plane.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CableGeometry {
-    /// Length in m ([`MIN_LENGTH`] to [`MAX_LENGTH`]).
+    /// Way of the current in m from the artificial network to the converter, with the pieces down to the
+    /// plane ([`super::radiated::Cable::way`]); [`MIN_LENGTH`] to 18 m.
     pub length: f64,
-    /// Height of the wires above the plane in m (finite, at least twice the spacing).
+    /// Height of the wires above the plane in m (finite, at least twice the spacing). Line theory holds for
+    /// heights far below the wavelength, some 0.1 m at 300 MHz. A higher cable loses power by radiation: its
+    /// resonances are damped, and their calculated peaks are too high (at 0.8 m by about 10 to 15 dB).
     pub height: f64,
     /// Radius of a conductor in m (finite, > 0).
     pub radius: f64,
-    /// Distance between the axes of the wires in m (finite, > 2 radii).
+    /// Distance between the axes of the wires in m (finite, at least 3 radii).
     pub spacing: f64,
 }
 
@@ -99,16 +103,16 @@ impl CableGeometry {
 
     /// Checks the ranges documented on the fields ([`Error::InvalidParameter`]).
     pub fn validate(&self) -> Result<()> {
-        if !(MIN_LENGTH..=MAX_LENGTH).contains(&self.length) {
+        if !(MIN_LENGTH..=MAX_WAY).contains(&self.length) {
             return Err(bad(format!(
-                "the cable length must be {MIN_LENGTH} to {MAX_LENGTH} m, got {}",
+                "the way along the cable must be {MIN_LENGTH} to {MAX_WAY} m, got {}",
                 self.length
             )));
         }
         let (r, s, h) = (self.radius, self.spacing, self.height);
-        if !(r > 0.0 && s > 2.0 * r && h >= 2.0 * s && h.is_finite()) {
+        if !(r > 0.0 && s >= 3.0 * r && h >= 2.0 * s && h.is_finite()) {
             return Err(bad(format!(
-                "the cable needs 0 < 2 * radius < spacing <= height / 2, got a radius of {r} m, a \
+                "the cable needs 0 < 3 * radius <= spacing <= height / 2, got a radius of {r} m, a \
                  spacing of {s} m and a height of {h} m"
             )));
         }
@@ -128,7 +132,9 @@ impl CableGeometry {
         0.5 * C_0 * (s + m)
     }
 
-    /// Characteristic impedance in Ω of one wire against the other.
+    /// Characteristic impedance in Ω of one wire against the other. The formula for thin wires gives too much
+    /// for close ones: 160 Ω instead of 151 Ω (120 Ω·arcosh(s/2r)) for those of [`Self::new`], and the
+    /// insulation, which lowers it further, is missing. The common mode hardly depends on it.
     pub fn differential_mode_impedance(&self) -> f64 {
         let [s, m] = self.inductances();
         2.0 * C_0 * (s - m)
@@ -448,7 +454,7 @@ pub fn source_currents(
     let mut linear = with_stray(c, &opts.edges.stray)?;
     let mut with_cable = linear.clone();
     if let Some(x) = cable {
-        let chain = x.insert(&mut with_cable, x.sections().min(MOST_SECTIONS))?;
+        let chain = x.insert(&mut with_cable, x.sections())?;
         x.extend(&mut ideal, &with_cable, &chain)?;
     }
     let last = start + opts.settle_periods as f64 * period;
@@ -649,6 +655,23 @@ mod tests {
         let dm = 120.0 * (g.spacing / g.radius).ln();
         assert!((g.common_mode_impedance() / cm - 1.0).abs() < 1.5e-3);
         assert!((g.differential_mode_impedance() / dm - 1.0).abs() < 1.5e-3);
+    }
+
+    /// The chain of the time domain has no factors: near its cut-off c/(πΔ) it is another cable. Its electrical
+    /// length 2·asin(βΔ/2) per section stays within 1 % of an ideal line, however long the cable is.
+    #[test]
+    fn long_cables_get_more_sections() {
+        for length in [0.1, 1.5, 10.0, MAX_WAY] {
+            let cable = SupplyCable {
+                sources: ["W1".into(), "W2".into()],
+                reference: NodeId::GROUND,
+                geometry: CableGeometry::new(length, 0.05),
+            };
+            cable.geometry.validate().unwrap();
+            let x = 2.0 * PI * F_MAX / C_0 * length / cable.sections() as f64;
+            assert!(2.0 * (0.5 * x).asin() / x < 1.01, "{length} m: {x} rad");
+        }
+        assert!(CableGeometry::new(MAX_WAY + 0.1, 0.05).validate().is_err());
     }
 
     /// A line with one end at the plane, driven at the other: I(d) = V·cos(βd)/(jZ·sin(βl)) at the
