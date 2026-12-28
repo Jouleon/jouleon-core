@@ -209,7 +209,7 @@ fn spectrum_of(t: &[f64], y: &[f64], w: &Window, orders: usize) -> Result<Signal
     let rms = mean_product(t, y, y).max(0.0).sqrt();
     let distortion = harmonics[1..].iter().map(|y| y * y).sum::<f64>().sqrt();
     // Below the rounding of the sums there is no fundamental.
-    let part = |of: f64| (of > 1e-12 * rms && rms > 0.0).then(|| distortion / of);
+    let part = |of: f64| (of > 1e-12 * rms && rms > 0.0).then_some(distortion / of);
     let out = SignalSpectrum {
         f_1: w.f_1,
         periods: w.periods,
@@ -298,7 +298,7 @@ pub fn power_figures(
         q_1: phi_1.map_or(0.0, |phi| v_1 * i_1 * phi.sin()),
         phi_1,
         cos_phi_1: phi_1.map(f64::cos),
-        power_factor: (s > 0.0).then(|| p / s),
+        power_factor: (s > 0.0).then_some(p / s),
         thd_v: sv.thd_f,
         thd_i: si.thd_f,
     })
@@ -325,7 +325,7 @@ pub fn total_power(phases: &[PowerFigures]) -> TotalPower {
         p,
         s,
         q_1: sum(|x| x.q_1),
-        power_factor: (s > 0.0).then(|| p / s),
+        power_factor: (s > 0.0).then_some(p / s),
     }
 }
 
