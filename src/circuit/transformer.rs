@@ -75,7 +75,7 @@ pub const MAX_WINDINGS: usize = 4;
 
 /// Conductance (S) of the reference of an isolated winding circuit to ground; it carries no
 /// current (module docs), so its value only affects the conditioning.
-const G_REF: f64 = 1.0;
+pub(crate) const G_REF: f64 = 1.0;
 
 /// One winding for [`Circuit::transformer`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

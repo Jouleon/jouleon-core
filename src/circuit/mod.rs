@@ -44,6 +44,9 @@
 //!   inductance, leakage and resistance per winding, stamped through its inductance matrix;
 //!   [`transformer_losses`] gives the copper and core losses from switching waveforms.
 //!
+//! - [`Circuit::ac_analysis`] (module [`ac`]): sinusoidal steady state of a linear circuit over
+//!   the frequency.
+//!
 //! - Controlled elements for amplifiers and signal chains: [`ElementKind::Vcvs`],
 //!   [`ElementKind::Vccs`] and the ideal operational amplifier [`ElementKind::OpAmp`]
 //!   (nullor); [`Circuit::op_amp_single_pole`] builds an amplifier with finite gain and one
@@ -66,14 +69,17 @@
 //! to its second terminal `b`. A voltage source that delivers power therefore
 //! has a negative branch current (SPICE convention).
 
+pub mod ac;
 mod analysis;
 pub mod control;
 pub mod control_design;
 pub mod coupled;
+mod cutset;
 pub mod detailed;
 pub mod electro_thermal;
 pub mod losses;
 pub(crate) mod lu;
+pub(crate) mod monodromy;
 #[cfg(test)]
 mod roundoff_tests;
 mod shooting;
@@ -92,6 +98,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
+pub use ac::{log_frequencies, AcResult, AcSource, Complex};
 pub use analysis::{
     InitialCondition, IntegrationMethod, OperatingPoint, TransientOptions, TransientResult,
 };
@@ -107,7 +114,7 @@ pub use coupled::{
 };
 pub use shooting::{
     periodic_steady_state, periodic_steady_state_observed, PeriodicMode, PeriodicOptions,
-    PeriodicSolution, MAX_LINE_SEARCH,
+    PeriodicSolution, MAX_FD_STATES, MAX_LINE_SEARCH,
 };
 pub use step_response::{step_response, StepFigures, StepWindow};
 pub use switching::{

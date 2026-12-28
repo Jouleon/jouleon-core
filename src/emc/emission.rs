@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{harmonics, F_0_MIN, F_MAX, F_MIN};
+use crate::circuit::ac::Complex;
 use crate::{Error, Result};
 
 /// Relative distance in frequency within which a spectral line lies on a corner of a limit.
@@ -70,11 +71,6 @@ impl Disturbance {
     /// [`Error::InvalidParameter`] for `f_max` out of range or a period without a line up to it;
     /// those of [`harmonics`].
     pub fn from_voltages(t: &[f64], v_1: &[f64], v_2: &[f64], f_max: f64) -> Result<Self> {
-        if !(F_MIN..=F_MAX).contains(&f_max) {
-            return Err(Error::InvalidParameter(format!(
-                "f_max must be {F_MIN} to {F_MAX} Hz, got {f_max}"
-            )));
-        }
         let period = match (t.first(), t.last()) {
             (Some(a), Some(b)) if b > a => b - a,
             _ => {
@@ -83,6 +79,25 @@ impl Disturbance {
                 ))
             }
         };
+        let n = Self::lines(period, f_max)?.1;
+        let phasors = |v: &[f64]| -> Result<Vec<Complex>> {
+            let h = harmonics(t, v, n)?;
+            let of = |(rms, phase): (&f64, &f64)| {
+                let (s, c) = phase.sin_cos();
+                Complex::new(c, s) * (std::f64::consts::SQRT_2 * rms)
+            };
+            Ok(h.rms.iter().zip(&h.phase).map(of).collect())
+        };
+        Self::from_phasors(period, f_max, &phasors(v_1)?, &phasors(v_2)?)
+    }
+
+    /// First and last harmonic (count) from [`F_MIN`] to `f_max` (Hz) for `period` in s.
+    pub(super) fn lines(period: f64, f_max: f64) -> Result<(usize, usize)> {
+        if !(F_MIN..=F_MAX).contains(&f_max) {
+            return Err(Error::InvalidParameter(format!(
+                "f_max must be {F_MIN} to {F_MAX} Hz, got {f_max}"
+            )));
+        }
         check_fundamental(1.0 / period)?;
         // Half a line of tolerance at both ends: 150 kHz is a multiple of many switching
         // frequencies and must not depend on rounding.
@@ -95,9 +110,20 @@ impl Disturbance {
                 1.0 / period
             )));
         }
-        let (h_1, h_2) = (harmonics(t, v_1, n)?, harmonics(t, v_2, n)?);
+        Ok((first, n))
+    }
+
+    /// [`Self::from_voltages`] for the phasors (peak, in V) of the harmonics 1, 2, … of both voltages.
+    pub(super) fn from_phasors(
+        period: f64,
+        f_max: f64,
+        v_1: &[Complex],
+        v_2: &[Complex],
+    ) -> Result<Self> {
+        let (first, n) = Self::lines(period, f_max)?;
+        let f_0 = 1.0 / period;
         let mut out = Self {
-            f_0: h_1.f_0,
+            f_0,
             f: Vec::with_capacity(n + 1 - first),
             line_1: Vec::new(),
             line_2: Vec::new(),
@@ -105,16 +131,13 @@ impl Disturbance {
             differential: Vec::new(),
         };
         for k in first..=n {
-            let phasor = |h: &super::Harmonics| {
-                let (s, c) = h.phase[k - 1].sin_cos();
-                (h.rms[k - 1] * c, h.rms[k - 1] * s)
-            };
-            let ((r1, i1), (r2, i2)) = (phasor(&h_1), phasor(&h_2));
-            out.f.push(h_1.frequency(k));
-            out.line_1.push(dbuv(r1.hypot(i1)));
-            out.line_2.push(dbuv(r2.hypot(i2)));
-            out.common.push(dbuv((r1 + r2).hypot(i1 + i2) / 2.0));
-            out.differential.push(dbuv((r1 - r2).hypot(i1 - i2) / 2.0));
+            let (a, b) = (v_1[k - 1], v_2[k - 1]);
+            let level = |z: Complex| dbuv(z.abs() / std::f64::consts::SQRT_2);
+            out.f.push(k as f64 * f_0);
+            out.line_1.push(level(a));
+            out.line_2.push(level(b));
+            out.common.push(level((a + b) * 0.5));
+            out.differential.push(level((a - b) * 0.5));
         }
         Ok(out)
     }

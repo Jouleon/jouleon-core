@@ -52,10 +52,7 @@
 //! The off state keeps a finite r_off, so that no node floats and the consistent solve stays
 //! regular; its leakage V/r_off is part of the result. An ideal switch or on-diode in a loop
 //! with only voltage sources or capacitors is a short and gives [`Error::SingularMatrix`]; so
-//! does a cut set of only inductors, windings and current sources (e.g. the centre tap and
-//! output of a centre-tapped rectifier with an output inductor), whose node potentials the
-//! consistent solve, with the inductors as current sources, cannot fix (the converter
-//! templates close it with an RC snubber). For these rules a VCVS and the output of an ideal
+//! does a cut set of current sources alone. For this rule a VCVS and the output of an ideal
 //! amplifier are voltage sources, the two inputs of an ideal amplifier are a short between
 //! them, and a VCCS is a current source. A loop of only capacitors and such voltage branches,
 //! without a switch or diode in it, is not a short and is solved (next paragraph).
@@ -123,6 +120,21 @@
 //!   the window, and the impulse loss is in neither `p_dissipated` nor the residual (over a
 //!   whole pulse period the jumps cancel and the residual is about 0, although C_s·ΔV² was
 //!   lost).
+//!
+//! **Inductor cut sets.** A part of the circuit that only inductors, windings and current sources
+//! connect to the rest (two inductors in series, a common-mode choke in both lines of a circuit
+//! without another path, the centre tap of a rectifier with an output inductor) is the dual case: its
+//! current law Σ s_j·i_j + Σ s_j·I_j(t) = 0 ties the inductor currents to each other, the consistent
+//! solve holds all of them, and nothing fixes the potential of the part. When the consistent matrix
+//! turns out singular, the parts are searched in the graph of the other elements (a switch or diode
+//! connects its nodes in every state; a part that a VCCS leaves is not solved). Then, as for the loops:
+//! - the row of one held current per law is replaced by the time derivative of the law,
+//!   Σ s_j·di_j/dt = −Σ s_j·dI_j/dt with di/dt = v/L, or L⁻¹·(v − R·i) of a transformer; the current
+//!   itself follows from the current law;
+//! - after every accepted step the consistent solution gives the inductor voltages;
+//! - start values that violate a law, and a jump of a current source in it, move flux in zero time:
+//!   the backward-Euler step of the charge redistribution gives the currents after it (the flux
+//!   linkage of every loop through the inductors is conserved, ½·L_s·Δi² is lost).
 //!
 //! Limits:
 //! - The loop search sees the voltage laws of the voltage rows only. A capacitor whose
@@ -298,6 +310,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::control::{ControlLoop, ControlTrace, ControlledResult, Controller, Input, LoopState};
+use super::cutset::{dependent_currents, find_cut_laws, CutLaw};
 use super::lu::Lu;
 use super::sparse::SparseMatrix;
 use super::stamp::{alpha, beta, History, MnaSystem, StepMethod};
@@ -971,6 +984,17 @@ impl Sol {
     }
 }
 
+/// Result of [`Circuit::state_equations`].
+pub(super) struct StateEquations {
+    /// A, row-major.
+    pub a: Vec<f64>,
+    /// b.
+    pub b: Vec<f64>,
+    /// The capacitor loops and inductor cut sets, one row L over x each: L·x is the sum of the sources
+    /// in the law, so that L·A = 0 for constant sources.
+    pub laws: Vec<Vec<f64>>,
+}
+
 /// Precomputed layouts of one circuit.
 struct Engine<'c> {
     c: &'c Circuit,
@@ -1002,11 +1026,11 @@ struct Engine<'c> {
     consistent_cache: RefCell<ConsistentCache>,
     /// Diodes and IGBTs (elements with a forward drop), in element order.
     diodes: Vec<usize>,
-    /// Capacitor loops ([`CapLoop`]), found when a consistent system first turns out
-    /// singular (module docs, "Capacitor loops").
-    cap_loops: OnceCell<Vec<CapLoop>>,
-    /// Largest violation of a capacitor-loop law by the states of the last consistent solve,
-    /// relative to the magnitude of its terms (dimensionless; 0 without loops).
+    /// Capacitor loops and inductor cut sets, found when a consistent system first turns out
+    /// singular (module docs, "Capacitor loops", "Inductor cut sets").
+    laws: OnceCell<Laws>,
+    /// Largest violation of one of these laws by the states of the last consistent solve,
+    /// relative to the magnitude of its terms (dimensionless; 0 without laws).
     loop_residual: Cell<f64>,
     /// Offset (s) added to the time at which the independent sources are evaluated: 0, or
     /// ∓[`Engine::jump_side`] for the left and right limit at a source jump (module docs,
@@ -1030,6 +1054,15 @@ struct CapLoop {
     caps: Vec<(usize, f64, f64)>,
     /// (voltage source element, y_j).
     sources: Vec<(usize, f64)>,
+}
+
+/// The laws that tie the states of a circuit to each other and to its sources.
+struct Laws {
+    loops: Vec<CapLoop>,
+    cuts: Vec<CutLaw>,
+    /// The states in them: the capacitors of the loops, the inductors of the cut sets, and all windings
+    /// of a transformer that has one in a cut set.
+    elements: Vec<usize>,
 }
 
 fn layout(c: &Circuit, with_caps: bool) -> (Vec<Option<usize>>, usize) {
@@ -1094,7 +1127,7 @@ impl<'c> Engine<'c> {
                 })
                 .map(|(j, _)| j)
                 .collect(),
-            cap_loops: OnceCell::new(),
+            laws: OnceCell::new(),
             loop_residual: Cell::new(0.0),
             source_shift: Cell::new(0.0),
             control: RefCell::new(None),
@@ -1194,13 +1227,8 @@ impl Engine<'_> {
         self.mag.stamp_refs(sys);
         // Capacitor loops: the derivative of the loop law replaces the row of one capacitor.
         let mut residual: f64 = 0.0;
-        for l in self
-            .cap_loops
-            .get()
-            .into_iter()
-            .flatten()
-            .filter(|_| !self.dc)
-        {
+        let laws = self.laws.get().filter(|_| !self.dc);
+        for l in laws.iter().flat_map(|l| &l.loops) {
             let (mut rho, mut scale, mut dv) = (0.0, 0.0, 0.0);
             for &(j, y, _) in &l.caps {
                 let term = y * self.state_of[j].map_or(0.0, |k| x[k]);
@@ -1225,16 +1253,54 @@ impl Engine<'_> {
                 .map(|&(j, y, c)| (self.map_c[j].expect("capacitor branch"), y / c));
             sys.replace_voltage_row(br, e.a, e.b, currents, -dv);
         }
+        // Inductor cut sets: the derivative of the cut law replaces the held current of one element.
+        if let Some(laws) = laws {
+            for l in &laws.cuts {
+                let states = l
+                    .terms
+                    .iter()
+                    .map(|&(j, s)| s * self.state_of[j].map_or(0.0, |k| x[k]));
+                let sources = l.sources.iter().map(|&(j, s)| s * self.source(j, ts).0);
+                let (rho, scale) = states
+                    .chain(sources)
+                    .fold((0.0, 0.0), |(r, m): (f64, f64), v| (r + v, m + v.abs()));
+                if scale > 0.0 {
+                    residual = residual.max(rho.abs() / scale);
+                }
+            }
+            for (q, pivot) in dependent_currents(&laws.cuts, |j| !is_relaxed(j)) {
+                let l = &laws.cuts[q];
+                let (mut volts, mut amps) = (Vec::new(), Vec::new());
+                for &(j, s) in l.terms.iter().filter(|t| !is_relaxed(t.0)) {
+                    if let Some(d) = extra[j] {
+                        amps.push((d, s));
+                    } else {
+                        self.add_didt(j, s, &mut volts, &mut amps);
+                    }
+                }
+                let mut rhs = 0.0;
+                for &(j, s) in &l.sources {
+                    rhs -= s * self.source(j, ts).1;
+                }
+                // In the size of the other rows: volts instead of A/s.
+                let largest = volts.iter().map(|v| v.2.abs()).fold(0.0, f64::max);
+                let k = if largest > 0.0 { 1.0 / largest } else { 1.0 };
+                volts.iter_mut().for_each(|v| v.2 *= k);
+                amps.iter_mut().for_each(|a| a.1 *= k);
+                let br = self.map_c[pivot].expect("inductive branch");
+                sys.replace_current_row(br, &volts, &amps, k * rhs);
+            }
+        }
         self.loop_residual.set(residual);
         if !lu.lookup(|(o, r)| o.as_slice() == on && r.as_deref() == relax) {
             let factors = match self.factor(&mut sys.a) {
-                // A capacitor loop that is not known yet: find the loops and solve again.
-                Err(Error::SingularMatrix) if !self.dc && self.cap_loops.get().is_none() => {
-                    let loops = self.find_cap_loops();
-                    if loops.is_empty() {
+                // Laws that are not known yet: find them and solve again.
+                Err(Error::SingularMatrix) if !self.dc && self.laws.get().is_none() => {
+                    let laws = self.find_laws();
+                    if laws.elements.is_empty() {
                         return Err(Error::SingularMatrix);
                     }
-                    let _ = self.cap_loops.set(loops);
+                    let _ = self.laws.set(laws);
                     drop(cache);
                     return self.consistent(t, x, on, relax);
                 }
@@ -1263,16 +1329,76 @@ impl Engine<'_> {
         Ok(sol)
     }
 
-    /// The next jump after `t` (s) of a voltage source that takes part in a capacitor loop
-    /// (infinity if there is none): the capacitor voltages of the loop jump with it.
+    /// Value and time derivative of the independent source `j` at `t` (s); 0 for other elements.
+    fn source(&self, j: usize, t: f64) -> (f64, f64) {
+        match &self.c.elements[j].kind {
+            ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) => {
+                (w.value(t), w.derivative(t))
+            }
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// Adds `s`·di/dt of the inductor or winding `j` as coefficients of element voltages (1/H) and
+    /// branch currents (Ω/H).
+    fn add_didt(
+        &self,
+        j: usize,
+        s: f64,
+        volts: &mut Vec<(NodeId, NodeId, f64)>,
+        amps: &mut Vec<(usize, f64)>,
+    ) {
+        let e = &self.c.elements[j];
+        if let ElementKind::Inductor { l, .. } = e.kind {
+            volts.push((e.a, e.b, s / l));
+        } else if let Some((g, _)) = self.mag.winding_of[j] {
+            for &m in &self.mag.groups[g].elements {
+                // Entry (j, m) of the inverse inductance matrix.
+                let k = self.mag.didt(j, |e| f64::from(u8::from(e == m)));
+                let k = s * k.unwrap_or(0.0);
+                let w = &self.c.elements[m];
+                volts.push((w.a, w.b, k));
+                if let (Some(br), Some((r, _))) = (self.map_c[m], w.winding_r_i0()) {
+                    amps.push((br, -k * r));
+                }
+            }
+        }
+    }
+
+    /// The capacitor loops and inductor cut sets of the circuit.
+    fn find_laws(&self) -> Laws {
+        let loops = self.find_cap_loops();
+        let cuts = find_cut_laws(self.c, &self.mag.refs);
+        let caps = loops.iter().flat_map(|l| &l.caps).map(|c| c.0);
+        let coils =
+            cuts.iter()
+                .flat_map(|l| &l.terms)
+                .flat_map(|&(j, _)| match self.mag.winding_of[j] {
+                    Some((g, _)) => self.mag.groups[g].elements.clone(),
+                    None => vec![j],
+                });
+        let mut elements: Vec<usize> = caps.chain(coils).collect();
+        elements.sort_unstable();
+        elements.dedup();
+        Laws {
+            loops,
+            cuts,
+            elements,
+        }
+    }
+
+    /// The next jump after `t` (s) of a source that takes part in a capacitor loop or an inductor cut
+    /// set (infinity if there is none): the states of the law jump with it.
     fn next_loop_source_jump(&self, t: f64) -> f64 {
-        self.cap_loops
-            .get()
-            .into_iter()
-            .flatten()
-            .flat_map(|l| &l.sources)
+        let laws = self.laws.get();
+        let loops = laws.iter().flat_map(|l| &l.loops).flat_map(|l| &l.sources);
+        let cuts = laws.iter().flat_map(|l| &l.cuts).flat_map(|l| &l.sources);
+        loops
+            .chain(cuts)
             .filter_map(|&(j, _)| match &self.c.elements[j].kind {
-                ElementKind::VoltageSource(w) => Some(w.next_jump(t)),
+                ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) => {
+                    Some(w.next_jump(t))
+                }
                 _ => None,
             })
             .fold(f64::INFINITY, f64::min)
@@ -1293,7 +1419,7 @@ impl Engine<'_> {
     /// lengths h and h/2, are extrapolated to h = 0 (2·x(h/2) − x(h), Richardson), which
     /// leaves about (h/τ)²/2 for h ≪ τ. For h of the order of τ or above the result is off by
     /// up to the whole jump; that error decays within τ.
-    /// Inductor and winding currents stay.
+    /// The same step moves the flux of an inductor cut set (inductances L/h). Other currents stay.
     fn redistribute(&self, t: f64, x: &[f64], on: &[bool], h_max: f64) -> Result<Vec<f64>> {
         let hist: Vec<History> = x
             .iter()
@@ -1323,7 +1449,9 @@ impl Engine<'_> {
         let (full, half) = (after(h)?, after(0.5 * h)?);
         let mut x = x.to_vec();
         for (j, s) in self.state_of.iter().enumerate() {
-            if let (ElementKind::Capacitor { .. }, Some(k)) = (&self.c.elements[j].kind, s) {
+            let is_cap = matches!(self.c.elements[j].kind, ElementKind::Capacitor { .. });
+            let in_cut = self.laws.get().is_some_and(|l| l.elements.contains(&j));
+            if let Some(k) = s.as_ref().filter(|_| is_cap || in_cut) {
                 x[*k] = 2.0 * half[*k] - full[*k];
             }
         }
@@ -2056,6 +2184,48 @@ impl Circuit {
         Ok(x)
     }
 
+    /// The equations dx/dt = A·x + b (x per [`SwitchingResult::state_elements`]) while the switched
+    /// elements are in the states `on` (one entry per element), with the sources at t = 0.
+    ///
+    /// Errors: those of a consistent solution of this switch state.
+    pub(super) fn state_equations(&self, on: &[bool], abs_tol: f64) -> Result<StateEquations> {
+        let (eng, states) = Engine::new(self, abs_tol, false);
+        let n = states.len();
+        let rates = |x: &[f64]| -> Result<Vec<f64>> {
+            let sol = eng.consistent(0.0, x, on, None)?;
+            Ok(states.iter().map(|&j| eng.derivative(&sol, j)).collect())
+        };
+        let mut x = vec![0.0; n];
+        let b = rates(&x)?;
+        let mut a = vec![0.0; n * n];
+        for k in 0..n {
+            x[k] = 1.0;
+            for (i, (r, b)) in rates(&x)?.iter().zip(&b).enumerate() {
+                a[i * n + k] = r - b;
+            }
+            x[k] = 0.0;
+        }
+        let mut laws = Vec::new();
+        let mut add = |terms: &mut dyn Iterator<Item = (usize, f64)>| {
+            let mut row = vec![0.0; n];
+            for (j, y) in terms {
+                if let Some(k) = eng.state_of[j] {
+                    row[k] = y;
+                }
+            }
+            laws.push(row);
+        };
+        if let Some(l) = eng.laws.get() {
+            for l in &l.loops {
+                add(&mut l.caps.iter().map(|&(j, y, _)| (j, y)));
+            }
+            for (q, _) in dependent_currents(&l.cuts, |_| true) {
+                add(&mut l.cuts[q].terms.iter().copied());
+            }
+        }
+        Ok(StateEquations { a, b, laws })
+    }
+
     /// [`Circuit::switching_transient`] with a progress observer: `observer` is called after
     /// every accepted step with its [`Progress`] (here `period` = `shooting_iteration` = 0 and
     /// `t_simulated` = t − `opts.t_start`). Returning [`Control::Stop`] ends the run with
@@ -2484,14 +2654,15 @@ impl Circuit {
             // Capacitor loops (module docs): the current of a loop capacitor is not a function
             // of the states, and the companion model of the step only gives it to first order
             // (SDIRK stage) or with the alternation of the trapezoidal rule. The consistent
-            // solution at the step end has it from the derivative of the loop law.
-            let (new, y1) = match eng.cap_loops.get() {
-                Some(loops) if !stiff.iter().any(|&s| s) => {
+            // solution at the step end has it from the derivative of the loop law. The same holds for
+            // the voltages of the inductors of a cut set.
+            let (new, y1) = match eng.laws.get() {
+                Some(laws) if !stiff.iter().any(|&s| s) => {
                     let sol = eng.consistent(t1, &x1, &on, None)?;
                     let mut y1 = y1;
-                    for &(j, _, _) in loops.iter().flat_map(|l| &l.caps) {
+                    for &j in &laws.elements {
                         if let Some(k) = eng.state_of[j] {
-                            y1[k] = sol.i[j];
+                            y1[k] = eng.y_of(&sol, j);
                         }
                     }
                     (sol, y1)

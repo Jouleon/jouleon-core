@@ -4,6 +4,47 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.9.0] - 2026-12-28
+
+### Added
+
+- `Circuit::ac_analysis`: sinusoidal steady state of a linear circuit over the frequency, with
+  transformers and controlled sources (jouleon/jouleon#442).
+- EMC filters (module `emc`): `insertion_loss` for the common and the differential mode,
+  `output_impedance` with resonances and the margin to the negative input resistance of the
+  converter (jouleon/jouleon#442); `required_attenuation`, `design_filter`, `y_capacitance_limit`
+  and `damping_branch` give start values for the parts (jouleon/jouleon#444).
+- `CommonModeChoke`: common-mode choke with a complex permeability over the frequency, as an
+  impedance and as a network of R, L and C in a circuit; flux density and losses
+  (jouleon/jouleon#443, jouleon/jouleon#445).
+- Real switching edges for transformers and IGBTs (jouleon/jouleon#447): the detailed transient
+  takes transformers, `IgbtModel` describes an IGBT with tail current and antiparallel diode
+  (`DetailedCircuit::igbt`, `DetailWindow::circuit_with`). The disturbance voltage of a full bridge
+  with a transformer and of a half bridge with IGBTs agrees with ngspice within 0.15 dB.
+- `emc::conducted_emission_with`: IGBTs with real edges, and the currents of elements and the
+  losses of the devices over the evaluated period.
+
+### Fixed
+
+- Two inductors in series, a common-mode choke in both lines of a circuit without another path to the
+  reference, a winding in series with an output inductor and a current source in series with an
+  inductor no longer end with `SingularMatrix`: the switching transient solves cut sets of inductors
+  like it solves loops of capacitors.
+
+- The periodic steady state from the state matrices keeps the charge of nodes that only capacitors
+  connect and the flux of inductors in parallel, instead of an arbitrary value.
+
+### Changed
+
+- `emc::conducted_emission` with a line filter: the spectrum comes from the waveforms of the switches
+  and an AC analysis of the rest of the circuit, so that the oscillations of the filter need no
+  settling periods. A half bridge behind a filter agrees with ngspice within 0.2 dB after two
+  settling periods (the integration alone needs about 40). Without a filter the levels still
+  agree with it within 0.15 dB.
+- Shooting with more than `circuit::MAX_FD_STATES` states takes the monodromy matrix from the state
+  matrices instead of one period integration per state. The steady state is the same within the
+  tolerance.
+
 ## [3.8.0] - 2026-12-27
 
 ### Added

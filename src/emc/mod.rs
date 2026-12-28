@@ -6,6 +6,10 @@
 //! - [`Disturbance`]: disturbance voltage of both lines in dBµV, with its common-mode and
 //!   differential-mode parts.
 //! - [`LimitLine`]: a limit over frequency and the margin of a spectrum to it.
+//! - [`CommonModeChoke`]: impedance, flux density and losses of a common-mode choke with a
+//!   frequency-dependent permeability.
+//! - [`insertion_loss`], [`output_impedance`]: the filter as a linear network.
+//! - [`design_filter`]: start values of a filter from the missing attenuation.
 //! - [`conducted_emission`]: the calculation for a [`crate::circuit::Circuit`], with ideal or
 //!   with real switching edges.
 //!
@@ -23,15 +27,32 @@
 //! through fields, the inductance of the wiring and the parasitics of the parts. Above some
 //! 10 MHz these decide. The result is an aid for the design and no proof that a standard is met.
 
+mod choke;
+mod design;
 mod emission;
+mod filter;
+mod linear;
 mod network;
 mod run;
 mod spectrum;
 
+pub use choke::{
+    check_permeability, permeability_at, ChokeLosses, ChokeNetwork, CommonModeChoke,
+    PermeabilityPoint, PERMEABILITY_F,
+};
+pub use design::{
+    corner_frequency, damping_branch, design_filter, required_attenuation, y_capacitance_limit,
+    AttenuationPoint, DampingBranch, FilterTargets, FilterValues,
+};
 pub use emission::{dbuv, Disturbance, LimitLine, LimitPoint, Margin, Trace, LEVEL_FLOOR};
+pub use filter::{
+    insertion_loss, output_impedance, FilterPorts, FilterTerminations, InsertionLoss,
+    OutputImpedance, Resonance, SeriesImpedance,
+};
 pub use network::{ArtificialNetwork, NetworkPort};
 pub use run::{
-    conducted_emission, EdgeModel, EmissionOptions, EmissionRun, MeasuringPorts, RealEdges,
+    conducted_emission, conducted_emission_with, DeviceLoss, EdgeModel, ElementCurrent,
+    EmissionDetail, EmissionExtras, EmissionOptions, EmissionRun, MeasuringPorts, RealEdges,
     StrayInductance, POINTS_PER_CYCLE, REPEAT_LEVEL,
 };
 pub use spectrum::{harmonics, Harmonics};
