@@ -94,7 +94,7 @@ fn window(t: &[f64], ys: &[&[f64]], range: [f64; 2], f_1: Option<f64>) -> Result
     if t.len() < 2 || ys.iter().any(|y| y.len() != t.len()) {
         return bad("needs at least 2 points and one value per point".into());
     }
-    if t.windows(2).any(|w| !(w[1] >= w[0])) {
+    if t.iter().any(|t| !t.is_finite()) || t.windows(2).any(|w| w[1] < w[0]) {
         return bad("the times must be finite and must not decrease".into());
     }
     let from = range[0].max(t[0]);

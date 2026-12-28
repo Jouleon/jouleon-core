@@ -602,10 +602,10 @@ mod tests {
         let h = c.ac_transfer(&f, &[0, 4], &out).unwrap();
         for (s, name) in ["V", "I"].iter().enumerate() {
             let x = c.ac_analysis(&[unit(name)], &f).unwrap();
-            for k in 0..f.len() {
+            for (k, h) in h.iter().enumerate() {
                 for (o, [p, m]) in out.iter().enumerate() {
                     let want = x.voltage(*p, k) - x.voltage(*m, k);
-                    assert!((h[k][s][o] - want).abs() < 1e-12 * (1.0 + want.abs()));
+                    assert!((h[s][o] - want).abs() < 1e-12 * (1.0 + want.abs()));
                 }
             }
         }

@@ -380,7 +380,7 @@ fn real_edges_over_many_cycles_give_the_line_spectrum() {
     let (c, ports, real) = half_bridge(false);
     let mut extras = EmissionExtras::default();
     extras.currents = vec!["Iload".into()];
-    let mut run = |cycles: f64| {
+    let run = |cycles: f64| {
         let mut o = EmissionOptions::new(cycles * 10e-6);
         o.edges = EdgeModel::Real(Box::new(real.clone()));
         o.f_max = 10e6;

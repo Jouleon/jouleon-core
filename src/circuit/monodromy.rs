@@ -486,7 +486,7 @@ pub(crate) fn run_in_parts(
 ) -> Result<Vec<f64>> {
     let mut x = x0.map(<[f64]>::to_vec);
     for b in bounds.windows(2) {
-        let mut o = opts.clone();
+        let mut o = *opts;
         (o.t_start, o.t_stop) = (b[0], b[1]);
         let run = c.switching_transient_observed(&o, x.as_deref(), observer)?;
         x = Some(run.final_state.clone());
@@ -513,6 +513,7 @@ fn start_state(c: &Circuit, run: &SwitchingResult) -> Vec<f64> {
 /// integration, whose tolerance then limits the result. `seen` gets every part of every round.
 ///
 /// Errors: as [`periodic_start`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn long_periodic_start(
     c: &Circuit,
     opts: &SwitchingOptions,

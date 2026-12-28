@@ -394,17 +394,14 @@ pub(super) fn long_emission(
     };
     let parts = bounds(period, cycle);
     let mut start = |c: &Circuit, rel_tol: f64, observer: &mut dyn FnMut(Progress) -> Control| {
-        let o = SwitchingOptions {
-            rel_tol,
-            ..o.clone()
-        };
+        let o = SwitchingOptions { rel_tol, ..o };
         let (n, tol, rounds) = (MAX_SEGMENTS, START_TOL, START_ROUNDS);
         long_periodic_start(c, &o, &parts, n, tol, rounds, observer, &mut look)
     };
     let x0 = match start_attempts(c, [o.rel_tol, opts.steady.rel_tol], &mut start, observer)? {
         Some(x) => x,
         None => {
-            let mut steady = opts.steady.clone();
+            let mut steady = opts.steady;
             steady.h_max = h_max;
             let s = periodic_steady_state_observed(c, period, None, &steady, observer)?;
             look(&s.waveforms);
