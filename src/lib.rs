@@ -26,7 +26,9 @@
 //!   plate and multilayer capacitors, DC-bias derating, ESR, conductor parasitics, resonant
 //!   tanks), either given or computed ([`passives::InductanceInput`]).
 //! - [`emc`]: conducted emission from 150 kHz to 30 MHz: harmonics of a signal, artificial
-//!   networks (LISN), disturbance voltage in dBµV, limit lines.
+//!   networks (LISN), disturbance voltage in dBµV, measuring receiver, limit lines.
+//! - [`power`]: harmonics and distortion (THD) of a signal, active, reactive and apparent power,
+//!   power factor.
 //! - [`coupling`]: electro-thermal fixed-point iteration (losses ↔ junction temperature),
 //!   for one device or several devices in one thermal network.
 //!
@@ -41,6 +43,7 @@ pub mod mission;
 pub mod network;
 pub mod optimize;
 pub mod passives;
+pub mod power;
 pub mod thermal;
 pub mod topology;
 

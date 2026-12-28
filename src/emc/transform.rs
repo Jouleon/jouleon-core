@@ -85,7 +85,7 @@ impl Fft {
 }
 
 /// Grid and kernel for the harmonics 1 to `n` of a period.
-pub(super) struct TrainPlan {
+pub(crate) struct TrainPlan {
     /// Period in s.
     period: f64,
     /// Number of harmonics (count).
@@ -220,7 +220,7 @@ struct Train {
 }
 
 /// Corners of a piecewise-linear signal over the period, taken point by point.
-pub(super) struct Corners {
+pub(crate) struct Corners {
     kinks: Train,
     jumps: Option<Train>,
     last: Option<(f64, f64)>,

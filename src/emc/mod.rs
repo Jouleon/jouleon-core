@@ -67,6 +67,7 @@ pub use run::{
     StrayInductance, POINTS_PER_CYCLE, REPEAT_LEVEL,
 };
 pub use spectrum::{harmonics, Harmonics};
+pub(crate) use transform::{Corners, TrainPlan};
 
 /// Lower end of the frequency range in Hz (band B of CISPR 16-1-1).
 pub const F_MIN: f64 = 150e3;
