@@ -450,3 +450,12 @@ fn bad_input_is_an_error() {
     assert!(t.field(&f, &[1.0, f64::NAN]).is_err());
     assert!(t.field(&[2.0, 1.0], &[1.0, 1.0]).is_err());
 }
+
+/// 0 dBµA = 1 µA, 20 dBµA = 10 µA, 60 dBµA = 1 mA.
+#[test]
+fn levels_of_a_current() {
+    for (level, i) in [(0.0, 1e-6), (20.0, 1e-5), (60.0, 1e-3), (-20.0, 1e-7)] {
+        assert!((from_dbua(level) / i - 1.0).abs() < 1e-12);
+        assert!((dbua(i) - level).abs() < 1e-9);
+    }
+}

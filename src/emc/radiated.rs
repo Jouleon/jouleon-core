@@ -803,3 +803,8 @@ fn transfer(f: &[f64], cases: impl Fn(f64) -> Vec<f64>) -> Result<Transfer> {
 pub fn dbua(i: f64) -> f64 {
     dbuv(i)
 }
+
+/// RMS current in A of the level `level` in dBµA: the inverse of [`dbua`].
+pub fn from_dbua(level: f64) -> f64 {
+    1e-6 * 10f64.powf(level / 20.0)
+}
