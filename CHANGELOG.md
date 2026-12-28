@@ -4,6 +4,24 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.13.0] - 2026-12-28
+
+### Added
+
+- Junction temperature over time of a switched circuit (`circuit::thermal_run`): conduction losses and
+  switching energies heat the transient thermal network during the run, the device parameters follow T_j
+  at a stated interval, and `periodic_junction_temperature` gives the ripple of a periodic steady state
+  (jouleon/jouleon#421).
+- Losses of a circuit over the operating points of a load profile (`circuit::operating_points`,
+  jouleon/jouleon#421).
+- Fixed temperatures and constant heat sources in `ThermalNetwork`; energies at one instant, periodic
+  state and settable node temperatures in `ThermalTransient` (jouleon/jouleon#421, #422).
+- Saturable inductor (`ElementKind::SaturableInductor`) and voltage-dependent capacitor
+  (`ElementKind::NonlinearCapacitor`) with a table of flux or charge (`circuit::ReactiveCurve`: from
+  L(i), a magnetic path with gap, or a DC-bias derating) in the transient and the periodic steady state;
+  core loss with the flux density of the characteristic; `Circuit::linearized` for small-signal and EMC
+  calculations (jouleon/jouleon#423, #424).
+
 ## [3.12.0] - 2026-12-28
 
 ### Added

@@ -84,6 +84,7 @@ pub mod electro_thermal;
 pub mod losses;
 pub(crate) mod lu;
 pub(crate) mod monodromy;
+pub mod operating_points;
 pub mod reactive;
 #[cfg(test)]
 mod roundoff_tests;
@@ -94,6 +95,7 @@ mod stamp;
 pub mod step_response;
 mod switching;
 pub mod templates;
+pub mod thermal_run;
 pub mod transformer;
 pub mod waveform;
 

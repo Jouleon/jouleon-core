@@ -1074,6 +1074,19 @@ struct Engine<'c> {
     /// Segments of `curves` to take instead of those at the state (one per entry of `curves`; for
     /// the state equations of a segment).
     fixed_segments: Option<Vec<usize>>,
+    /// On-state parameters (r_on in Ω, v_f0 or v_ce0 in V) that replace those of the elements: set
+    /// during a run with junction temperatures ([`OnStateUpdate`]), else `None` for every element.
+    on_state: RefCell<Vec<Option<(f64, f64)>>>,
+}
+
+/// On-state parameters that change during a run ([`super::thermal_run`]).
+pub(super) struct OnStateUpdate<'a> {
+    /// The parameters may change at the multiples of this time (s, > 0).
+    pub interval: f64,
+    /// Called with the recorded waveforms up to such a time, the point right before the events of that
+    /// instant included; returns the new parameters (element, r_on in Ω, v_f0 or v_ce0 in V).
+    #[allow(clippy::type_complexity)]
+    pub update: &'a mut dyn FnMut(&SwitchingResult) -> Result<Vec<(usize, f64, f64)>>,
 }
 
 /// A non-linear reactive element of a circuit.
@@ -1188,6 +1201,7 @@ impl<'c> Engine<'c> {
             control: RefCell::new(None),
             curves,
             fixed_segments: None,
+            on_state: RefCell::new(vec![None; c.elements.len()]),
         };
         (eng, state_elements)
     }
@@ -1274,7 +1288,7 @@ impl Engine<'_> {
                 sys.resistive_branch(br, e.a, e.b, r);
             } else {
                 let s = self.state_of[j].map_or(0.0, |k| x[k]);
-                e.stamp_consistent(sys, self.map_c[j], ts, s, on[j]);
+                e.stamp_consistent(sys, self.map_c[j], ts, s, on[j], self.on_state.borrow()[j]);
             }
         }
         for g in &self.mag.groups {
@@ -1823,11 +1837,29 @@ impl Engine<'_> {
     /// Forward drop (V) of a sign-switched element: `v_f0` of a diode, `v_ce0` of an IGBT;
     /// `None` for other kinds.
     fn forward_drop(&self, j: usize) -> Option<f64> {
-        match self.c.elements[j].kind {
-            ElementKind::Diode { v_f0, .. } => Some(v_f0),
-            ElementKind::Igbt { v_ce0, .. } => Some(v_ce0),
-            _ => None,
+        let v = match self.c.elements[j].kind {
+            ElementKind::Diode { v_f0, .. } => v_f0,
+            ElementKind::Igbt { v_ce0, .. } => v_ce0,
+            _ => return None,
+        };
+        Some(self.on_state.borrow()[j].map_or(v, |(_, v)| v))
+    }
+
+    /// Takes over new on-state parameters (element, r_on in Ω, v_f0 or v_ce0 in V). True if one changed:
+    /// the factors of [`Self::consistent`] are dropped then, those of the steps are the caller's.
+    fn set_on_state(&self, new: &[(usize, f64, f64)]) -> bool {
+        let mut on_state = self.on_state.borrow_mut();
+        let mut changed = false;
+        for &(j, r_on, v) in new {
+            if on_state[j] != Some((r_on, v)) {
+                on_state[j] = Some((r_on, v));
+                changed = true;
+            }
         }
+        if changed {
+            self.consistent_cache.borrow_mut().lu = LuCache::default();
+        }
+        changed
     }
 
     /// State of the gate signal `gate` of element `j` on the step starting at `t` (s): that of
@@ -2344,7 +2376,7 @@ impl Circuit {
         x0: Option<&[f64]>,
         observer: &mut dyn FnMut(Progress) -> Control,
     ) -> Result<SwitchingResult> {
-        self.run_switching(opts, x0, None, observer, MAX_RECORDED_VALUES)
+        self.run_switching(opts, x0, None, None, observer, MAX_RECORDED_VALUES)
             .map(|r| r.0)
     }
 
@@ -2370,6 +2402,7 @@ impl Circuit {
             opts,
             x0,
             Some((control, controller)),
+            None,
             observer,
             MAX_RECORDED_VALUES,
         )?;
@@ -2405,13 +2438,14 @@ impl Circuit {
         Ok(max_points)
     }
 
-    /// The step loop of both runs, which keeps at most `max_values` waveform values; the trace is
-    /// empty without a controller.
-    fn run_switching(
+    /// The step loop of all runs, which keeps at most `max_values` waveform values; the trace is
+    /// empty without a controller. `on_state` changes the on-state parameters during the run.
+    pub(super) fn run_switching(
         &self,
         opts: &SwitchingOptions,
         x0: Option<&[f64]>,
         control: Option<(&ControlLoop, &mut dyn Controller)>,
+        mut on_state: Option<OnStateUpdate<'_>>,
         observer: &mut dyn FnMut(Progress) -> Control,
         max_values: usize,
     ) -> Result<(SwitchingResult, ControlTrace)> {
@@ -2609,11 +2643,15 @@ impl Circuit {
             }
             let gate_bp = eng.next_gate_edge(t);
             let period_bp = next_multiple(t, opts.t_break);
+            let update_bp = on_state
+                .as_ref()
+                .map_or(f64::INFINITY, |u| next_multiple(t, u.interval));
             // A jump of a source in a capacitor loop: the step to it ends on its left limit.
             // Next to another breakpoint it is taken there (`JUMP_SNAP_FRACTION`).
             let other_bp = gate_bp
                 .min(opts.t_stop)
                 .min(period_bp)
+                .min(update_bp)
                 .min(eng.next_sample());
             let jump_at = eng.next_loop_source_jump(t.max(last_jump));
             let jump_bp = if (jump_at - other_bp).abs() <= snap(other_bp) {
@@ -3007,7 +3045,15 @@ impl Circuit {
             // scale |x|), so that each period of a periodic run is the same function of the
             // state at its start, whatever the step history before it (module docs).
             let period_start = t == period_bp;
-            if gate_event || period_start || source_jump || !flips.is_empty() {
+            // New on-state parameters hold from here on: the voltages jump, the states do not.
+            let mut new_on_state = false;
+            if let Some(u) = on_state.as_mut().filter(|_| t == update_bp) {
+                new_on_state = eng.set_on_state(&(u.update)(&res)?);
+                if new_on_state {
+                    lu_cache = StepLuCache::default();
+                }
+            }
+            if gate_event || period_start || source_jump || new_on_state || !flips.is_empty() {
                 let before = sol.clone();
                 let before_on = on.clone();
                 let reset = gate_event || period_start;
@@ -3024,9 +3070,9 @@ impl Circuit {
                     push_events(&mut res, &eng, t, &before, &before_on, &sol, &on, opts);
                     record(&mut res, t, &sol, &on);
                     restart(&sol, &x, &mut hist, &mut seg, &mut d0);
-                } else if source_jump {
-                    // Same switch states, new capacitor voltages: the right limit is a
-                    // second point at this time, and integration restarts from it.
+                } else if source_jump || new_on_state {
+                    // Same switch states, new capacitor voltages or on-state voltages: the right
+                    // limit is a second point at this time, and integration restarts from it.
                     x = x_new;
                     record(&mut res, t, &sol, &on);
                     restart(&sol, &x, &mut hist, &mut seg, &mut d0);
@@ -3184,7 +3230,7 @@ impl Engine<'_> {
             for (j, e) in self.c.elements.iter().enumerate() {
                 e.stamp_transient(sys, self.map[j], ht, method_of(j));
                 if let Some(br) = self.map[j].filter(|_| e.is_switched()) {
-                    e.stamp_switched(sys, br, on[j]);
+                    e.stamp_switched(sys, br, on[j], self.on_state.borrow()[j]);
                 }
             }
             for (c, &s) in self.curves.iter().zip(segments) {
@@ -4053,7 +4099,7 @@ mod tests {
         // Values per point: time, 3 nodes, 5 elements.
         let values = 9 * full.times.len();
         assert!(full.times.len() > 20, "{}", full.times.len());
-        let run = |max| c.run_switching(&o, None, None, &mut |_| Control::Continue, max);
+        let run = |max| c.run_switching(&o, None, None, None, &mut |_| Control::Continue, max);
         assert_eq!(run(values).unwrap().0, full);
         too_many(run(values / 2));
     }

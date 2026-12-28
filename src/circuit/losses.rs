@@ -40,7 +40,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::transformer::Magnetics;
-use super::{Circuit, ElementKind, SwitchingResult};
+use super::{Circuit, ElementKind, SwitchingEvent, SwitchingResult};
 use crate::coupling::{solve_network_coupled, FixedPointOptions};
 use crate::losses::{DiodeParams, IgbtParams, Losses, MosfetParams};
 use crate::thermal::ThermalNetwork;
@@ -171,7 +171,8 @@ type PreparedDevice = (
     Vec<f64>,
 );
 
-struct Prepared {
+/// Loss data of the waveforms of a window, for any junction temperatures ([`prepare`]).
+pub(super) struct Prepared {
     period: f64,
     abs_tol: f64,
     devices: Vec<PreparedDevice>,
@@ -196,7 +197,82 @@ fn element(c: &Circuit, name: &str, diode: bool) -> Result<usize> {
     Ok(j)
 }
 
-fn prepare(
+/// Checks the numbers of the device `d` and returns its elements in `c`: (switch, diode).
+pub(super) fn device_elements(
+    c: &Circuit,
+    d: &DeviceSpec,
+) -> Result<(Option<usize>, Option<usize>)> {
+    if let Some(v) = d.v_commutation {
+        if !(v.is_finite() && v > 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "{}.v_commutation = {v} V must be finite and > 0",
+                d.name
+            )));
+        }
+    }
+    if !(d.c_oss.is_finite() && d.c_oss >= 0.0) {
+        return Err(Error::InvalidParameter(format!(
+            "{}.c_oss = {} F must be finite and >= 0",
+            d.name, d.c_oss
+        )));
+    }
+    let js = d.switch.as_ref().map(|(n, _)| element(c, n, false));
+    let jd = d.diode.as_ref().map(|(n, _)| element(c, n, true));
+    Ok((js.transpose()?, jd.transpose()?))
+}
+
+/// Current (A) and voltage (V; `v_com` if given) of a hard-switched event of a switch, or of a diode
+/// whose blocking voltage is −v_ak; `None` for a soft one (module docs, "Switching").
+pub(super) fn hard_event(
+    e: &SwitchingEvent,
+    diode: bool,
+    abs_tol: f64,
+    v_com: Option<f64>,
+) -> Option<(f64, f64)> {
+    let v = if diode { -e.voltage } else { e.voltage };
+    (e.current > abs_tol && v > abs_tol).then(|| (e.current, v_com.unwrap_or(v)))
+}
+
+impl SwitchModel {
+    /// On-state voltage V₀ (V) and resistance r (Ω) of the switch at `t_j` in °C: v = V₀ + r·i.
+    pub(super) fn on_state(&self, t_j: f64) -> Result<(f64, f64)> {
+        match self {
+            SwitchModel::Mosfet(m) => {
+                m.validate()?;
+                Ok((0.0, m.r_ds_on_checked(t_j)?))
+            }
+            SwitchModel::Igbt(g) => Ok((g.v_ce0(t_j)?, g.r_ce(t_j)?)),
+        }
+    }
+
+    /// Energy (J) of one hard turn-on (`on`) or turn-off at the current `i` in A and the voltage `v` in
+    /// V, at `t_j` in °C.
+    pub(super) fn switching_energy(&self, on: bool, i: f64, v: f64, t_j: f64) -> Result<f64> {
+        match self {
+            SwitchModel::Mosfet(m) => {
+                let e_ref = if on { m.e_on_ref } else { m.e_off_ref };
+                Ok(e_ref * (i / m.i_ref) * (v / m.v_ref))
+            }
+            SwitchModel::Igbt(g) if on => g.e_on(i, v, t_j),
+            SwitchModel::Igbt(g) => g.e_off(i, v, t_j),
+        }
+    }
+
+    /// An IGBT `name` whose smallest on-state current is `i_min` in A must not conduct in reverse:
+    /// V_CE0·∫i would count that current as a negative loss. Its antiparallel diode must be an element
+    /// of its own.
+    pub(super) fn check_forward(&self, name: &str, i_min: f64, abs_tol: f64) -> Result<()> {
+        if matches!(self, SwitchModel::Igbt(_)) && i_min < -abs_tol {
+            return Err(Error::InvalidParameter(format!(
+                "IGBT {name} conducts reverse current {i_min} A; add the antiparallel diode as a \
+                 separate Diode element"
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn prepare(
     c: &Circuit,
     res: &SwitchingResult,
     window: (f64, f64),
@@ -227,59 +303,52 @@ fn prepare(
             i_min,
         }
     };
-    let events = |j: usize, sign_v: f64, v_com: Option<f64>| {
+    let events = |j: usize, diode: bool, v_com: Option<f64>| {
         let mut hard: HardEvents = (Vec::new(), Vec::new());
-        for e in res.events.iter().filter(|e| e.element == j) {
-            let v = sign_v * e.voltage;
-            let tol = res.abs_tol;
-            if e.t >= t_a && e.t < t_b && e.current > tol && v > tol {
-                let v = v_com.unwrap_or(v);
-                if e.on { &mut hard.0 } else { &mut hard.1 }.push((e.current, v));
+        let of_element = res.events.iter().filter(|e| e.element == j);
+        for e in of_element.filter(|e| e.t >= t_a && e.t < t_b) {
+            if let Some(x) = hard_event(e, diode, res.abs_tol, v_com) {
+                if e.on { &mut hard.0 } else { &mut hard.1 }.push(x);
             }
         }
         hard
     };
     let mut out = Vec::new();
     for d in devices {
-        if let Some(v) = d.v_commutation {
-            if !(v.is_finite() && v > 0.0) {
-                return Err(Error::InvalidParameter(format!(
-                    "{}.v_commutation = {v} V must be finite and > 0",
-                    d.name
-                )));
-            }
-        }
-        if !(d.c_oss.is_finite() && d.c_oss >= 0.0) {
-            return Err(Error::InvalidParameter(format!(
-                "{}.c_oss = {} F must be finite and >= 0",
-                d.name, d.c_oss
-            )));
-        }
-        let (sp, se, js) = match &d.switch {
-            Some((n, _)) => {
-                let j = element(c, n, false)?;
-                (part(j), events(j, 1.0, d.v_commutation), Some(j))
-            }
-            None => (Part::default(), HardEvents::default(), None),
+        let (js, jd) = device_elements(c, d)?;
+        let (sp, se) = match js {
+            Some(j) => (part(j), events(j, false, d.v_commutation)),
+            None => (Part::default(), HardEvents::default()),
         };
-        let (dp, de, jd) = match &d.diode {
-            Some((n, _)) => {
-                let j = element(c, n, true)?;
-                // Reverse recovery at turn-off: blocking voltage is −v_ak.
-                (part(j), events(j, -1.0, d.v_commutation).1, Some(j))
-            }
-            None => (Part::default(), Vec::new(), None),
+        let (dp, de) = match jd {
+            Some(j) => (part(j), events(j, true, d.v_commutation).1),
+            None => (Part::default(), Vec::new()),
         };
         let e_oss = match (js, jd) {
             (Some(js), Some(jd)) if d.c_oss > 0.0 => {
-                zvs_oss_energies(c, res, (t_a, t_b), js, jd, d.c_oss, d.v_commutation)
+                let e = zvs_oss_energies(c, res, (t_a, t_b), js, jd, d.c_oss, d.v_commutation);
+                e.into_iter().map(|(_, e)| e).collect()
             }
             _ => Vec::new(),
         };
         out.push((d.clone(), sp, se, dp, de, e_oss));
     }
 
-    // Power balance.
+    Ok(Prepared {
+        period,
+        abs_tol: res.abs_tol,
+        devices: out,
+        power: power_balance(c, res, window)?,
+    })
+}
+
+/// Power balance of the circuit over the window (t_a, t_b) in s of the record `res`.
+pub(super) fn power_balance(
+    c: &Circuit,
+    res: &SwitchingResult,
+    (t_a, t_b): (f64, f64),
+) -> Result<PowerBalance> {
+    let period = t_b - t_a;
     let (mut p_src, mut p_diss, mut e_a, mut e_b) = (0.0, 0.0, 0.0, 0.0);
     for (j, e) in c.elements.iter().enumerate() {
         let v = res.element_voltage(c, j);
@@ -324,25 +393,19 @@ fn prepare(
         e_b += g.energy(&at(t_b));
     }
     let p_stored = (e_b - e_a) / period;
-    let power = PowerBalance {
+    Ok(PowerBalance {
         p_sources: p_src,
         p_dissipated: p_diss,
         p_stored,
         residual: p_src - p_diss - p_stored,
-    };
-    Ok(Prepared {
-        period,
-        abs_tol: res.abs_tol,
-        devices: out,
-        power,
     })
 }
 
-/// C_oss energies (J) of the zero-voltage turn-ons of switch element `js` in the window whose
+/// Times (s) and C_oss energies (J) of the zero-voltage turn-ons of switch element `js` in the window whose
 /// antiparallel diode `jd` conducted before (module docs, "Output capacitance at a ZVS
 /// turn-on"): E = c_oss·V_r², V_r = max(0, V − Q_d/(2·c_oss)), V = `v_com` or the largest
 /// blocking voltage of the diode in the window. Turn-ons with V_r = 0 give no entry.
-fn zvs_oss_energies(
+pub(super) fn zvs_oss_energies(
     c: &Circuit,
     res: &SwitchingResult,
     (t_a, t_b): (f64, f64),
@@ -350,7 +413,7 @@ fn zvs_oss_energies(
     jd: usize,
     c_oss: f64,
     v_com: Option<f64>,
-) -> Vec<f64> {
+) -> Vec<(f64, f64)> {
     let tol = res.abs_tol;
     let i_d = &res.element_currents[jd];
     let on_d = &res.on_states[jd];
@@ -400,14 +463,14 @@ fn zvs_oss_energies(
         };
         let v_r = (v - q_d / (2.0 * c_oss)).max(0.0);
         if v_r > 0.0 {
-            out.push(c_oss * v_r * v_r);
+            out.push((e.t, c_oss * v_r * v_r));
         }
     }
     out
 }
 
 impl Prepared {
-    fn evaluate(&self, t_j: &[f64]) -> Result<CircuitLosses> {
+    pub(super) fn evaluate(&self, t_j: &[f64]) -> Result<CircuitLosses> {
         Ok(self.evaluate_elements(t_j)?.0)
     }
 
@@ -426,38 +489,17 @@ impl Prepared {
         for ((spec, sp, se, dp, de, e_oss), &t) in self.devices.iter().zip(t_j) {
             let mut l = Losses::default();
             if let Some((n, model)) = &spec.switch {
-                let (conduction, switching) = match model {
-                    SwitchModel::Mosfet(m) => {
-                        m.validate()?;
-                        let lin =
-                            |e_ref: f64, (i, v): &(f64, f64)| e_ref * (i / m.i_ref) * (v / m.v_ref);
-                        let e: f64 = se.0.iter().map(|x| lin(m.e_on_ref, x)).sum::<f64>()
-                            + se.1.iter().map(|x| lin(m.e_off_ref, x)).sum::<f64>();
-                        (m.r_ds_on_checked(t)? * sp.i2t / tp, e / tp)
+                model.check_forward(n, sp.i_min, self.abs_tol)?;
+                let (v_0, r) = model.on_state(t)?;
+                let conduction = (v_0 * sp.q + r * sp.i2t) / tp;
+                let mut e = 0.0;
+                for (on, events) in [(true, &se.0), (false, &se.1)] {
+                    for &(i, v) in events {
+                        e += model.switching_energy(on, i, v, t)?;
                     }
-                    SwitchModel::Igbt(g) => {
-                        // V_CE0·∫i would count reverse current as a negative loss; an IGBT
-                        // does not conduct in reverse, its antiparallel diode must be its own
-                        // element.
-                        if sp.i_min < -self.abs_tol {
-                            return Err(Error::InvalidParameter(format!(
-                                "IGBT {n} conducts reverse current {} A; add the antiparallel \
-                                 diode as a separate Diode element",
-                                sp.i_min
-                            )));
-                        }
-                        let mut e = 0.0;
-                        for (i, v) in &se.0 {
-                            e += g.e_on(*i, *v, t)?;
-                        }
-                        for (i, v) in &se.1 {
-                            e += g.e_off(*i, *v, t)?;
-                        }
-                        ((g.v_ce0(t)? * sp.q + g.r_ce(t)? * sp.i2t) / tp, e / tp)
-                    }
-                };
+                }
                 // Capacitive turn-on after an incomplete ZVS transition (C_oss).
-                let switching = switching + e_oss.iter().sum::<f64>() / tp;
+                let switching = (e + e_oss.iter().sum::<f64>()) / tp;
                 l.conduction += conduction;
                 l.switching += switching;
                 elements.push(ElementLosses {

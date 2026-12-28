@@ -1,0 +1,702 @@
+//! Junction temperature over time of a switched circuit (jouleon/jouleon#421).
+//!
+//! [`super::electro_thermal`] finds the temperatures of the steady state from mean losses. This module
+//! follows them in time: the heat of every device drives a [`ThermalTransient`] of the thermal network,
+//! whose heat capacities give the ripple of T_j over a mains or switching period and the heating after a
+//! start.
+//!
+//! # Heat of a device
+//!
+//! Device k with the models of its [`DeviceSpec`] heats its node of the network
+//!
+//! - on every segment between two recorded points with the mean conduction loss of the segment,
+//!   (V₀·∫i dt + r·∫i² dt)/h, exact for a current that is linear in between, and
+//! - at every switching event with its energy E_on, E_off or E_rec (and C_oss·V_r² of an incomplete
+//!   zero-voltage turn-on) at one instant: a switching edge is short against every thermal time constant,
+//!   and a node with the heat capacity C rises by E/C ([`ThermalTransient::add_energy`]).
+//!
+//! These are the terms of [`super::losses`], so the energies of a period add up to the mean losses there.
+//! Between the points the network is solved exactly ([`ThermalScheme::Exponential`]). A device whose
+//! node has no heat capacity cannot take an energy at one instant: it gets the mean loss of the update
+//! interval, and its T_j is a step function.
+//!
+//! # Feedback of T_j
+//!
+//! [`switching_transient_thermal`] takes the on-state parameters (R_DS(on), V_CE0, r_CE, V_F0, r_F) and
+//! the switching energies at the junction temperature at the start of each *update interval* and keeps
+//! them until its end: explicit coupling, first order in the interval. The interval has to be short
+//! against the time in which T_j moves enough to change the losses; one switching period is short enough
+//! for that in practice. The updates are at the multiples of the interval, in the run itself: the states
+//! of the circuit, its controller and its switches go on.
+//!
+//! [`periodic_junction_temperature`] is the cheap way for a circuit in a periodic steady state whose
+//! waveforms are known: the parameters stay at the given junction temperatures (the means) and only the
+//! network is solved, for the state that repeats after the period.
+//!
+//! Reference for the pulse-by-pulse superposition of losses on Z_th: A. Wintrich, U. Nicolai,
+//! W. Tursky, T. Reimann, *Application Manual Power Semiconductors*, 2nd ed., SEMIKRON 2015,
+//! section 5.2.2.
+
+use serde::{Deserialize, Serialize};
+
+use super::electro_thermal::{apply_junction_temperatures, CircuitThermal};
+use super::losses::{
+    device_elements, hard_event, power_balance, zvs_oss_energies, CircuitLosses, DeviceLosses,
+    DeviceSpec, ElementLosses,
+};
+use super::switching::OnStateUpdate;
+use super::{
+    Circuit, Control, ControlLoop, ControlTrace, Controller, Progress, SwitchingOptions,
+    SwitchingResult, MAX_RECORDED_VALUES,
+};
+use crate::losses::Losses;
+use crate::thermal::{ThermalScheme, ThermalTransient};
+use crate::{Error, Result};
+
+/// Temperatures at the start of a [`switching_transient_thermal`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalStart {
+    /// Every node of the network at the ambient temperature.
+    Ambient,
+    /// Every node at this temperature in °C (finite, above −273.15 °C).
+    Uniform(f64),
+    /// Temperature of every node in °C: the steady state
+    /// ([`super::electro_thermal::CircuitElectroThermal::node_temperatures`]) or the end of another run
+    /// ([`ThermalRun::node_temperatures`]).
+    Nodes(Vec<f64>),
+}
+
+/// Options of [`switching_transient_thermal`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThermalRunOptions {
+    /// Time in s (finite, > 0) between two updates of the device parameters with T_j (module docs,
+    /// "Feedback of T_j"); normally one switching period.
+    pub update_interval: f64,
+    /// Temperatures at the start of the run.
+    pub start: ThermalStart,
+    /// The mean losses are those from this time in s to the end of the run (within the run).
+    pub average_from: f64,
+}
+
+/// Junction temperature and loss of one device over time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JunctionTrace {
+    /// Device name from the [`DeviceSpec`].
+    pub device: String,
+    /// Junction temperature in °C at the times of the trace. An event has two points at its time: before
+    /// and after its switching energy.
+    pub t_j: Vec<f64>,
+    /// Loss in W, conduction and switching, at the times of the trace: the mean over the interval
+    /// ([`ThermalTrace::loss_interval`]) in which the segment before the point lies.
+    pub loss: Vec<f64>,
+    /// Lowest junction temperature in °C.
+    pub t_j_min: f64,
+    /// Highest junction temperature in °C.
+    pub t_j_max: f64,
+    /// Mean over time of the junction temperature in °C (trapezoidal rule on the points).
+    pub t_j_mean: f64,
+}
+
+/// Junction temperatures of all devices over time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThermalTrace {
+    /// Times of the points in s, not decreasing.
+    pub times: Vec<f64>,
+    /// Interval in s over which [`JunctionTrace::loss`] is averaged; its bounds are the multiples of it.
+    pub loss_interval: f64,
+    /// One trace per device, in the order of the [`DeviceSpec`]s.
+    pub devices: Vec<JunctionTrace>,
+}
+
+/// Result of [`switching_transient_thermal`].
+#[derive(Debug, Clone)]
+pub struct ThermalRun {
+    /// Waveforms of the circuit.
+    pub waveforms: SwitchingResult,
+    /// Samples of the controller (empty without one).
+    pub control: ControlTrace,
+    /// Junction temperatures and losses at the times of `waveforms`.
+    pub thermal: ThermalTrace,
+    /// Mean losses in W from [`ThermalRunOptions::average_from`] to the end of the run.
+    pub losses: CircuitLosses,
+    /// Split of `losses` per circuit element (switch before diode per device).
+    pub element_losses: Vec<ElementLosses>,
+    /// Temperature of every node of the network at the end of the run in °C.
+    pub node_temperatures: Vec<f64>,
+}
+
+/// Kind of an energy of a device: index into [`Device::energies`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heat {
+    SwitchConduction,
+    Switching,
+    DiodeConduction,
+    Recovery,
+}
+
+/// A device in the run.
+struct Device<'a> {
+    spec: &'a DeviceSpec,
+    /// Element of the switch and of the diode.
+    elements: (Option<usize>, Option<usize>),
+    /// Largest blocking voltage of the diode so far (V), for the charge of a zero-voltage turn-on.
+    v_block: f64,
+    /// Energies (J) in the averaging window, by [`Heat`].
+    energies: [f64; 4],
+}
+
+/// On-state voltage (V) and resistance (Ω) of the elements of a device at its junction temperature.
+#[derive(Debug, Clone, Copy, Default)]
+struct OnState {
+    switch: (f64, f64),
+    diode: (f64, f64),
+}
+
+/// The thermal network over the waveforms of a run.
+struct Integrator<'a> {
+    c: &'a Circuit,
+    devices: Vec<Device<'a>>,
+    model: ThermalTransient,
+    t_ambient: f64,
+    /// Limit of the junction temperatures in °C.
+    t_j_max: f64,
+    /// Start of the averaging window (s).
+    average_from: f64,
+    /// Points done: the index of the last one.
+    point: usize,
+    /// Switching events done (count).
+    events: usize,
+    /// Per device the junction temperature (°C) and the energy (J) since the point before, per point.
+    t_j: Vec<Vec<f64>>,
+    energy: Vec<Vec<f64>>,
+}
+
+/// Energies (J) at one instant (s) of device `.1`.
+type Pulse = (f64, usize, Heat, f64);
+
+impl<'a> Integrator<'a> {
+    fn new(
+        c: &'a Circuit,
+        specs: &'a [DeviceSpec],
+        thermal: &CircuitThermal,
+        average_from: f64,
+    ) -> Result<Self> {
+        if specs.is_empty() || thermal.device_nodes.len() != specs.len() {
+            return Err(Error::InvalidParameter(format!(
+                "a thermal run needs one thermal node per device and at least one device, got {} nodes \
+                 for {} devices",
+                thermal.device_nodes.len(),
+                specs.len()
+            )));
+        }
+        let devices = specs
+            .iter()
+            .map(|spec| {
+                Ok(Device {
+                    spec,
+                    elements: device_elements(c, spec)?,
+                    v_block: 0.0,
+                    energies: [0.0; 4],
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let model = ThermalTransient::network(
+            &thermal.network,
+            &thermal.device_nodes,
+            ThermalScheme::Exponential,
+        )?;
+        let nd = specs.len();
+        Ok(Self {
+            c,
+            devices,
+            model,
+            t_ambient: thermal.t_ambient,
+            t_j_max: thermal.options.t_j_max,
+            average_from,
+            point: 0,
+            events: 0,
+            t_j: vec![Vec::new(); nd],
+            energy: vec![Vec::new(); nd],
+        })
+    }
+
+    /// The first point of the trace, at the present temperatures.
+    fn start(&mut self) {
+        for (w, t) in self.t_j.iter_mut().zip(self.model.t_j()) {
+            w.push(t);
+        }
+        self.energy.iter_mut().for_each(|w| w.push(0.0));
+    }
+
+    fn on_states(&self, t_j: &[f64]) -> Result<Vec<OnState>> {
+        self.devices
+            .iter()
+            .zip(t_j)
+            .map(|(d, &t)| {
+                let mut s = OnState::default();
+                if let Some((_, m)) = &d.spec.switch {
+                    s.switch = m.on_state(t)?;
+                }
+                if let Some((_, m)) = &d.spec.diode {
+                    s.diode = (m.v_f0(t)?, m.r_f(t)?);
+                }
+                Ok(s)
+            })
+            .collect()
+    }
+
+    /// Energies of the hard-switched events `events` of the record, at the junction temperatures `t_j`
+    /// (°C).
+    fn hard_pulses(
+        &self,
+        res: &SwitchingResult,
+        events: std::ops::Range<usize>,
+        t_j: &[f64],
+        out: &mut Vec<Pulse>,
+    ) -> Result<()> {
+        for e in &res.events[events] {
+            for (k, d) in self.devices.iter().enumerate() {
+                let hard = |diode| hard_event(e, diode, res.abs_tol, d.spec.v_commutation);
+                if d.elements.0 == Some(e.element) {
+                    if let (Some((_, m)), Some((i, v))) = (&d.spec.switch, hard(false)) {
+                        let energy = m.switching_energy(e.on, i, v, t_j[k])?;
+                        out.push((e.t, k, Heat::Switching, energy));
+                    }
+                } else if d.elements.1 == Some(e.element) && !e.on {
+                    if let (Some((_, m)), Some((i, v))) = (&d.spec.diode, hard(true)) {
+                        out.push((e.t, k, Heat::Recovery, m.e_rec(i, v, t_j[k])?));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Energies of the incomplete zero-voltage turn-ons among the events `events` (module docs of
+    /// [`super::losses`], "Output capacitance at a ZVS turn-on"), from the diode charge since the last
+    /// turn-on of the diode or the start of the record. `to` is the last recorded point.
+    fn soft_pulses(
+        &mut self,
+        res: &SwitchingResult,
+        events: std::ops::Range<usize>,
+        to: usize,
+        out: &mut Vec<Pulse>,
+    ) {
+        for (k, d) in self.devices.iter_mut().enumerate() {
+            let (Some(js), Some(jd)) = d.elements else {
+                continue;
+            };
+            let c_oss = d.spec.c_oss;
+            if c_oss == 0.0 {
+                continue;
+            }
+            let diode = &self.c.elements[jd];
+            let at = |n: super::NodeId, p: usize| match n.0.checked_sub(1) {
+                Some(n) => res.node_voltages[n][p],
+                None => 0.0,
+            };
+            for p in self.point..=to {
+                d.v_block = d.v_block.max(at(diode.b, p) - at(diode.a, p));
+            }
+            let v = d.spec.v_commutation.unwrap_or(d.v_block);
+            for q in events.clone() {
+                let e = &res.events[q];
+                if e.element != js || !e.on || e.voltage > res.abs_tol {
+                    continue;
+                }
+                let end = res.times.partition_point(|&t| t < e.t);
+                if end == 0 || !res.on_states[jd][end] {
+                    continue;
+                }
+                let since = res.events[..q]
+                    .iter()
+                    .rev()
+                    .find(|e| e.element == jd && e.on)
+                    .map_or(0, |e| res.times.partition_point(|&t| t < e.t));
+                let i = &res.element_currents[jd];
+                let charge: f64 = (since + 1..=end)
+                    .filter(|&p| res.on_states[jd][p])
+                    .map(|p| 0.5 * (i[p] + i[p - 1]) * (res.times[p] - res.times[p - 1]))
+                    .sum();
+                let v_r = (v - charge / (2.0 * c_oss)).max(0.0);
+                if v_r > 0.0 {
+                    out.push((e.t, k, Heat::Switching, c_oss * v_r * v_r));
+                }
+            }
+        }
+    }
+
+    /// Energies (J) of the devices on the segment that ends at the point `p`, per element.
+    fn conduction(
+        &self,
+        res: &SwitchingResult,
+        p: usize,
+        on: &[OnState],
+        mut heat: impl FnMut(usize, Heat, f64),
+    ) -> Result<()> {
+        let h = res.times[p] - res.times[p - 1];
+        for (k, (d, s)) in self.devices.iter().zip(on).enumerate() {
+            let parts = [
+                (d.elements.0, s.switch, Heat::SwitchConduction),
+                (d.elements.1, s.diode, Heat::DiodeConduction),
+            ];
+            for (j, (v_0, r), kind) in parts {
+                let Some(j) = j.filter(|&j| res.on_states[j][p]) else {
+                    continue;
+                };
+                let (a, b) = (res.element_currents[j][p - 1], res.element_currents[j][p]);
+                if let (Heat::SwitchConduction, Some((n, m))) = (kind, &d.spec.switch) {
+                    m.check_forward(n, a.min(b), res.abs_tol)?;
+                }
+                let e = v_0 * 0.5 * (a + b) * h + r * (a * a + a * b + b * b) / 3.0 * h;
+                heat(k, kind, e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Advances the network from the point done last to the point `to` with the heat of the segments in
+    /// between and of `pulses` (sorted by time), at the junction temperatures `t_j` (°C) of the device
+    /// models. With `record` the points enter the trace.
+    fn advance(
+        &mut self,
+        res: &SwitchingResult,
+        to: usize,
+        pulses: &[Pulse],
+        t_j: &[f64],
+        record: bool,
+    ) -> Result<()> {
+        let nd = self.devices.len();
+        let on = self.on_states(t_j)?;
+        let from = self.point;
+        let span = res.times[to] - res.times[from];
+        // Heat of the devices without heat capacity: the mean loss of the interval (W).
+        let massless: Vec<bool> = (0..nd).map(|k| !self.model.stores_energy(k)).collect();
+        let mut mean = vec![0.0; nd];
+        if span > 0.0 && massless.contains(&true) {
+            for p in from + 1..=to {
+                self.conduction(res, p, &on, |k, _, e| mean[k] += e / span)?;
+            }
+            for &(_, k, _, e) in pulses {
+                mean[k] += e / span;
+            }
+        }
+        let mut next = 0;
+        for p in from + 1..=to {
+            let (t0, t1) = (res.times[p - 1], res.times[p]);
+            let h = t1 - t0;
+            let mut energies: Vec<(usize, Heat, f64)> = Vec::new();
+            let mut at_once = vec![0.0; nd];
+            while let Some(&(_, k, kind, e)) = pulses.get(next).filter(|x| x.0 <= t0) {
+                at_once[k] += e;
+                energies.push((k, kind, e));
+                next += 1;
+            }
+            let mut power = vec![0.0; nd];
+            if h > 0.0 {
+                self.conduction(res, p, &on, |k, kind, e| {
+                    power[k] += e / h;
+                    energies.push((k, kind, e));
+                })?;
+            }
+            let of_point = |k: usize| energies.iter().filter(|x| x.0 == k).map(|x| x.2).sum();
+            let total: Vec<f64> = (0..nd).map(of_point).collect();
+            for k in (0..nd).filter(|&k| massless[k]) {
+                at_once[k] = 0.0;
+                power[k] = mean[k];
+            }
+            if at_once.iter().any(|&e| e != 0.0) {
+                self.model.add_energy(&at_once)?;
+            }
+            if h > 0.0 {
+                self.model.step(h, &power, self.t_ambient)?;
+            }
+            if !record {
+                continue;
+            }
+            let hot = self.model.t_j();
+            if let Some(k) = (0..nd).find(|&k| hot[k] > self.t_j_max) {
+                return Err(Error::ThermalRunaway {
+                    device: k,
+                    t_j: hot[k],
+                });
+            }
+            for k in 0..nd {
+                self.t_j[k].push(hot[k]);
+                self.energy[k].push(total[k]);
+            }
+            // Part of the segment in the averaging window; an event at its start counts.
+            let part = if h > 0.0 {
+                ((t1 - self.average_from.max(t0)) / h).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            for (k, kind, e) in energies {
+                let w = match kind {
+                    Heat::SwitchConduction | Heat::DiodeConduction => part,
+                    _ if t0 >= self.average_from => 1.0,
+                    _ => 0.0,
+                };
+                self.devices[k].energies[kind as usize] += w * e;
+            }
+        }
+        self.point = to;
+        Ok(())
+    }
+
+    /// The trace on the points `times` (s) with the losses averaged over `loss_interval` (s).
+    fn trace(&self, times: &[f64], loss_interval: f64) -> ThermalTrace {
+        // Interval of the segment that ends at each point.
+        let bin = |p: usize| {
+            let t = 0.5 * (times[p.max(1) - 1] + times[p.max(1)]);
+            (t / loss_interval + 1e-9).floor()
+        };
+        let devices = self
+            .devices
+            .iter()
+            .zip(self.t_j.iter().zip(&self.energy))
+            .map(|(d, (t_j, energy))| {
+                let mut loss = vec![0.0; times.len()];
+                let mut first = 1;
+                while first < times.len() {
+                    let last = (first..times.len())
+                        .take_while(|&p| bin(p) == bin(first))
+                        .last()
+                        .unwrap_or(first);
+                    let span = times[last] - times[first - 1];
+                    let e: f64 = energy[first..=last].iter().sum();
+                    let mean = if span > 0.0 { e / span } else { 0.0 };
+                    loss[first..=last].iter_mut().for_each(|x| *x = mean);
+                    first = last + 1;
+                }
+                if times.len() > 1 {
+                    loss[0] = loss[1];
+                }
+                let area: f64 = (1..times.len())
+                    .map(|p| 0.5 * (t_j[p] + t_j[p - 1]) * (times[p] - times[p - 1]))
+                    .sum();
+                let span = times.last().unwrap_or(&0.0) - times.first().unwrap_or(&0.0);
+                JunctionTrace {
+                    device: d.spec.name.clone(),
+                    loss,
+                    t_j_min: t_j.iter().copied().fold(f64::INFINITY, f64::min),
+                    t_j_max: t_j.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    t_j_mean: area / span,
+                    t_j: t_j.clone(),
+                }
+            })
+            .collect();
+        ThermalTrace {
+            times: times.to_vec(),
+            loss_interval,
+            devices,
+        }
+    }
+
+    /// Mean losses over the averaging window of the length `span` (s), per device and per element.
+    fn mean_losses(&self, span: f64) -> (Vec<DeviceLosses>, Vec<ElementLosses>) {
+        let mut elements = Vec::new();
+        let mut devices = Vec::new();
+        for d in &self.devices {
+            let [conduction, switching, diode, recovery] = d.energies.map(|e| e / span);
+            let mut push = |name: &str, conduction, switching, reverse_recovery| {
+                elements.push(ElementLosses {
+                    element: name.to_owned(),
+                    device: d.spec.name.clone(),
+                    conduction,
+                    switching,
+                    reverse_recovery,
+                });
+            };
+            if let Some((n, _)) = &d.spec.switch {
+                push(n, conduction, switching, 0.0);
+            }
+            if let Some((n, _)) = &d.spec.diode {
+                push(n, diode, 0.0, recovery);
+            }
+            devices.push(DeviceLosses {
+                name: d.spec.name.clone(),
+                losses: Losses {
+                    conduction: conduction + diode,
+                    switching: switching + recovery,
+                },
+            });
+        }
+        (devices, elements)
+    }
+}
+
+fn check_interval(what: &str, t: f64) -> Result<()> {
+    if t.is_finite() && t > 0.0 {
+        Ok(())
+    } else {
+        Err(Error::InvalidParameter(format!(
+            "{what} = {t} s must be finite and > 0"
+        )))
+    }
+}
+
+/// Switching transient of the circuit `c` with the junction temperatures of its devices over time (see
+/// the [module docs](self)). `devices` are the models of its semiconductors, `thermal` the network with
+/// its heat capacities; `x0`, `opts`, `control` and `observer` are those of
+/// [`Circuit::switching_transient_controlled`]. The on-state parameters of the device elements in `c`
+/// are replaced by those of the models.
+///
+/// Errors: those of the transient, of [`apply_junction_temperatures`] and of the device models;
+/// [`Error::InvalidParameter`] for the options, for `device_nodes` of the wrong length, without a device
+/// and for `opts.record_from` after the start (every point is needed);
+/// [`Error::SingularMatrix`] for a node without a path to ambient or to a fixed temperature;
+/// [`Error::ThermalRunaway`] for a junction temperature above `thermal.options.t_j_max`.
+#[allow(clippy::too_many_arguments)]
+pub fn switching_transient_thermal(
+    c: &Circuit,
+    devices: &[DeviceSpec],
+    thermal: &CircuitThermal,
+    run: &ThermalRunOptions,
+    opts: &SwitchingOptions,
+    x0: Option<&[f64]>,
+    control: Option<(&ControlLoop, &mut dyn Controller)>,
+    observer: &mut dyn FnMut(Progress) -> Control,
+) -> Result<ThermalRun> {
+    check_interval("update_interval", run.update_interval)?;
+    if opts.record_from > opts.t_start {
+        return Err(Error::InvalidParameter(
+            "a run with junction temperatures has to record from its start".into(),
+        ));
+    }
+    if !(run.average_from >= opts.t_start && run.average_from < opts.t_stop) {
+        return Err(Error::InvalidParameter(format!(
+            "average_from = {} s must lie in the run from {} s to {} s",
+            run.average_from, opts.t_start, opts.t_stop
+        )));
+    }
+    let mut th = Integrator::new(c, devices, thermal, run.average_from)?;
+    match &run.start {
+        ThermalStart::Ambient => th.model.reset(thermal.t_ambient)?,
+        ThermalStart::Uniform(t) => th
+            .model
+            .set_node_temperatures(&vec![*t; th.model.node_count()])?,
+        ThermalStart::Nodes(t) => th.model.set_node_temperatures(t)?,
+    }
+    th.start();
+    let mut t_j = th.model.t_j();
+    let mut circuit = c.clone();
+    apply_junction_temperatures(&mut circuit, devices, &t_j)?;
+
+    // One interval of the network; the temperatures at its end are those of the next one.
+    let mut interval = |res: &SwitchingResult| -> Result<Vec<(usize, f64, f64)>> {
+        let to = res.times.len() - 1;
+        let events = th.events..res.events.len();
+        let mut pulses = Vec::new();
+        th.hard_pulses(res, events.clone(), &t_j, &mut pulses)?;
+        th.soft_pulses(res, events.clone(), to, &mut pulses);
+        pulses.sort_by(|a, b| a.0.total_cmp(&b.0));
+        th.advance(res, to, &pulses, &t_j, true)?;
+        th.events = events.end;
+        t_j = th.model.t_j();
+        let mut new = Vec::new();
+        for (d, s) in th.devices.iter().zip(th.on_states(&t_j)?) {
+            new.extend(d.elements.0.map(|j| (j, s.switch.1, s.switch.0)));
+            new.extend(d.elements.1.map(|j| (j, s.diode.1, s.diode.0)));
+        }
+        Ok(new)
+    };
+    let update = OnStateUpdate {
+        interval: run.update_interval,
+        update: &mut interval,
+    };
+    let (waveforms, control) = circuit.run_switching(
+        opts,
+        x0,
+        control,
+        Some(update),
+        observer,
+        MAX_RECORDED_VALUES,
+    )?;
+    interval(&waveforms)?;
+    let (t_a, t_b) = (run.average_from, waveforms.times[waveforms.times.len() - 1]);
+    let (device_losses, element_losses) = th.mean_losses(t_b - t_a);
+    let losses = CircuitLosses {
+        period: t_b - t_a,
+        devices: device_losses,
+        power: power_balance(&circuit, &waveforms, (t_a, t_b))?,
+    };
+    Ok(ThermalRun {
+        control,
+        thermal: th.trace(&waveforms.times, run.update_interval),
+        losses,
+        element_losses,
+        node_temperatures: th.model.node_temperatures().to_vec(),
+        waveforms,
+    })
+}
+
+/// Junction temperatures over one period of a circuit in a periodic steady state (see the
+/// [module docs](self)): `res` holds exactly the period, and `t_j` in °C are the temperatures at which
+/// it was simulated and at which the device models are taken, one per device. The network starts in the
+/// state that repeats after the period, whatever its time constants. The mean of each trace is the
+/// steady-state temperature for the mean losses. [`JunctionTrace::loss`] is averaged over
+/// `loss_interval` in s (finite, > 0), e.g. one switching period.
+///
+/// Errors: [`Error::InvalidParameter`] for an empty record, a wrong number of temperatures or nodes and
+/// the ranges of the device models; [`Error::SingularMatrix`] for a node without a path to ambient or to
+/// a fixed temperature; [`Error::ThermalRunaway`] for a junction temperature above
+/// `thermal.options.t_j_max`.
+pub fn periodic_junction_temperature(
+    c: &Circuit,
+    res: &SwitchingResult,
+    devices: &[DeviceSpec],
+    t_j: &[f64],
+    thermal: &CircuitThermal,
+    loss_interval: f64,
+) -> Result<ThermalTrace> {
+    check_interval("loss_interval", loss_interval)?;
+    let (t_a, t_b) = match (res.times.first(), res.times.last()) {
+        (Some(&a), Some(&b)) if b > a => (a, b),
+        _ => return Err(Error::InvalidParameter("empty switching result".into())),
+    };
+    if t_j.len() != devices.len() {
+        return Err(Error::InvalidParameter(format!(
+            "t_j needs {} junction temperatures (°C)",
+            devices.len()
+        )));
+    }
+    let mut th = Integrator::new(c, devices, thermal, t_a)?;
+    let last = res.events.partition_point(|e| e.t < t_b);
+    let mut pulses = Vec::new();
+    th.hard_pulses(res, 0..last, t_j, &mut pulses)?;
+    for (k, d) in th.devices.iter().enumerate() {
+        if let (Some(js), Some(jd)) = d.elements {
+            if d.spec.c_oss > 0.0 {
+                let v = d.spec.v_commutation;
+                let e = zvs_oss_energies(c, res, (t_a, t_b), js, jd, d.spec.c_oss, v);
+                pulses.extend(e.into_iter().map(|(t, e)| (t, k, Heat::Switching, e)));
+            }
+        }
+    }
+    pulses.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The points at the end of the period after the last segment belong to the next one.
+    let to = res.times.partition_point(|&t| t < t_b);
+    let on = th.on_states(t_j)?;
+    let mut mean = vec![0.0; devices.len()];
+    for p in 1..=to {
+        th.conduction(res, p, &on, |k, _, e| mean[k] += e / (t_b - t_a))?;
+    }
+    for &(_, k, _, e) in &pulses {
+        mean[k] += e / (t_b - t_a);
+    }
+    th.model.set_steady_state(&mean, thermal.t_ambient)?;
+    let mut start = th.model.clone();
+    start.set_periodic_state(t_b - t_a, |m| {
+        std::mem::swap(&mut th.model, m);
+        th.advance(res, to, &pulses, t_j, false)?;
+        std::mem::swap(&mut th.model, m);
+        Ok(())
+    })?;
+    th.model = start;
+    th.point = 0;
+    th.start();
+    th.advance(res, to, &pulses, t_j, true)?;
+    Ok(th.trace(&res.times[..=to], loss_interval))
+}

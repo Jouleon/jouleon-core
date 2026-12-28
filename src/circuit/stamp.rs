@@ -379,8 +379,15 @@ impl Element {
     /// - on: v_a − v_b − r_on·i = v_f0 (v_f0 = 0 for a switch, v_ce0 for an IGBT); r_on = 0 is an exact short;
     /// - off: (v_a − v_b)/r_off − i = 0.
     ///
-    /// Does nothing for other kinds.
-    pub(crate) fn stamp_switched(&self, sys: &mut MnaSystem, br: usize, on: bool) {
+    /// Does nothing for other kinds. `on_state` (r_on in Ω, v_f0 in V) replaces the on-state
+    /// parameters of the element (junction temperature of a run over time).
+    pub(crate) fn stamp_switched(
+        &self,
+        sys: &mut MnaSystem,
+        br: usize,
+        on: bool,
+        on_state: Option<(f64, f64)>,
+    ) {
         let (r_on, r_off, v_f0) = match &self.kind {
             ElementKind::Switch { r_on, r_off, .. } => (*r_on, *r_off, 0.0),
             ElementKind::Diode { r_on, r_off, v_f0 } => (*r_on, *r_off, *v_f0),
@@ -389,6 +396,7 @@ impl Element {
             } => (*r_on, *r_off, *v_ce0),
             _ => return,
         };
+        let (r_on, v_f0) = on_state.unwrap_or((r_on, v_f0));
         let (a, b) = (self.a, self.b);
         let k = Some(sys.branch_row(br));
         sys.branch_kcl(br, a, b);
@@ -406,7 +414,8 @@ impl Element {
 
     /// Stamp of the consistent (algebraic) solution at time `t` (s) for given reactive states:
     /// a capacitor is a voltage source `state` (V, needs a branch `br`), an inductor a current
-    /// source `state` (A); switches and diodes in state `on`; other kinds as in DC.
+    /// source `state` (A); switches and diodes in state `on`, with the parameters `on_state` if given
+    /// ([`Self::stamp_switched`]); other kinds as in DC.
     pub(crate) fn stamp_consistent(
         &self,
         sys: &mut MnaSystem,
@@ -414,6 +423,7 @@ impl Element {
         t: f64,
         state: f64,
         on: bool,
+        on_state: Option<(f64, f64)>,
     ) {
         let (a, b) = (self.a, self.b);
         match (&self.kind, br) {
@@ -431,7 +441,7 @@ impl Element {
             (
                 ElementKind::Switch { .. } | ElementKind::Diode { .. } | ElementKind::Igbt { .. },
                 Some(br),
-            ) => self.stamp_switched(sys, br, on),
+            ) => self.stamp_switched(sys, br, on, on_state),
             _ => self.stamp_dc(sys, br, t, DcMode::OperatingPoint),
         }
     }
@@ -465,7 +475,7 @@ impl Element {
             (
                 ElementKind::Switch { .. } | ElementKind::Diode { .. } | ElementKind::Igbt { .. },
                 Some(br),
-            ) => self.stamp_switched(sys, br, on),
+            ) => self.stamp_switched(sys, br, on, None),
             _ => self.stamp_dc(sys, br, t, DcMode::OperatingPoint),
         }
     }
