@@ -24,6 +24,11 @@ All notable changes to `jouleon-core` are listed here. The format follows
 - `PermeabilityBias::from_saturation`: permeability roll-off of a material of which only μ_r and B_sat are
   known, e.g. a ferrite (jouleon/jouleon#423).
 
+### Fixed
+
+- Periodic steady state with a pulse source whose edge falls on the end of the period: rounding gave the
+  source the value before or after the edge in turn, and the calculation ended with "no convergence".
+
 ## [3.12.0] - 2026-12-28
 
 ### Added

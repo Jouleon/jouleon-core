@@ -175,17 +175,29 @@ impl ThermalTrace {
     /// Errors: [`Error::InvalidParameter`] for an unknown device or an empty window or one outside the
     /// trace.
     pub fn over(&self, k: usize, from: f64, to: f64) -> Result<TemperatureRange> {
-        let inside = self.times.first().is_some_and(|&t| from >= t)
-            && self.times.last().is_some_and(|&t| to <= t);
-        match self.devices.get(k) {
-            Some(d) if inside && from < to => {
-                Ok(TemperatureRange::of(&self.times, &d.t_j, from, to))
-            }
-            _ => Err(Error::InvalidParameter(format!(
-                "device {k} from {from} s to {to} s is not in the trace of the junction temperatures"
-            ))),
-        }
+        let t = self.devices.get(k).map(|d| d.t_j.as_slice());
+        self.range(t, from, to)
+            .ok_or_else(|| outside("device", k, from, to))
     }
+
+    /// As [`Self::over`] for the recorded node `k` (index into [`Self::nodes`]).
+    pub fn node_over(&self, k: usize, from: f64, to: f64) -> Result<TemperatureRange> {
+        let t = self.nodes.get(k).map(|n| n.t.as_slice());
+        self.range(t, from, to)
+            .ok_or_else(|| outside("node", k, from, to))
+    }
+
+    fn range(&self, t: Option<&[f64]>, from: f64, to: f64) -> Option<TemperatureRange> {
+        let inside = from >= *self.times.first()? && to <= *self.times.last()?;
+        let t = t.filter(|_| inside && from < to)?;
+        Some(TemperatureRange::of(&self.times, t, from, to))
+    }
+}
+
+fn outside(what: &str, k: usize, from: f64, to: f64) -> Error {
+    Error::InvalidParameter(format!(
+        "{what} {k} from {from} s to {to} s is not in the trace of the temperatures"
+    ))
 }
 
 /// Result of [`switching_transient_thermal`].

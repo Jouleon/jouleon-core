@@ -143,8 +143,16 @@ impl Waveform {
                 if t < *delay {
                     return *v_low;
                 }
-                let phase = (t - delay).rem_euclid(*period);
-                if phase < *width {
+                // Period that contains `t`, with the edges as rounded in `next_jump`, so that the value
+                // at the time of an edge is the one after it.
+                let start = |k: f64| delay + k * period;
+                let mut k = ((t - delay) / period).floor();
+                if t < start(k) {
+                    k -= 1.0;
+                } else if t >= start(k + 1.0) {
+                    k += 1.0;
+                }
+                if width >= period || t < start(k) + width {
                     *v_high
                 } else {
                     *v_low

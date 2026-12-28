@@ -9,7 +9,9 @@ use jouleon_core::circuit::templates::{
     simulate_periodic, B6Template, BuckLoad, BuckTemplate, HalfBridgeTemplate, JunctionTemperature,
     PeriodicResult, PeriodicTemplate, TemplateDevice, TemplateThermal,
 };
-use jouleon_core::circuit::{periodic_steady_state, PeriodicMode, PeriodicOptions};
+use jouleon_core::circuit::{
+    periodic_steady_state, Circuit, NodeId, PeriodicMode, PeriodicOptions, Waveform,
+};
 use jouleon_core::coupling::FixedPointOptions;
 use jouleon_core::losses::{DiodeParams, EnergyScaling, IgbtParams, MosfetParams};
 use jouleon_core::topology::{B6OperatingPoint, BuckOperatingPoint, HalfBridgeOperatingPoint};
@@ -673,4 +675,34 @@ fn invalid_inputs_are_errors() {
         ..op
     };
     assert!(B6Template::from_operating_point(&gen, 50.0, &igbt, &diode).is_err());
+}
+
+/// A pulse source whose edges fall on the ends of the period (delay + width = period), in floating point
+/// a hair before or after them: 60 V, then 6 V for half a period each at L and R with T/2 = 2·L/R. At the end
+/// of the period the current is lowest: i = (6 + 60·q)/(1 + q)/R with q = e^(−2).
+#[test]
+fn a_pulse_edge_at_the_end_of_the_period() {
+    for (delay, period) in [(5e-3, 1e-2), (3e-6, 6e-6), (0.7e-4, 1.4e-4)] {
+        let (r, l) = (1.0, period / 4.0);
+        let mut c = Circuit::new();
+        let (a, b) = (c.add_node("a"), c.add_node("b"));
+        let v = Waveform::Pulse {
+            v_low: 60.0,
+            v_high: 6.0,
+            delay,
+            width: period - delay,
+            period,
+        };
+        c.voltage_source("V", a, NodeId::GROUND, v);
+        c.inductor("L", a, b, l, 0.0);
+        c.resistor("R", b, NodeId::GROUND, r);
+        for mode in [PeriodicMode::Shooting, PeriodicMode::BruteForce] {
+            let opts = PeriodicOptions::new(mode, period / 1e3);
+            let s = periodic_steady_state(&c, period, None, &opts).unwrap();
+            let q = (-2.0f64).exp();
+            let min = (6.0 + 60.0 * q) / (1.0 + q);
+            // The steps do not land on the edge of a source: up to 0.6 % at this step length.
+            assert!((s.x0[0] - min).abs() < 1e-2 * min, "{} != {min}", s.x0[0]);
+        }
+    }
 }

@@ -155,6 +155,19 @@ pub struct MissionProgress {
     pub steps_total: usize,
 }
 
+impl MissionProgress {
+    /// Progress before the first step of a mission of `t_end` in s, e.g. for a loss function that itself
+    /// reports to the observer. `steps_total` is 0: unknown.
+    pub fn start(t_end: f64) -> Self {
+        Self {
+            t: 0.0,
+            t_end,
+            steps: 0,
+            steps_total: 0,
+        }
+    }
+}
+
 /// Result of [`simulate_mission`]. Recorded series are indexed `[source][sample]` (or
 /// `[node][sample]`) and share the sample times `time`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
