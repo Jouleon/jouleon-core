@@ -2,9 +2,10 @@
 //! IEC 61000-3-12).
 //!
 //! The tables themselves are data with a source and live in `jouleon-library`; here is what they mean
-//! for one device. A limit is given in one of three ways ([`HarmonicBasis`]): directly in A (class A and
-//! B of IEC 61000-3-2), relative to the fundamental current (class C there, and IEC 61000-3-12, whose
-//! reference current is close to it), or in A per W of active power (class D). The limits of
+//! for one device. A limit is given in one of four ways ([`HarmonicBasis`]): directly in A (class A and
+//! B of IEC 61000-3-2), relative to the fundamental current (class C there), relative to the RMS value of
+//! the input current (IEC 61000-3-12:2011, 3.12; its first edition took the fundamental), or in A per W
+//! of active power (class D). The limits of
 //! IEC 61000-3-12 depend on the short-circuit ratio R_sce of the point of connection,
 //! R_sce = S_sc/S_equ, and are straight between the rows of the table.
 //!
@@ -25,6 +26,8 @@ pub enum HarmonicBasis {
     Current,
     /// Share of the RMS value of the fundamental current (1 = 100 %).
     Fundamental,
+    /// Share of the RMS value of the input current (1 = 100 %).
+    Rms,
     /// RMS current in A per W of active power.
     Power,
 }
@@ -36,9 +39,6 @@ pub struct OrderLimit {
     pub order: u32,
     /// Limit in the unit of the [`HarmonicBasis`] (finite, > 0).
     pub value: f64,
-    /// The limit is `value` times the power factor λ (order 3 of class C of IEC 61000-3-2).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub times_power_factor: bool,
     /// Upper bound of the limit in A (finite, > 0), e.g. class A as the bound of class D.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_most: Option<f64>,
@@ -74,10 +74,10 @@ pub struct HarmonicTable {
 pub struct MainsOperation {
     /// RMS value of the fundamental current of one phase in A (finite, > 0).
     pub i_1: f64,
+    /// RMS value of the current of this phase in A (finite; used by [`HarmonicBasis::Rms`], > 0 there).
+    pub i_rms: f64,
     /// Active power in W (finite; used by [`HarmonicBasis::Power`], > 0 there).
     pub p: f64,
-    /// Power factor λ (used where a limit depends on it; its magnitude counts).
-    pub power_factor: Option<f64>,
     /// Short-circuit ratio R_sce (dimensionless). `None` takes the row with the lowest one, which has the
     /// lowest limits.
     pub r_sce: Option<f64>,
@@ -169,23 +169,17 @@ impl HarmonicTable {
         let unit = match self.basis {
             HarmonicBasis::Current => 1.0,
             HarmonicBasis::Fundamental => operation.i_1,
+            HarmonicBasis::Rms => operation.i_rms,
             HarmonicBasis::Power => operation.p,
         };
         if !is_positive(unit) {
             return bad(format!(
-                "needs a fundamental current and an active power > 0, got {} A and {} W",
-                operation.i_1, operation.p
+                "needs a current and an active power > 0, got {} A (fundamental {} A) and {} W",
+                operation.i_rms, operation.i_1, operation.p
             ));
         }
         if operation.r_sce.is_some_and(|r| !is_positive(r)) {
             return bad("the short-circuit ratio must be finite and > 0".into());
-        }
-        let factor = operation.power_factor.map(f64::abs);
-        let depends = |o: &OrderLimit| o.times_power_factor;
-        if self.rows.iter().flat_map(|r| &r.orders).any(depends)
-            && !factor.is_some_and(|l| is_positive(l) && l <= 1.0 + 1e-9)
-        {
-            return bad("the limit needs a power factor in (0, 1]".into());
         }
 
         // The two rows around R_sce and the place between them.
@@ -203,11 +197,7 @@ impl HarmonicTable {
         let limit_of = |order: usize| {
             let j = hi.orders.iter().position(|o| o.order as usize == order)?;
             let (a, b) = (&lo.orders[j], &hi.orders[j]);
-            let value = |o: &OrderLimit| match o.times_power_factor {
-                true => o.value * factor.unwrap_or(0.0),
-                false => o.value,
-            };
-            let limit = unit * between(value(a), value(b));
+            let limit = unit * between(a.value, b.value);
             Some(b.at_most.map_or(limit, |m| limit.min(m)))
         };
         let together = |a: Option<f64>, b: Option<f64>| Some(unit * between(a?, b?));
@@ -237,7 +227,6 @@ mod tests {
         OrderLimit {
             order,
             value,
-            times_power_factor: false,
             at_most: None,
         }
     }
@@ -253,8 +242,8 @@ mod tests {
 
     const OPERATION: MainsOperation = MainsOperation {
         i_1: 10.0,
+        i_rms: 12.0,
         p: 200.0,
-        power_factor: Some(0.9),
         r_sce: None,
     };
 
@@ -283,26 +272,16 @@ mod tests {
         near(Some(c.thc.current), 5f64.sqrt());
         assert_eq!(c.thc.limit, None);
 
-        // Class C: 30 %·λ of the fundamental, 30 %·0.9·10 A = 2.7 A.
-        let third = OrderLimit {
-            times_power_factor: true,
-            ..order(3, 0.3)
-        };
-        let t = table(HarmonicBasis::Fundamental, vec![third, order(5, 0.1)]);
-        let c = t.compare(&currents, &OPERATION).unwrap();
-        near(c.orders[1].limit, 2.7);
-        near(c.orders[3].limit, 1.0);
-        // A generating device has λ < 0.
-        let back = MainsOperation {
-            power_factor: Some(-0.9),
-            ..OPERATION
-        };
-        near(t.compare(&currents, &back).unwrap().orders[1].limit, 2.7);
-        let none = MainsOperation {
-            power_factor: None,
-            ..OPERATION
-        };
-        assert!(t.compare(&currents, &none).is_err());
+        // Shares of 10 A (fundamental) and of 12 A (RMS).
+        for (basis, i_3, i_5) in [
+            (HarmonicBasis::Fundamental, 2.7, 1.0),
+            (HarmonicBasis::Rms, 3.24, 1.2),
+        ] {
+            let t = table(basis, vec![order(3, 0.27), order(5, 0.1)]);
+            let c = t.compare(&currents, &OPERATION).unwrap();
+            near(c.orders[1].limit, i_3);
+            near(c.orders[3].limit, i_5);
+        }
 
         // Class D: 3.4 mA/W·200 W = 0.68 A, bounded by class A.
         let bounded = |at_most| OrderLimit {
