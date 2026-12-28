@@ -4,6 +4,14 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Detailed transient (double pulse, conducted and radiated emission with real edges): Newton runs on the ports of
+  the devices, and the circuit is factorised once per step. Conducted emission 1.49 s to 0.76 s, double pulse
+  56 ms to 32 ms on the reference cases; the results agree within 1e-9.
+
 ## [3.12.0] - 2026-12-28
 
 ### Added

@@ -373,7 +373,9 @@ struct Engine<'a> {
     scale_q: Vec<[f64; 2]>,
     /// Transformers of the circuit.
     mag: Magnetics,
+    /// Newton iterations and factorisations so far (count).
     newton: usize,
+    factorizations: usize,
 }
 
 impl<'a> Engine<'a> {
@@ -464,6 +466,7 @@ impl<'a> Engine<'a> {
             mag,
             map,
             newton: 0,
+            factorizations: 0,
         })
     }
 
@@ -555,6 +558,7 @@ impl<'a> Engine<'a> {
     /// `None` when the response to a port current is not finite.
     fn reference(&mut self, dh: f64, t: f64, slopes: Vec<Slopes>) -> Result<Option<Reference>> {
         self.assemble(dh, t, &slopes);
+        self.factorizations += 1;
         let lu = Lu::factor(&mut self.sys.a)?;
         let m = 2 * self.devs.len();
         let mut w = Vec::with_capacity(m);
@@ -1206,11 +1210,9 @@ mod tests {
         assert!(eliminate(&mut [], &mut []));
     }
 
-    /// The correction of the factorised matrix gives the solution of a factorisation with the new
-    /// linearisation: a MOSFET and a diode at an inductive node, with slopes from blocking to
-    /// fully on.
-    #[test]
-    fn port_correction_equals_a_new_factorisation() {
+    /// A MOSFET (chip node 0) to ground and a diode to a 400 V bus at an inductive node, all
+    /// states at zero except 10 A in the inductor.
+    fn switching_cell(gate: &GateSignal) -> DetailedCircuit {
         let mut c = Circuit::new();
         let (bus, sw) = (c.add_node("bus"), c.add_node("sw"));
         c.voltage_source("v", bus, NodeId::GROUND, Waveform::Dc { value: 400.0 });
@@ -1259,7 +1261,6 @@ mod tests {
             t_edge: 5e-9,
         };
         let start = DeviceStart::default();
-        let gate = GateSignal::constant(true);
         dc.mosfet(
             "q",
             sw,
@@ -1267,12 +1268,20 @@ mod tests {
             &mosfet,
             &package,
             &drive,
-            &gate,
+            gate,
             25.0,
             start,
         )
         .unwrap();
         dc.diode("d", sw, bus, &diode, 25.0, start).unwrap();
+        dc
+    }
+
+    /// The correction of the factorised matrix gives the solution of a factorisation with the new
+    /// linearisation, with slopes from blocking to fully on.
+    #[test]
+    fn port_correction_equals_a_new_factorisation() {
+        let dc = switching_cell(&GateSignal::constant(true));
         let opts = DetailedOptions::new(0.0, 1e-6);
         let mut eng = Engine::new(&dc, &opts).unwrap();
         let dh = 1e-9;
@@ -1316,5 +1325,33 @@ mod tests {
                 assert!((got - want).abs() <= 1e-10 * largest, "{got} {want}");
             }
         }
+    }
+
+    /// Guard against speed regressions: a step costs one factorisation, also while the MOSFET
+    /// switches and the diode takes over, although it takes several Newton iterations.
+    #[test]
+    fn one_factorisation_per_step() {
+        let dc = switching_cell(&GateSignal {
+            start_on: true,
+            edges: vec![(100e-9, false)],
+        });
+        let opts = DetailedOptions::new(0.0, 400e-9);
+        let mut eng = Engine::new(&dc, &opts).unwrap();
+        let mut st = eng.start();
+        let h = 0.5e-9;
+        for k in 0..800 {
+            let t = k as f64 * h;
+            let restart = k == 0 || k == 200 || k == 210; // start and the ends of the gate ramp
+            let (_, s2, _) = eng.step(t, t + h, &st, restart).unwrap().unwrap();
+            st = s2.st;
+        }
+        // The current went from the MOSFET into the diode.
+        assert!(st.v[0][1] > 395.0, "{:?}", st.v);
+        assert!(eng.newton >= 2 * 1600, "{} iterations", eng.newton);
+        assert!(
+            eng.factorizations <= 840,
+            "{} factorisations",
+            eng.factorizations
+        );
     }
 }
