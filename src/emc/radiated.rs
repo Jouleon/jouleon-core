@@ -272,10 +272,13 @@ pub struct Cable {
     pub length: f64,
     /// Height above the plane or the floor in m (> 0, at most 4); `None`:
     /// [`AntennaSetup::default_height`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<f64>,
     /// Route on a test site; `None`: not known, all are calculated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<Route>,
     /// Far end; `None`: not known, all are calculated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub far_end: Option<FarEnd>,
 }
 
@@ -305,6 +308,7 @@ pub struct Loop {
     pub area: f64,
     /// Height above the plane or the floor in m (> 0, at most 4); `None`:
     /// [`AntennaSetup::default_height`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<f64>,
 }
 
