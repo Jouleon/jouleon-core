@@ -67,7 +67,7 @@ const SINE_READING: f64 = 0.970_208;
 pub(super) const FILTER_REACH: f64 = 2.08;
 
 /// Smallest number of samples of the envelope over a period (count).
-const MIN_SAMPLES: usize = 64;
+const MIN_SAMPLES: usize = 512;
 
 /// Largest distance between two tuned frequencies in Hz: a line in the middle between them reads
 /// 0.4 dB low.
@@ -119,8 +119,10 @@ impl Receiver {
                 "receiver: the repetition frequency must be finite and at least 0.01 Hz, got {f_0}"
             )));
         }
-        // Twice the lines within the reach, which is 8 samples per 1/B of the envelope.
-        let samples = (2.0 * lines) as usize;
+        // Four times the lines within the reach, which is 16 samples per 1/B of the envelope. Two equal
+        // lines at ±10 kHz, whose sum beats fastest and has cusps, then read 0.1 dB low with the
+        // quasi-peak detector; twice the lines give 0.4 dB.
+        let samples = (4.0 * lines) as usize;
         let samples = samples.next_power_of_two().max(MIN_SAMPLES);
         Ok(Self {
             f_0,
@@ -408,6 +410,32 @@ impl ReceiverSpectrum {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two equal lines on both sides of the tuned frequency: the envelope 2·|cos(2π·Δf·t)| has the mean
+    /// 2/π of its peak, and the quasi-peak reading does not depend on the length of the period.
+    #[test]
+    fn two_beating_lines() {
+        let db = |x: f64| 20.0 * x.log10();
+        let mut quasi = Vec::new();
+        for f_0 in [10e3, 2e3, 50.0] {
+            let mut r = Receiver::new(f_0).unwrap();
+            let line = |k: usize| match (k as f64 * f_0 - 1e6).abs() - 10e3 {
+                d if d.abs() < 1.0 => Complex::new(1.0, 0.0),
+                _ => Complex::ZERO,
+            };
+            let x = r.read(1e6, line);
+            // 2·H(10 kHz) = 2·2^(−(20/9)²).
+            let peak = 2.0 * (-(20.0f64 / 9.0).powi(2)).exp2() * std::f64::consts::FRAC_1_SQRT_2;
+            assert!(db(x.peak / peak).abs() < 0.01, "{f_0}: {x:?}");
+            assert!(
+                db(x.average / x.peak * PI / 2.0).abs() < 0.01,
+                "{f_0}: {x:?}"
+            );
+            quasi.push(db(x.quasi_peak / x.peak));
+        }
+        // −0.60 dB is the limit for many samples.
+        assert!(quasi.iter().all(|q| (q + 0.60).abs() < 0.11), "{quasi:?}");
+    }
 
     /// A sine that is switched on at t = 0: 63.2 % of the final value after 1 ms (the definition of
     /// the charge time constant, CISPR 16-1-1, 3.2), and [`SINE_READING`] at the end. Integrated here
