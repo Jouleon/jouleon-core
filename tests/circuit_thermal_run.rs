@@ -514,6 +514,59 @@ fn igbt_takes_over_from_its_diode() {
         let got = d.losses.conduction;
         assert!((got - p).abs() < 0.02 * p, "{got} W, expected {p} W");
     }
+    // The parameters do not depend on T_j, so the update interval changes nothing, also where a multiple
+    // of it and a gate edge differ by rounding only (a skipped edge would short the DC link).
+    for periods in [0.02, 0.5, 1.5, 3.0, 0.3] {
+        let u = run(&c, &devices, &th, periods / f_sw, &opts, 0.0).unwrap();
+        assert_eq!(u.waveforms.events.len(), r.waveforms.events.len());
+        for (a, b) in u.losses.devices.iter().zip(&r.losses.devices) {
+            let (got, want) = (a.losses.total(), b.losses.total());
+            assert!(
+                (got - want).abs() < 1e-3 * want,
+                "{periods}: {got} W, {want} W"
+            );
+        }
+    }
+}
+
+/// Junctions without heat capacity in a periodic steady state: a diode with a half-sine current of 100 A
+/// at 50 Hz behind R_th. T_j is a staircase, T_a + R_th times the mean loss of each interval, from the
+/// integrals of V_0·i + r·i² over it.
+#[test]
+fn periodic_run_without_heat_capacity() {
+    let (i_peak, v_0, r_f, r_th, w) = (100.0, 0.7, 5e-3, 0.5, 100.0 * PI);
+    let mut c = Circuit::new();
+    let a = c.add_node("a");
+    let sine = Waveform::Sine {
+        offset: 0.0,
+        amplitude: i_peak,
+        f: 50.0,
+        phase: 0.0,
+    };
+    c.current_source("I1", GND, a, sine);
+    c.diode("D1", a, GND, r_f, 1e7, v_0);
+    c.diode("D2", GND, a, r_f, 1e7, v_0);
+    let devices = [device("D1", None, Some(("D1", diode(v_0, r_f, 0.0, 0.0))))];
+    let mut network = ThermalNetwork::new(1);
+    network.add_resistance(Some(0), None, r_th).unwrap();
+    let mut th = own_paths(&two_stages(), 1);
+    (th.network, th.device_nodes) = (network, vec![0]);
+    let res = c
+        .switching_transient(&SwitchingOptions::new(0.02, 2e-5), None)
+        .unwrap();
+    let trace = periodic_junction_temperature(&c, &res, &devices, &[50.0], &th, 1e-3, &[]).unwrap();
+    let d = &trace.devices[0];
+    for k in 0..10 {
+        let (t0, t1) = (1e-3 * f64::from(k), 1e-3 * f64::from(k + 1));
+        let charge = i_peak * ((w * t0).cos() - (w * t1).cos()) / w;
+        let square = |t: f64| i_peak * i_peak * (t / 2.0 - (2.0 * w * t).sin() / (4.0 * w));
+        let p = (v_0 * charge + r_f * (square(t1) - square(t0))) / 1e-3;
+        let at = trace.times.partition_point(|&t| t < 0.5 * (t0 + t1));
+        let want = T_A + r_th * p;
+        assert!((d.t_j[at] - want).abs() < 0.05, "{} != {want}", d.t_j[at]);
+    }
+    let at = trace.times.partition_point(|&t| t < 0.0155);
+    assert!((d.t_j[at] - T_A).abs() < 1e-3);
 }
 
 #[test]
@@ -537,6 +590,7 @@ fn refused_thermal_runs() {
     );
     let refused = |r: Result<ThermalRun>| assert!(matches!(r, Err(Error::InvalidParameter(_))));
     refused(run(&c, &devices, &th, 0.0, &opts, 0.0));
+    refused(run(&c, &devices, &th, 1e-12, &opts, 0.0));
     refused(run(&c, &devices, &th, 1e-3, &opts, 0.3));
     refused(run(&c, &[], &th, 1e-3, &opts, 0.0));
     let late = SwitchingOptions {

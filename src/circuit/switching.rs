@@ -2651,8 +2651,18 @@ impl Circuit {
             let other_bp = gate_bp
                 .min(opts.t_stop)
                 .min(period_bp)
-                .min(update_bp)
                 .min(eng.next_sample());
+            // An update next to another breakpoint is made there: the multiple of the interval and a
+            // gate edge that are meant to coincide differ by rounding.
+            let update_snap = on_state
+                .as_ref()
+                .map_or(0.0, |u| snap(other_bp).max(1e-9 * u.interval));
+            let update_bp = if (update_bp - other_bp).abs() <= update_snap {
+                other_bp
+            } else {
+                update_bp
+            };
+            let other_bp = other_bp.min(update_bp);
             let jump_at = eng.next_loop_source_jump(t.max(last_jump));
             let jump_bp = if (jump_at - other_bp).abs() <= snap(other_bp) {
                 other_bp
@@ -3037,8 +3047,9 @@ impl Circuit {
             // period takes over its duty.
             let new_duty = eng.control(t, false, &sol, &mut controller)?;
             // The same holds for a step that ends within that resolution before an edge for
-            // another reason, as at a sampling instant of the control loop.
-            let near_edge = source_jump || controller.is_some();
+            // another reason, as at a sampling instant of the control loop or at an update of the
+            // on-state parameters.
+            let near_edge = source_jump || controller.is_some() || t == update_bp;
             let gate_event = t == gate_bp || new_duty || (near_edge && eng.gates_differ(t, &on));
             // A multiple of t_break starts a new period: integrate on exactly as a run that
             // starts there (switch states set and settled from all-off, step h_max, error

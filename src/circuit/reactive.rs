@@ -127,7 +127,8 @@ impl ReactiveCurve {
     ///
     /// Between the points the values are interpolated linearly and integrated exactly: ψ(i) = ∫L di.
     /// The points of the result lie on this integral, so close that the slope changes by at most 2 %
-    /// from one segment to the next.
+    /// from one segment to the next. The incremental value of the result is constant on a segment, so a
+    /// small ripple around one point sees a value that is up to about 1 % off the table.
     ///
     /// Errors: [`Error::InvalidParameter`] for a table that does not increase in x or a value ≤ 0.
     pub fn from_incremental(x: &[f64], slope: &[f64]) -> Result<Self> {

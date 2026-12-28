@@ -44,7 +44,7 @@ use super::losses::{
     device_elements, hard_event, power_balance, zvs_oss_energies, CircuitLosses, DeviceLosses,
     DeviceSpec, ElementLosses,
 };
-use super::switching::OnStateUpdate;
+use super::switching::{OnStateUpdate, MAX_SWITCHING_STEPS};
 use super::{
     Circuit, Control, ControlLoop, ControlTrace, Controller, Progress, SwitchingOptions,
     SwitchingResult, MAX_RECORDED_VALUES,
@@ -561,13 +561,40 @@ impl<'a> Integrator<'a> {
         Ok(())
     }
 
+    /// [`Self::advance`] over the points up to `to` in the intervals of the length `interval` (s) of the
+    /// trace: a device without heat capacity gets the mean loss of each of them.
+    #[allow(clippy::too_many_arguments)]
+    fn advance_by(
+        &mut self,
+        res: &SwitchingResult,
+        to: usize,
+        interval: f64,
+        pulses: &[Pulse],
+        t_j: &[f64],
+        record: bool,
+    ) -> Result<()> {
+        let mut rest = pulses;
+        while self.point < to {
+            let bin = interval_of(&res.times, self.point + 1, interval);
+            let end = (self.point + 1..=to)
+                .take_while(|&p| interval_of(&res.times, p, interval) == bin)
+                .last()
+                .unwrap_or(to);
+            // An event at the last point heats the next interval.
+            let here = if end == to {
+                rest.len()
+            } else {
+                rest.partition_point(|x| x.0 < res.times[end])
+            };
+            self.advance(res, end, &rest[..here], t_j, record)?;
+            rest = &rest[here..];
+        }
+        Ok(())
+    }
+
     /// The trace on the points `times` (s) with the losses averaged over `loss_interval` (s).
     fn trace(&self, times: &[f64], loss_interval: f64) -> ThermalTrace {
-        // Interval of the segment that ends at each point.
-        let bin = |p: usize| {
-            let t = 0.5 * (times[p.max(1) - 1] + times[p.max(1)]);
-            (t / loss_interval + 1e-9).floor()
-        };
+        let bin = |p: usize| interval_of(times, p, loss_interval);
         let devices = self
             .devices
             .iter()
@@ -642,6 +669,13 @@ impl<'a> Integrator<'a> {
     }
 }
 
+/// Number of the interval of the length `interval` (s) that holds the middle of the segment which ends
+/// at the point `p` ≥ 1 of `times` (s).
+fn interval_of(times: &[f64], p: usize, interval: f64) -> f64 {
+    let t = 0.5 * (times[p - 1] + times[p]);
+    (t / interval + 1e-9).floor()
+}
+
 fn check_interval(what: &str, t: f64) -> Result<()> {
     if t.is_finite() && t > 0.0 {
         Ok(())
@@ -675,6 +709,12 @@ pub fn switching_transient_thermal(
     observer: &mut dyn FnMut(Progress) -> Control,
 ) -> Result<ThermalRun> {
     check_interval("update_interval", run.update_interval)?;
+    if (opts.t_stop - opts.t_start) / run.update_interval > MAX_SWITCHING_STEPS as f64 {
+        return Err(Error::InvalidParameter(format!(
+            "update_interval = {} s is too short: more than {MAX_SWITCHING_STEPS} updates in the run",
+            run.update_interval
+        )));
+    }
     if opts.record_from > opts.t_start {
         return Err(Error::InvalidParameter(
             "a run with junction temperatures has to record from its start".into(),
@@ -807,13 +847,13 @@ pub fn periodic_junction_temperature(
     let mut start = th.model.clone();
     start.set_periodic_state(t_b - t_a, |m| {
         std::mem::swap(&mut th.model, m);
-        th.advance(res, to, &pulses, t_j, false)?;
+        th.advance_by(res, to, loss_interval, &pulses, t_j, false)?;
         std::mem::swap(&mut th.model, m);
         Ok(())
     })?;
     th.model = start;
     th.point = 0;
     th.start();
-    th.advance(res, to, &pulses, t_j, true)?;
+    th.advance_by(res, to, loss_interval, &pulses, t_j, true)?;
     Ok(th.trace(&res.times[..=to], loss_interval))
 }
