@@ -214,9 +214,12 @@ pub fn solve_network_coupled(
     let nd = device_nodes.len();
     // z[i][k]: rise at node i per watt in device k.
     let z = network.transfer_resistances(device_nodes)?;
+    // Temperatures without device losses: ambient, or that of fixed temperatures and constant sources.
+    let idle = network.idle_temperatures(t_ambient)?;
     let node_t = |p: &[f64]| -> Vec<f64> {
         z.iter()
-            .map(|row| t_ambient + row.iter().zip(p).map(|(a, b)| a * b).sum::<f64>())
+            .zip(&idle)
+            .map(|(row, t)| t + row.iter().zip(p).map(|(a, b)| a * b).sum::<f64>())
             .collect()
     };
     let mut eval = |t: &[f64]| -> Result<Vec<f64>> {
@@ -253,7 +256,7 @@ pub fn solve_network_coupled(
         Ok(())
     };
 
-    let mut t_j = vec![t_ambient; nd];
+    let mut t_j: Vec<f64> = device_nodes.iter().map(|&n| idle[n]).collect();
     let mut prev: Option<(Vec<f64>, Vec<f64>)> = None; // (iterate, target) of the last iteration
     let mut growth = 0usize;
     for iterations in 1..=o.max_iter {
