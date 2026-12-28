@@ -194,18 +194,39 @@ impl Receiver {
         })
     }
 
+    /// Numbers of the harmonics that pass the filter at the tuned frequency `f_t` in Hz, first and last.
+    fn passed(&self, f_t: f64) -> [usize; 2] {
+        let reach = FILTER_REACH * self.band.bandwidth;
+        [
+            ((f_t - reach) / self.f_0).ceil().max(1.0) as usize,
+            ((f_t + reach) / self.f_0).floor() as usize,
+        ]
+    }
+
+    /// Part that the filter tuned to `f_t` in Hz passes of the amplitude of harmonic `k`.
+    fn pass(&self, f_t: f64, k: usize) -> f64 {
+        let d = (k as f64 * self.f_0 - f_t) / (0.5 * self.band.bandwidth);
+        (-(d * d)).exp2()
+    }
+
+    /// Sum of the squares of the filtered harmonics in V² at the tuned frequency `f_t` in Hz, twice the
+    /// mean square of the filtered signal. `line` as for [`Self::read`].
+    pub(super) fn power(&self, f_t: f64, line: impl Fn(usize) -> Complex) -> f64 {
+        let [first, last] = self.passed(f_t);
+        (first..=last)
+            .map(|k| (line(k).abs() * self.pass(f_t, k)).powi(2))
+            .sum()
+    }
+
     /// Filtered signal in V (peak) over one period at the tuned frequency `f_t` in Hz (finite, > 0),
     /// against a carrier close to it. `line(k)` is the phasor (peak, in V) of the harmonic k ≥ 1.
     fn filtered(&self, f_t: f64, line: impl Fn(usize) -> Complex) -> Vec<Complex> {
         let n = self.fft.n();
-        let reach = FILTER_REACH * self.band.bandwidth;
-        let first = ((f_t - reach) / self.f_0).ceil().max(1.0) as usize;
-        let last = ((f_t + reach) / self.f_0).floor() as usize;
+        let [first, last] = self.passed(f_t);
         let mut z = vec![Complex::ZERO; n];
         for k in first..=last {
-            let d = (k as f64 * self.f_0 - f_t) / (0.5 * self.band.bandwidth);
             // The transform has e^(−j…): with the lines in reverse it sums e^(+j…), so time runs forward.
-            z[(n - (k - first) % n) % n] = line(k) * (-(d * d)).exp2();
+            z[(n - (k - first) % n) % n] = line(k) * self.pass(f_t, k);
         }
         self.fft.forward(&mut z);
         z

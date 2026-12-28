@@ -8,7 +8,9 @@ use super::long::long_emission;
 use super::receiver::{ReceiverSpectrum, FILTER_REACH};
 use super::{harmonics, Disturbance, Trace, BANDWIDTH, F_MAX};
 use crate::circuit::ac::Complex;
-use crate::circuit::detailed::{DetailWindow, DetailedOptions, WindowDevice, WindowIgbt};
+use crate::circuit::detailed::{
+    DetailWindow, DetailedOptions, DetailedResult, WindowDevice, WindowIgbt,
+};
 use crate::circuit::monodromy::periodic_start;
 use crate::circuit::{
     periodic_steady_state_observed, Circuit, Control, Element, ElementKind, NodeId, PeriodicMode,
@@ -40,7 +42,7 @@ const START_REL_TOL: f64 = 1e-6;
 pub(super) const START_ROUNDS: usize = 12;
 
 /// Largest number of steps of a run (count).
-const MAX_STEPS: usize = 3_000_000;
+pub(super) const MAX_STEPS: usize = 3_000_000;
 
 /// The nodes at which the disturbance voltage is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,7 +250,7 @@ pub fn conducted_emission(
 /// tolerance of the first try; the second has the one of `opts`. Then both start without
 /// currents: drawn currents that do not fit together (an inductor with a current in series with a
 /// choke without one) would have to jump.
-fn steady_start(
+pub(super) fn steady_start(
     c: &Circuit,
     period: f64,
     opts: &PeriodicOptions,
@@ -428,60 +430,34 @@ pub fn conducted_emission_with(
         }
         EdgeModel::Real(real) => {
             let start = quiet_instant(c, &ideal, recorded, period, real.t_dead, QUIET_TIME)?;
-            let window = DetailWindow {
-                t_start: start,
-                t_stop: start + last + period,
-                t_dead: real.t_dead,
-                devices: real.devices.clone(),
-            };
             let mut linear = with_stray(c, &real.stray)?;
-            let detailed = window.circuit_with(&linear, &ideal, &extras.igbts)?;
+            let to = start + last + period;
+            let r = real_edges_run(
+                &linear,
+                &ideal,
+                real,
+                &extras.igbts,
+                [start, to],
+                h_max,
+                observer,
+            )?;
             linear.elements.retain(|e| !e.is_switched());
-            let mut o = DetailedOptions::new(window.t_start, window.t_stop);
-            o.h_max = h_max;
-            o.rel_tol = real.rel_tol;
-            o.max_steps = MAX_STEPS;
-            let r = detailed.run_observed(&o, observer)?;
             // The nodes of `c` keep their numbers.
             let v = voltages(&r.node_voltages, r.times.len());
             let i = currents(&r.elements, &r.element_currents)?;
             for d in &r.devices {
-                let to = start + last + period;
                 let e = r.heat_between(&d.name, to - period, to).unwrap_or(0.0);
                 losses.push(DeviceLoss {
                     element: d.name.clone(),
                     p: e / period,
                 });
             }
-            let devices = r
-                .devices
-                .iter()
-                .filter_map(|d| {
-                    // A device sits with its body diode, package and driver between the terminals
-                    // of the element whose name it has.
-                    let e = c.elements.iter().find(|e| e.name == d.name)?;
-                    // The current of a diode model counts from the cathode to the anode.
-                    let diode = matches!(e.kind, ElementKind::Diode { .. });
-                    let sign = if diode { -1.0 } else { 1.0 };
-                    Some(Port {
-                        a: e.a,
-                        b: e.b,
-                        v: across(e, &r.node_voltages, r.times.len()),
-                        i: d.i_d.iter().map(|i| sign * i).collect(),
-                    })
-                })
-                .collect();
+            let devices = device_ports(c, &r);
             (start, r.times, v, i, r.steps_accepted, linear, devices)
         }
     };
-    let constant = |e: &Element| match &e.kind {
-        ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) => {
-            matches!(w, Waveform::Dc { .. })
-        }
-        _ => true,
-    };
     // Other sources would need phasors of their own.
-    let by_harmonics = !devices.is_empty() && linear.elements.iter().all(constant);
+    let by_harmonics = !devices.is_empty() && linear.elements.iter().all(is_constant);
     // The receiver reads lines beyond the end of the range, too.
     let reads = 1.0 / period < super::F_0_LINES * (1.0 - 1e-6);
     let beyond = if reads { FILTER_REACH * BANDWIDTH } else { 0.0 };
@@ -573,6 +549,64 @@ pub fn conducted_emission_with(
     })
 }
 
+/// Run of the circuit `c` with the real devices of `real` and `igbts` over `[from, to]` in s, started from
+/// the state of the run `ideal` of the same circuit, with steps of at most `h_max` in s.
+pub(super) fn real_edges_run(
+    c: &Circuit,
+    ideal: &SwitchingResult,
+    real: &RealEdges,
+    igbts: &[WindowIgbt],
+    [from, to]: [f64; 2],
+    h_max: f64,
+    observer: &mut dyn FnMut(Progress) -> Control,
+) -> Result<DetailedResult> {
+    let window = DetailWindow {
+        t_start: from,
+        t_stop: to,
+        t_dead: real.t_dead,
+        devices: real.devices.clone(),
+    };
+    let mut o = DetailedOptions::new(from, to);
+    o.h_max = h_max;
+    o.rel_tol = real.rel_tol;
+    o.max_steps = MAX_STEPS;
+    window
+        .circuit_with(c, ideal, igbts)?
+        .run_observed(&o, observer)
+}
+
+/// The waveforms of the real devices of `r` at the terminals that the elements of the same names have in `c`.
+pub(super) fn device_ports(c: &Circuit, r: &DetailedResult) -> Vec<Port> {
+    let v = |n: NodeId, k: usize| n.0.checked_sub(1).map_or(0.0, |j| r.node_voltages[j][k]);
+    r.devices
+        .iter()
+        .filter_map(|d| {
+            // A device sits with its body diode, package and driver between the terminals of the
+            // element whose name it has.
+            let e = c.elements.iter().find(|e| e.name == d.name)?;
+            // The current of a diode model counts from the cathode to the anode.
+            let diode = matches!(e.kind, ElementKind::Diode { .. });
+            let sign = if diode { -1.0 } else { 1.0 };
+            Some(Port {
+                a: e.a,
+                b: e.b,
+                v: (0..r.times.len()).map(|k| v(e.a, k) - v(e.b, k)).collect(),
+                i: d.i_d.iter().map(|i| sign * i).collect(),
+            })
+        })
+        .collect()
+}
+
+/// True if the element is no source, or a constant one.
+pub(super) fn is_constant(e: &Element) -> bool {
+    match &e.kind {
+        ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) => {
+            matches!(w, Waveform::Dc { .. })
+        }
+        _ => true,
+    }
+}
+
 /// One evaluated period.
 struct Evaluated {
     disturbance: Disturbance,
@@ -594,7 +628,7 @@ pub(super) fn bad(m: String) -> Error {
 /// The middle of the longest pause between two edges of the switches of `c` in a period of `run`
 /// from `from` (s, a multiple of `period`) on, as a time in the period in s. It must be `quiet`
 /// (s) away from the edges. A turn-on edge ends `t_dead` (s) later. 0 without any edge.
-fn quiet_instant(
+pub(super) fn quiet_instant(
     c: &Circuit,
     run: &SwitchingResult,
     from: f64,
@@ -678,7 +712,13 @@ pub(super) fn with_stray(c: &Circuit, stray: &[StrayInductance]) -> Result<Circu
 
 /// [`slice`] without the gap between its end and its start, which is returned as well: a straight line
 /// over the period that is 0 at the part `zero` of it.
-fn closed(t: &[f64], y: &[f64], from: f64, period: f64, zero: f64) -> (Vec<f64>, Vec<f64>, f64) {
+pub(super) fn closed(
+    t: &[f64],
+    y: &[f64],
+    from: f64,
+    period: f64,
+    zero: f64,
+) -> (Vec<f64>, Vec<f64>, f64) {
     let (t, mut y) = slice(t, y, from, period);
     let gap = y[y.len() - 1] - y[0];
     for (x, y) in t.iter().zip(&mut y) {
