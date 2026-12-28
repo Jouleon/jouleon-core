@@ -143,7 +143,7 @@ impl Receiver {
         let mut z = vec![Complex::ZERO; n];
         for k in first..=last {
             let d = (k as f64 * self.f_0 - f_t) / (0.5 * BANDWIDTH);
-            // The transform has e^(−j…): the lines run backwards, which only mirrors the time.
+            // The transform has e^(−j…): with the lines in reverse it sums e^(+j…), so time runs forward.
             z[(n - (k - first) % n) % n] = line(k) * (-(d * d)).exp2();
         }
         self.fft.forward(&mut z);
