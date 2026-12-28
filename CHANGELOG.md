@@ -4,6 +4,21 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.0] - 2026-12-28
+
+### Added
+
+- Measuring receiver according to CISPR 16-1-1, band B (`emc::Receiver`, `ReceiverSpectrum`): peak,
+  quasi-peak and average reading of a line spectrum (jouleon/jouleon#448).
+- Conducted emission of circuits that repeat with 10 Hz to 20 kHz, such as sine PWM, PFC and mains
+  rectifiers, with ideal and with real edges: the period is calculated piece by piece and read by the
+  receiver (`EmissionDetail::receiver`, jouleon/jouleon#448).
+- Module `power`: `signal_spectrum` (harmonics, THD relative to the fundamental and to the RMS value),
+  `power_figures` (P, S, Q1, cos φ1, power factor) and `total_power` of several phases
+  (jouleon/jouleon#419, #420).
+- Module `mains`: harmonic currents next to a table of limits, with THC and PWHC
+  (jouleon/jouleon#449).
+
 ## [3.9.0] - 2026-12-28
 
 ### Added
