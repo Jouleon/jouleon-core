@@ -20,10 +20,18 @@
 //! strength are RMS values.
 //!
 //! **The bench at 1 m.** An endless plane 50 mm below a cable cancels most of its field, and without a
-//! plane nothing is cancelled: the two cases lie 5 to 25 dB apart. The plane of a real bench ends 100 mm
+//! plane nothing is cancelled: the two cases mostly lie 5 to 25 dB apart, and near a minimum of the field
+//! much more, where the case with plane can also be the higher one. The plane of a real bench ends 100 mm
 //! in front of the cable. A calculation of such a plane as a wire grid (NEC-2, `tests/nec2/radiated_cable.py`) gives values
 //! mostly within 10 dB of the case with plane, so the highest case is a cautious one, above all below
 //! 100 MHz.
+//!
+//! **Unknown far end.** The field of every lossless termination lies between those of the three far ends
+//! together: a physics review found an excess of at most 0.02 dB at 1 m, 3 m and 10 m.
+//!
+//! **Zeros.** A cable with a known far end has frequencies at which its ideal current cancels at the point of the
+//! antenna. A real antenna of finite size does not see them, so narrow minima of the field and narrow maxima of the
+//! allowed current must not be used.
 //!
 //! **What the result is.** Real cables are not straight, their far end is rarely known, and the
 //! ground plane of a test bench is neither endless nor absent. The estimate calculates the cases that
@@ -55,6 +63,12 @@ pub const F_MAX: f64 = 300e6;
 /// Longest cable in m.
 pub const MAX_LENGTH: f64 = 10.0;
 
+/// Shortest cable in m.
+pub const MIN_LENGTH: f64 = 0.01;
+
+/// Smallest height of a source above the plane or the floor in m.
+pub const MIN_HEIGHT: f64 = 1e-3;
+
 /// Height of the antenna above the plane of the bench in m ([`Site::Bench`]).
 pub const BENCH_ANTENNA_HEIGHT: f64 = 0.1;
 
@@ -82,8 +96,8 @@ const PER_DISTANCE: f64 = 12.0;
 /// Largest step of the azimuth in rad (15°).
 const AZIMUTH_STEP: f64 = PI / 12.0;
 
-/// Largest diameter of a loop as a part of the wavelength (dimensionless), so that its current is
-/// the same everywhere.
+/// Largest diameter of a loop as a part of the wavelength (dimensionless). The current of a loop of this size
+/// is no longer the same everywhere, but its largest far field still changes by less than 0.1 dB.
 const LOOP_PER_WAVELENGTH: f64 = 0.1;
 
 /// Largest diameter of a loop as a part of the antenna distance (dimensionless).
@@ -110,7 +124,8 @@ fn cross(a: Vec3, b: Vec3) -> Vec3 {
 
 /// e^(−jx).
 fn turn(x: f64) -> Complex {
-    Complex::new(x.cos(), -x.sin())
+    let (sin, cos) = x.sin_cos();
+    Complex::new(cos, -sin)
 }
 
 /// Factors a (Ω/m²) and b (Ω/m⁴) of the field of a short element, E = I·[dl·a − r·(r·dl)·b]; see
@@ -241,7 +256,7 @@ impl AntennaSetup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
-    /// Straight at a constant height.
+    /// Straight at a constant height. A far end that is not open goes down to the floor.
     Horizontal,
     /// Straight down from its height; what is longer lies on the floor, where the floor cancels its
     /// field.
@@ -268,9 +283,10 @@ const FAR_ENDS: [FarEnd; 3] = [FarEnd::Low, FarEnd::Open, FarEnd::Matched];
 /// A cable with common-mode current.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Cable {
-    /// Length in m (> 0, at most [`MAX_LENGTH`]).
+    /// Length in m ([`MIN_LENGTH`] to [`MAX_LENGTH`]). A horizontal cable whose far end is not open goes down to
+    /// the plane or the floor there; this piece is not part of the length.
     pub length: f64,
-    /// Height above the plane or the floor in m (> 0, at most 4); `None`:
+    /// Height above the plane or the floor in m ([`MIN_HEIGHT`] to 4); `None`:
     /// [`AntennaSetup::default_height`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<f64>,
@@ -295,7 +311,7 @@ impl Cable {
 
     /// Checks the ranges documented on the fields ([`Error::InvalidParameter`]).
     pub fn validate(&self) -> Result<()> {
-        in_range("cable length", self.length, f64::MIN_POSITIVE, MAX_LENGTH)?;
+        in_range("cable length", self.length, MIN_LENGTH, MAX_LENGTH)?;
         check_height("cable", self.height)
     }
 }
@@ -306,7 +322,7 @@ pub struct Loop {
     /// Enclosed area in m² (> 0). The diameter of a circle of this area is at most a fifth of the antenna
     /// distance and a tenth of the wavelength.
     pub area: f64,
-    /// Height above the plane or the floor in m (> 0, at most 4); `None`:
+    /// Height above the plane or the floor in m ([`MIN_HEIGHT`] to 4); `None`:
     /// [`AntennaSetup::default_height`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<f64>,
@@ -330,6 +346,11 @@ impl Loop {
         2.0 * (self.area / PI).sqrt()
     }
 
+    /// Smallest antenna distance in m for which the loop is small enough.
+    pub fn min_distance(&self) -> f64 {
+        self.diameter() / LOOP_PER_DISTANCE
+    }
+
     /// Highest frequency in Hz at which the loop is small: its diameter is a tenth of the wavelength.
     pub fn f_max(&self) -> f64 {
         LOOP_PER_WAVELENGTH * C_0 / self.diameter()
@@ -340,24 +361,14 @@ fn in_range(what: &str, x: f64, min: f64, max: f64) -> Result<()> {
     if x.is_finite() && (min..=max).contains(&x) {
         return Ok(());
     }
-    let from = if min < 1e-3 {
-        "> 0".to_string()
-    } else {
-        format!(">= {min}")
-    };
     Err(Error::InvalidParameter(format!(
-        "{what}: must be {from} and <= {max} m, got {x}"
+        "{what}: must be >= {min} and <= {max} m, got {x}"
     )))
 }
 
 fn check_height(what: &str, h: Option<f64>) -> Result<()> {
     h.map_or(Ok(()), |h| {
-        in_range(
-            &format!("height of the {what}"),
-            h,
-            f64::MIN_POSITIVE,
-            MAX_HEIGHT,
-        )
+        in_range(&format!("height of the {what}"), h, MIN_HEIGHT, MAX_HEIGHT)
     })
 }
 
@@ -581,7 +592,7 @@ fn polarisations(antenna: Vec3) -> [Vec3; 2] {
 }
 
 /// Largest field in V/m per ampere at the positions of the antenna for each of `far_ends`. `parts` are the
-/// elements of a cable of `length` in m; `ground` adds their images in an ideal plane at z = 0.
+/// elements of a cable, `length` its whole way in m with the pieces down to the plane; `ground` adds their images in an ideal plane at z = 0.
 ///
 /// The currents of all far ends are sums of cos(kd) and sin(kd), so the field is calculated for these
 /// two only.
@@ -639,9 +650,12 @@ fn largest_fields(
 /// ([`F_MIN`] to [`F_MAX`], ascending).
 ///
 /// The cases are every far end, every route on a test site, and the bench with and without its plane;
-/// what `cable` states reduces them. On the bench with plane the cable goes up from the plane at the converter, and down to it at
-/// a far end that is not open: these short vertical pieces radiate as much as the long horizontal one, which the
-/// plane nearly cancels.
+/// what `cable` states reduces them. A horizontal cable over a plane or a floor goes down to it at a far end that is
+/// not open, and on the bench it also comes up from the plane at the converter. These short vertical pieces
+/// radiate as much as the long horizontal one, which the plane partly cancels.
+///
+/// The scan of height and direction finds the largest field up to about 0.2 dB (at most 1.2 dB with a source high
+/// above the floor and a short distance).
 ///
 /// Errors: [`Error::InvalidParameter`] for a cable, a setup or frequencies out of range.
 pub fn cable_transfer(cable: &Cable, setup: &AntennaSetup, f: &[f64]) -> Result<Transfer> {
@@ -668,8 +682,17 @@ pub fn cable_transfer(cable: &Cable, setup: &AntennaSetup, f: &[f64]) -> Result<
             let antennas = positions(cable, setup, route, lambda, &heights);
             for &ground in setup.grounds() {
                 let mut add = |points: &[Vec3], rest: f64, ends: &[FarEnd]| {
+                    if ends.is_empty() {
+                        return;
+                    }
                     let parts = elements(points, rest, step);
-                    out.extend(largest_fields(f, &parts, l, ends, ground, &antennas));
+                    let way = rest
+                        + points
+                            .windows(2)
+                            .map(|w| sub(w[1], w[0]))
+                            .map(|v| dot(v, v).sqrt())
+                            .sum::<f64>();
+                    out.extend(largest_fields(f, &parts, way, ends, ground, &antennas));
                 };
                 if route == Route::Down {
                     let down = l.min(h);
@@ -677,15 +700,17 @@ pub fn cable_transfer(cable: &Cable, setup: &AntennaSetup, f: &[f64]) -> Result<
                     continue;
                 }
                 let [a, b] = [-0.5, 0.5].map(|s| [s * l, 0.0, h]);
-                if ground && setup.site == Site::Bench {
-                    let [a_0, b_0] = [[a[0], 0.0, 0.0], [b[0], 0.0, 0.0]];
-                    let (open, closed): (Vec<_>, Vec<_>) =
-                        far_ends.iter().partition(|&&e| e == FarEnd::Open);
-                    add(&[a_0, a, b], 0.0, &open);
-                    add(&[a_0, a, b, b_0], 0.0, &closed);
-                } else {
+                if !ground {
                     add(&[a, b], 0.0, &far_ends);
+                    continue;
                 }
+                let [a_0, b_0] = [[a[0], 0.0, 0.0], [b[0], 0.0, 0.0]];
+                let (open, closed): (Vec<_>, Vec<_>) =
+                    far_ends.iter().partition(|&&e| e == FarEnd::Open);
+                // The converter stands on the plane of a bench, but on the table of a test site.
+                let from = usize::from(setup.site == Site::TestSite);
+                add(&[a_0, a, b][from..], 0.0, &open);
+                add(&[a_0, a, b, b_0][from..], 0.0, &closed);
             }
         }
         out
@@ -733,7 +758,7 @@ pub fn loop_transfer(source: &Loop, setup: &AntennaSetup, f: &[f64]) -> Result<T
     source.validate()?;
     setup.validate()?;
     check_frequencies(f)?;
-    if source.diameter() > LOOP_PER_DISTANCE * setup.distance {
+    if source.min_distance() > setup.distance {
         return Err(Error::InvalidParameter(format!(
             "a loop of {} m² is too large for an antenna distance of {} m",
             source.area, setup.distance
@@ -807,4 +832,42 @@ pub fn dbua(i: f64) -> f64 {
 /// RMS current in A of the level `level` in dBµA: the inverse of [`dbua`].
 pub fn from_dbua(level: f64) -> f64 {
     1e-6 * 10f64.powf(level / 20.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The distribution of the current is an assumption. NEC-2 (`tests/nec2/radiated_cable.py`) calculates it for a
+    /// wire of 1 mm radius over an endless plane that is fed at the converter. The field per largest current then is, in
+    /// dB(Ω/m), at 1 m from a cable of 1.5 m at 30, 50, 75, 100, 150, 200 and 300 MHz.
+    ///
+    /// Tolerance: 0.5 dB, and 5 dB where the field is near a minimum and small differences of the current
+    /// decide: from 200 MHz on, the minima of the two wires lie at slightly different frequencies.
+    #[test]
+    fn current_distribution_of_nec2() {
+        let nec = [
+            (FarEnd::Low, [3.6, 10.0, 17.4, 21.2, 17.8, -15.4, 29.1]),
+            (FarEnd::Open, [10.6, 9.5, 8.8, -1.6, 19.7, 4.8, 12.2]),
+        ];
+        let (h, x) = (BENCH_HEIGHT, 0.75);
+        let points = [[-x, 0.0, 0.0], [-x, 0.0, h], [x, 0.0, h], [x, 0.0, 0.0]];
+        let antenna = [[0.0, 1.0, BENCH_ANTENNA_HEIGHT]];
+        for (end, want) in nec {
+            let (points, way) = match end {
+                FarEnd::Open => (&points[..3], 1.5 + h),
+                _ => (&points[..], 1.5 + 2.0 * h),
+            };
+            for (f, want) in [30e6, 50e6, 75e6, 100e6, 150e6, 200e6, 300e6]
+                .into_iter()
+                .zip(want)
+            {
+                let parts = elements(points, 0.0, 0.02);
+                let e = largest_fields(f, &parts, way, &[end], true, &antenna)[0];
+                let got = 20.0 * e.log10();
+                let tol = if f < 200e6 { 0.5 } else { 5.0 };
+                assert!((got - want).abs() < tol, "{end:?} {f}: {got} {want}");
+            }
+        }
+    }
 }

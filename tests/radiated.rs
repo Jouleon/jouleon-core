@@ -126,8 +126,9 @@ fn wire_x(k: f64, a: f64, b: f64, ends: [(Complex, Complex); 2], p: Vec3) -> Com
     (term(b, ends[1]) - term(a, ends[0])) * Complex::new(0.0, -ETA_0 / k)
 }
 
-/// A cable over the floor of a test site, broadside, against the closed form with an image: the
-/// largest horizontal field over the antenna height for each far end.
+/// A cable against the closed form of a wire: the sum of the elements for each far end, and an open cable over the
+/// floor of a test site, broadside, with its image (the largest horizontal field over the antenna height). Other
+/// far ends go down to the floor there: `independent_calculation_with_potentials`.
 #[test]
 fn cable_against_the_closed_form_of_a_wire() {
     for length in [0.3, 1.5, 4.0] {
@@ -164,7 +165,12 @@ fn cable_against_the_closed_form_of_a_wire() {
                     height: Some(0.8),
                     length,
                 };
-                for r in [3.0, 10.0] {
+                let distances: &[f64] = if end == FarEnd::Open {
+                    &[3.0, 10.0]
+                } else {
+                    &[]
+                };
+                for &r in distances {
                     let setup = AntennaSetup {
                         distance: r,
                         site: Site::TestSite,
@@ -178,8 +184,8 @@ fn cable_against_the_closed_form_of_a_wire() {
                     let broadside = (0..=600)
                         .map(|i| field(1.0 + 0.005 * f64::from(i)))
                         .fold(0.0, f64::max);
-                    // Other directions and the vertical component can only give more; for a short
-                    // cable broadside is the maximum of the horizontal one.
+                    // Other directions and the vertical component can only give more. The upper side is
+                    // checked in `independent_calculation_with_potentials`.
                     let more = got.high[0] - db(broadside);
                     assert!(more > -0.15, "{length} {f} {end:?} {r}: {more}");
                     assert_eq!(got.low, got.high);
@@ -240,7 +246,7 @@ fn bench_with_and_without_a_plane() {
     }
 }
 
-/// Values of `tests/reference/emc/radiated-cable/oracle.py` of jouleon/jouleon in dB(Ω/m) for a cable of 1.5 m: another
+/// Values of `tests/reference/emc/radiated-cable/oracle.py --table` of jouleon/jouleon in dB(Ω/m) for a cable of 1.5 m: another
 /// formulation (vector potential of the current, scalar potential of its charge), other quadrature.
 /// Far ends in the order low, open, matched.
 #[test]
@@ -263,7 +269,7 @@ fn independent_calculation_with_potentials() {
     };
     // Bench with and without its plane: which one is lower depends on far end and frequency.
     let bench = [
-        (30e6, [3.74, 10.81, 10.08], [27.87, 23.86, 28.87]),
+        (30e6, [3.74, 10.62, 10.08], [27.87, 23.86, 28.87]),
         (100e6, [21.14, -1.48, 21.19], [2.28, 33.61, 33.61]),
         (300e6, [29.04, 7.63, 29.49], [0.85, 33.61, 33.61]),
     ];
@@ -275,23 +281,23 @@ fn independent_calculation_with_potentials() {
     let site = [
         (
             30e6,
-            [10.47, 6.46, 11.48],
+            [17.18, 6.46, 18.47],
             [15.26, 15.44, 17.52],
-            [-1.81, -5.82, -0.80],
+            [8.94, -5.82, 9.22],
             [6.97, 7.16, 9.24],
         ),
         (
             100e6,
-            [18.52, 28.36, 28.96],
+            [28.22, 28.36, 29.48],
             [23.88, 25.15, 27.65],
-            [8.05, 16.19, 17.48],
+            [16.13, 16.19, 18.94],
             [15.29, 16.23, 18.88],
         ),
         (
             300e6,
-            [29.36, 32.14, 36.78],
+            [31.85, 32.14, 36.55],
             [27.02, 26.20, 27.89],
-            [20.53, 23.07, 27.82],
+            [22.87, 23.07, 27.78],
             [17.19, 10.76, 17.95],
         ),
     ];
@@ -307,23 +313,54 @@ fn independent_calculation_with_potentials() {
     }
 }
 
-/// The current distribution is an assumption. NEC-2 (`tests/nec2/radiated_cable.py`) calculates it for a
-/// wire of 1 mm radius over an ideal plane that is fed at the converter; the field per largest current then is, in
-/// dB(Ω/m), at 1 m from a cable of 1.5 m:
+/// The largest current is the stated one on the whole way of the current, the piece up from the plane included.
+/// Values of `bench()` in the same `oracle.py` for an open cable at 30 MHz, with and without plane, in dB(Ω/m).
 #[test]
-fn current_distribution_of_nec2() {
-    let f = [30e6, 50e6, 75e6, 150e6];
-    for (end, want) in [
-        (FarEnd::Low, [3.6, 10.0, 17.4, 17.8]),
-        (FarEnd::Open, [10.6, 9.5, 8.8, 19.7]),
+fn a_short_open_cable_high_above_the_plane() {
+    for (length, height, want) in [
+        (0.2, 0.3, [11.72, 23.43]),
+        (0.1, 1.0, [-1.19, 26.91]),
+        (0.01, 0.05, [-13.67, 7.23]),
     ] {
         let cable = Cable {
-            far_end: Some(end),
-            ..Cable::new(1.5)
+            length,
+            height: Some(height),
+            route: None,
+            far_end: Some(FarEnd::Open),
         };
-        let t = cable_transfer(&cable, &AntennaSetup::BENCH_1_M, &f).unwrap();
-        for (got, want) in t.low.iter().zip(want) {
-            assert!((got - want).abs() < 0.5, "{end:?}: {got} {want}");
+        let t = cable_transfer(&cable, &AntennaSetup::BENCH_1_M, &[30e6]).unwrap();
+        for (got, want) in [t.low[0], t.high[0]].into_iter().zip(want) {
+            assert!((got - want).abs() < 0.1, "{length}: {got} {want}");
+        }
+    }
+}
+
+/// A square loop of four wires over the plane or the floor, only from the vector potential of its current
+/// (`tests/reference/emc/radiated-cable/oracle.py --table` of jouleon/jouleon), in dB(Ω/m): bench with and without
+/// plane, 3 m, 10 m.
+#[test]
+fn loop_with_its_image() {
+    let source = Loop {
+        area: 1e-3,
+        height: None,
+    };
+    for (f, bench, at_3, at_10) in [
+        (30e6, [-33.08, -27.17], -42.40, -52.55),
+        (100e6, [-16.74, -10.82], -23.42, -31.84),
+        (300e6, [1.55, 7.48], -3.31, -13.37),
+    ] {
+        let get = |setup| {
+            let t = loop_transfer(&source, &setup, &[f]).unwrap();
+            [t.low[0], t.high[0]]
+        };
+        for (got, want) in [
+            (get(AntennaSetup::BENCH_1_M), bench),
+            (get(AntennaSetup::SITE_3_M), [at_3; 2]),
+            (get(AntennaSetup::SITE_10_M), [at_10; 2]),
+        ] {
+            for (got, want) in got.into_iter().zip(want) {
+                assert!((got - want).abs() < 0.1, "{f}: {got} {want}");
+            }
         }
     }
 }
@@ -400,29 +437,14 @@ fn loops_that_are_not_small_are_refused() {
     assert!(loop_transfer(&source(1.0), &AntennaSetup::SITE_10_M, &f).is_err());
 }
 
-/// A loop over the floor at 10 m: directly and by its image, which adds up at most to twice the free field.
-#[test]
-fn loop_over_the_floor() {
-    let source = Loop {
-        area: 1e-3,
-        height: None,
-    };
-    for f in FREQUENCIES {
-        let t = loop_transfer(&source, &AntennaSetup::SITE_10_M, &[f]).unwrap();
-        let free = loop_field(f, [0.0, 0.0, 1e-3], [0.0, 10.0, 0.0])[0].abs();
-        let more = t.high[0] - db(free);
-        assert!((-1.0..6.03).contains(&more), "{f}: {more}");
-    }
-}
-
 #[test]
 fn bad_input_is_an_error() {
     let f = [30e6, 100e6];
     let setup = AntennaSetup::SITE_3_M;
-    for length in [0.0, -1.0, f64::NAN, 11.0, f64::INFINITY] {
+    for length in [0.0, 1e-300, -1.0, f64::NAN, 11.0, f64::INFINITY] {
         assert!(cable_transfer(&Cable::new(length), &setup, &f).is_err());
     }
-    for height in [0.0, f64::NAN, 5.0] {
+    for height in [0.0, 1e-20, f64::NAN, 5.0] {
         let cable = Cable {
             height: Some(height),
             ..Cable::new(1.0)
