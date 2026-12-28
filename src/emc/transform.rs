@@ -97,10 +97,15 @@ pub(crate) struct TrainPlan {
 }
 
 impl TrainPlan {
+    /// Points of the transform of one train for `n` harmonics (count), 16 bytes each.
+    pub fn size(n: usize) -> usize {
+        let size = (2.0 * OVERSAMPLING * (n + 1) as f64) as usize;
+        size.max(2 * WIDTH).next_power_of_two()
+    }
+
     /// For the harmonics 1 to `n` (≥ 1) of `period` in s (> 0).
     pub fn new(period: f64, n: usize) -> Self {
-        let size = (2.0 * OVERSAMPLING * (n + 1) as f64) as usize;
-        let size = size.max(2 * WIDTH).next_power_of_two();
+        let size = Self::size(n);
         let sigma = size as f64 / (2.0 * (n + 1) as f64);
         let beta = 0.97 * PI * WIDTH as f64 * (1.0 - 0.5 / sigma);
         // φ̂(k) = Σ_x φ(2x/w)·cos(2πkx/size) by the trapezoidal rule, which converges geometrically:

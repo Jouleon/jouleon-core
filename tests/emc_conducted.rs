@@ -565,3 +565,38 @@ fn a_circuit_without_a_unique_dc_state() {
     let mean = harmonics(&parallel.run.times, i, 1).unwrap().mean;
     assert!((mean / 2.5 - 1.0).abs() < 1e-3, "{mean}");
 }
+
+/// A pulsed load on the lines of the half bridge, 5 A with 10 kHz: the circuit repeats with 10 kHz, and
+/// the lines between the multiples of 100 kHz come from the load alone, with ideal and with real
+/// edges.
+#[test]
+fn a_pulsed_current_source_counts_with_real_edges() {
+    let (mut c, ports, mut real) = half_bridge(false);
+    let node = |name: &str| NodeId(c.nodes.iter().position(|n| n == name).unwrap() + 1);
+    let (p1, n1) = (node("p1"), node("n1"));
+    // Edges of 100 ns, for more periods than the calculation needs.
+    let edges = (0..10).flat_map(|k| {
+        let t = k as f64 * 100e-6;
+        [(10e-6, 0.0), (10.1e-6, 5.0), (43e-6, 5.0), (43.1e-6, 0.0)].map(|(x, i)| (t + x, i))
+    });
+    let pulse = Waveform::Pwl {
+        points: edges.collect(),
+    };
+    c.current_source("Ipulse", p1, n1, pulse);
+    // The same circuit for both: without the inductance of the capacitors.
+    real.stray.clear();
+    let mut o = EmissionOptions::new(100e-6);
+    o.f_max = 1e6;
+    let ideal = conducted_emission(&c, ports, &o, &mut |_| Control::Continue).unwrap();
+    o.edges = EdgeModel::Real(Box::new(real));
+    let real = conducted_emission(&c, ports, &o, &mut |_| Control::Continue).unwrap();
+    for f in [170e3, 250e3, 340e3] {
+        let at = |r: &EmissionRun| {
+            let k = r.disturbance.f.iter().position(|x| (x - f).abs() < 1.0);
+            r.disturbance.differential[k.unwrap()]
+        };
+        let (a, b) = (at(&ideal), at(&real));
+        println!("{f}: {a:.2} {b:.2}");
+        assert!((a - b).abs() < 0.5, "{f}: {a} {b}");
+    }
+}

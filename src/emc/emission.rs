@@ -50,7 +50,8 @@ pub enum Trace {
 pub struct Disturbance {
     /// Fundamental frequency in Hz.
     pub f_0: f64,
-    /// Frequencies of the lines in Hz, ascending, all multiples of `f_0`.
+    /// Frequencies in Hz, ascending: lines at multiples of `f_0`, or the tuned frequencies of a receiver for
+    /// a period longer than 1/[`super::F_0_MIN`].
     pub f: Vec<f64>,
     /// Level of line 1 in dBµV (RMS).
     pub line_1: Vec<f64>,

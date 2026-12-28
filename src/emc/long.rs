@@ -51,6 +51,9 @@ const MAX_SEGMENTS: usize = 200_000;
 /// Largest number of steps with real edges (count).
 const MAX_STEPS: usize = 40_000_000;
 
+/// Most points of the transforms of all sources together (count), 1 GiB.
+const MAX_TRAIN_POINTS: usize = 1 << 26;
+
 /// Points per switching cycle that are kept of a waveform with real edges (count).
 const KEPT_PER_CYCLE: f64 = 500.0;
 
@@ -425,6 +428,15 @@ pub(super) fn long_emission(
 
     let reach = FILTER_REACH * BANDWIDTH;
     let n = ((opts.f_max + reach) * period).ceil() as usize;
+    let trains = drives.len() * if real.is_none() { 2 } else { 1 };
+    if trains.saturating_mul(TrainPlan::size(n)) > MAX_TRAIN_POINTS {
+        return Err(Error::Unsupported(format!(
+            "a period of {period} s with {} switches and sources up to {} Hz needs too much memory: \
+             take a lower highest frequency",
+            drives.len(),
+            opts.f_max
+        )));
+    }
     let plan = TrainPlan::new(period, n);
     let corners = drives
         .iter()
@@ -539,11 +551,23 @@ pub(super) fn long_emission(
             o.max_steps = MAX_STEPS;
             let mut taker = Taker::new(from + settle, period);
             let mut wanted: Option<Vec<usize>> = None;
+            // Current sources of the circuit by their index there: the index in the run.
+            let mut feeds: Vec<(usize, usize)> = Vec::new();
             let mut names = Vec::new();
             let r = detailed.run_in_pieces(&o, observer, &mut |r: &DetailedResult| {
                 if wanted.is_none() {
                     wanted = Some(kept_currents(&extras.currents, &r.elements)?);
                     names = r.devices.iter().map(|d| d.name.clone()).collect();
+                    for d in &drives {
+                        let DriveKind::Source { run, .. } = &d.kind else {
+                            continue;
+                        };
+                        let e = &c.elements[*run];
+                        if matches!(e.kind, ElementKind::CurrentSource(_)) {
+                            let j = kept_currents(std::slice::from_ref(&e.name), &r.elements)?;
+                            feeds.push((*run, j[0]));
+                        }
+                    }
                 }
                 let (v, i) = (&r.node_voltages, &r.element_currents);
                 let mut y = Vec::new();
@@ -557,7 +581,11 @@ pub(super) fn long_emission(
                                 sign,
                                 r: r_d,
                             } => u - r_d * sign * r.devices[*device].i_d[k],
-                            _ => u,
+                            DriveKind::Source { run, .. } => {
+                                let feed = feeds.iter().find(|(j, _)| j == run);
+                                feed.map_or(u, |(_, j)| i[*j][k])
+                            }
+                            DriveKind::Ideal { .. } => u,
                         }
                     }));
                     y.extend(port(v, k));
