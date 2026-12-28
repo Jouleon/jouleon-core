@@ -487,6 +487,35 @@ fn partly_soft_edges_and_a_node_without_capacity() {
     assert!((x - y).abs() < 1e-3 * (y - T_A), "{x} != {y}");
 }
 
+/// Leg with a triangular current around zero: at every zero crossing the current changes from the diode of
+/// a position to its IGBT, whose current until then is the leakage of the off state. The channel conducts
+/// for a quarter of the period from 0 to Î = V·T/(8·L): mean Î/8, mean square Î²/12.
+#[test]
+fn igbt_takes_over_from_its_diode() {
+    let (v_dc, f_sw, l) = (600.0, 1e4, 1e-3);
+    let i_peak = v_dc / (8.0 * f_sw * l);
+    let mut c = Circuit::new();
+    let (dc, sw, out) = (c.add_node("dc"), c.add_node("sw"), c.add_node("out"));
+    c.voltage_source("Vdc", dc, GND, Waveform::Dc { value: v_dc });
+    let gate = Pwm::new(f_sw, 0.5);
+    c.igbt("T1", dc, sw, 0.9, 9e-3, 1e8, gate.clone(), 1.0, 6e-3);
+    c.igbt("T2", sw, GND, 0.9, 9e-3, 1e8, gate.complement(), 1.0, 6e-3);
+    c.inductor("L1", sw, out, l, -i_peak);
+    c.voltage_source("Vout", out, GND, Waveform::Dc { value: v_dc / 2.0 });
+    let devices = ["T1", "T2"].map(|n| device(n, Some((n, SwitchModel::Igbt(leg_igbt()))), None));
+    let th = own_paths(&two_stages(), 2);
+    let opts = SwitchingOptions::new(4.0 / f_sw, 0.02 / f_sw);
+    let r = run(&c, &devices, &th, 1.0 / f_sw, &opts, 0.0).unwrap();
+    let window = (0.0, 4.0 / f_sw);
+    let steady = circuit_losses(&c, &r.waveforms, window, &devices, &[25.0; 2]).unwrap();
+    // The forward drops of about 1 V change the slopes by 0.3 %.
+    let p = 0.9 * i_peak / 8.0 + 9e-3 * i_peak * i_peak / 12.0;
+    for d in r.losses.devices.iter().chain(&steady.devices) {
+        let got = d.losses.conduction;
+        assert!((got - p).abs() < 0.02 * p, "{got} W, expected {p} W");
+    }
+}
+
 #[test]
 fn refused_thermal_runs() {
     let c = conducting_diode(100.0);

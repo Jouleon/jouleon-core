@@ -28,6 +28,9 @@ All notable changes to `jouleon-core` are listed here. The format follows
 
 - Periodic steady state with a pulse source whose edge falls on the end of the period: rounding gave the
   source the value before or after the edge in turn, and the calculation ended with "no convergence".
+- Loss calculation of a circuit whose current changes from the antiparallel diode to its IGBT (current through
+  zero while the gate is on): the leakage of the off state at that instant was reported as "conducts reverse
+  current".
 
 ## [3.12.0] - 2026-12-28
 

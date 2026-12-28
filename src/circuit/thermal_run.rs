@@ -447,6 +447,10 @@ impl<'a> Integrator<'a> {
         mut heat: impl FnMut(usize, Heat, f64),
     ) -> Result<()> {
         let h = res.times[p] - res.times[p - 1];
+        if h <= 0.0 {
+            // A switching instant: no energy, and the first point is still the leakage of the off state.
+            return Ok(());
+        }
         for (k, (d, s)) in self.devices.iter().zip(on).enumerate() {
             let parts = [
                 (d.elements.0, s.switch, Heat::SwitchConduction),

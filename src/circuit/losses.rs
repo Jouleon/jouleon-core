@@ -293,8 +293,10 @@ pub(super) fn prepare(
         let i = &res.element_currents[j];
         let on = &res.on_states[j];
         let in_window = |k: usize| on[k] && res.times[k] > t_a && res.times[k - 1] < t_b;
+        // A segment without duration is a switching instant: its first point is still the leakage of the
+        // off state, not a current of the channel.
         let i_min = (1..i.len())
-            .filter(|&k| in_window(k))
+            .filter(|&k| in_window(k) && res.times[k] > res.times[k - 1])
             .map(|k| i[k].min(i[k - 1]))
             .fold(0.0, f64::min);
         Part {
