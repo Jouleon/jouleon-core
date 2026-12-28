@@ -75,7 +75,7 @@ pub struct CableGeometry {
     /// plane ([`super::radiated::Cable::way`]); [`MIN_LENGTH`] to 18 m.
     pub length: f64,
     /// Height of the wires above the plane in m (finite, at least twice the spacing). Line theory holds for
-    /// heights far below the wavelength, some 0.1 m at 300 MHz. A higher cable loses power by radiation: its
+    /// heights far below the wavelength ([`Self::LOW_HEIGHT`]). A higher cable loses power by radiation: its
     /// resonances are damped, and their calculated peaks are too high (at 0.8 m by about 10 to 15 dB).
     pub height: f64,
     /// Radius of a conductor in m (finite, > 0).
@@ -90,6 +90,10 @@ impl CableGeometry {
 
     /// Distance of two such wires with 0.8 mm of insulation that touch each other, in m.
     pub const SPACING: f64 = 3.4e-3;
+
+    /// Height in m up to which line theory holds at 300 MHz and the radiation hardly damps the cable: a tenth of
+    /// the wavelength.
+    pub const LOW_HEIGHT: f64 = 0.1;
 
     /// Two insulated wires of 2.5 mm² of the `length` and the `height` in m.
     pub const fn new(length: f64, height: f64) -> Self {
