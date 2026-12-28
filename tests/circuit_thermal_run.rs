@@ -101,6 +101,7 @@ fn run(
         update_interval: interval,
         start: ThermalStart::Ambient,
         average_from,
+        record_nodes: vec![0],
     };
     switching_transient_thermal(c, devices, th, &options, opts, None, None, &mut |_| {
         Control::Continue
@@ -133,6 +134,27 @@ fn constant_loss_follows_the_step_response() {
     assert!((r.losses.devices[0].losses.conduction - p).abs() < 1e-9);
     assert!((r.element_losses[0].conduction - p).abs() < 1e-9);
     assert_eq!((d.t_j_min, d.t_j_max), (T_A, *d.t_j.last().unwrap()));
+    // Node 0 is the junction itself.
+    assert_eq!(
+        (r.thermal.nodes[0].node, &r.thermal.nodes[0].t),
+        (0, &d.t_j)
+    );
+    // Over a window that starts between two points: ∫Z_th dt in closed form.
+    let (t_a, t_b) = (0.0504, 0.0716);
+    let area = |t: f64| -> f64 {
+        let e = &z.elements;
+        e.iter()
+            .map(|e| e.r * (t - e.tau * (1.0 - (-t / e.tau).exp())))
+            .sum()
+    };
+    let w = r.thermal.over(0, t_a, t_b).unwrap();
+    let mean = T_A + p * (area(t_b) - area(t_a)) / (t_b - t_a);
+    assert!((w.mean - mean).abs() < 1e-3, "{} != {mean}", w.mean);
+    assert!((w.min - (T_A + p * z.z_th(t_a))).abs() < 1e-3);
+    assert!((w.max - (T_A + p * z.z_th(t_b))).abs() < 1e-3);
+    for (k, a, b) in [(1, t_a, t_b), (0, t_b, t_a), (0, -1.0, t_a), (0, t_a, 1.0)] {
+        assert!(r.thermal.over(k, a, b).is_err());
+    }
 }
 
 /// r_F(T) = r·(1 + α(T − 25)) with one heat capacity: C·dT/dt = V₀I + r(T)·I² − (T − T_a)/R is linear,
@@ -369,7 +391,7 @@ fn phase_leg_of_a_b6_inverter() {
     assert!((r.losses.power.residual - l.power.residual).abs() < 1e-6);
 
     let w = c.switching_transient(&opts, None).unwrap();
-    let p = periodic_junction_temperature(&c, &w, &devices, &[25.0; 4], &th, t_sw).unwrap();
+    let p = periodic_junction_temperature(&c, &w, &devices, &[25.0; 4], &th, t_sw, &[0]).unwrap();
     let worst = LEG.compare(&p, &z, true);
     assert!(worst < 1e-3, "steady state: {worst} K");
     for (d, l) in p.devices.iter().zip(&l.devices) {
@@ -453,6 +475,7 @@ fn partly_soft_edges_and_a_node_without_capacity() {
             update_interval: 1e-5,
             start,
             average_from: t0,
+            record_nodes: Vec::new(),
         };
         let mut go = |_| Control::Continue;
         switching_transient_thermal(&c, &devices, &th, &o, &opts, x0, None, &mut go).unwrap()

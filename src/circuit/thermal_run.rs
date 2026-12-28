@@ -77,6 +77,10 @@ pub struct ThermalRunOptions {
     pub start: ThermalStart,
     /// The mean losses are those from this time in s to the end of the run (within the run).
     pub average_from: f64,
+    /// Nodes of the network whose temperatures over time are recorded besides those of the devices, e.g.
+    /// a heat sink (indices).
+    #[serde(default)]
+    pub record_nodes: Vec<usize>,
 }
 
 /// Junction temperature and loss of one device over time.
@@ -98,6 +102,58 @@ pub struct JunctionTrace {
     pub t_j_mean: f64,
 }
 
+/// Temperature of a node of the thermal network over time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeTrace {
+    /// Index of the node.
+    pub node: usize,
+    /// Temperature in °C at the times of the trace.
+    pub t: Vec<f64>,
+}
+
+/// Lowest, highest and mean value of a temperature over a time window.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TemperatureRange {
+    /// Lowest temperature in °C.
+    pub min: f64,
+    /// Highest temperature in °C.
+    pub max: f64,
+    /// Mean over time in °C.
+    pub mean: f64,
+}
+
+impl TemperatureRange {
+    /// Range of the temperatures `t` (°C) at the `times` (s, not decreasing) over the window from `from`
+    /// to `to` (s), linear between the points (trapezoidal rule).
+    fn of(times: &[f64], t: &[f64], from: f64, to: f64) -> Self {
+        let mut r = Self {
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            mean: 0.0,
+        };
+        let mut area = 0.0;
+        for p in 1..times.len() {
+            let (t0, t1) = (times[p - 1], times[p]);
+            if t1 < from || t0 > to {
+                continue;
+            }
+            let at = |x: f64| {
+                if t1 > t0 {
+                    t[p - 1] + (t[p] - t[p - 1]) * ((x - t0) / (t1 - t0)).clamp(0.0, 1.0)
+                } else {
+                    t[p]
+                }
+            };
+            let (a, b) = (at(from.max(t0)), at(to.min(t1)));
+            r.min = r.min.min(a).min(b);
+            r.max = r.max.max(a).max(b);
+            area += 0.5 * (a + b) * (to.min(t1) - from.max(t0));
+        }
+        r.mean = area / (to - from);
+        r
+    }
+}
+
 /// Junction temperatures of all devices over time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThermalTrace {
@@ -107,6 +163,29 @@ pub struct ThermalTrace {
     pub loss_interval: f64,
     /// One trace per device, in the order of the [`DeviceSpec`]s.
     pub devices: Vec<JunctionTrace>,
+    /// Temperatures of the recorded nodes ([`ThermalRunOptions::record_nodes`]).
+    #[serde(default)]
+    pub nodes: Vec<NodeTrace>,
+}
+
+impl ThermalTrace {
+    /// Junction temperature of device `k` over the window from `from` to `to` in s (inside the trace),
+    /// e.g. the last period of a run.
+    ///
+    /// Errors: [`Error::InvalidParameter`] for an unknown device or an empty window or one outside the
+    /// trace.
+    pub fn over(&self, k: usize, from: f64, to: f64) -> Result<TemperatureRange> {
+        let inside = self.times.first().is_some_and(|&t| from >= t)
+            && self.times.last().is_some_and(|&t| to <= t);
+        match self.devices.get(k) {
+            Some(d) if inside && from < to => {
+                Ok(TemperatureRange::of(&self.times, &d.t_j, from, to))
+            }
+            _ => Err(Error::InvalidParameter(format!(
+                "device {k} from {from} s to {to} s is not in the trace of the junction temperatures"
+            ))),
+        }
+    }
 }
 
 /// Result of [`switching_transient_thermal`].
@@ -170,6 +249,8 @@ struct Integrator<'a> {
     /// Per device the junction temperature (°C) and the energy (J) since the point before, per point.
     t_j: Vec<Vec<f64>>,
     energy: Vec<Vec<f64>>,
+    /// Temperatures of the recorded nodes (°C) per point.
+    nodes: Vec<NodeTrace>,
 }
 
 /// Energies (J) at one instant (s) of device `.1`.
@@ -181,6 +262,7 @@ impl<'a> Integrator<'a> {
         specs: &'a [DeviceSpec],
         thermal: &CircuitThermal,
         average_from: f64,
+        record_nodes: &[usize],
     ) -> Result<Self> {
         if specs.is_empty() || thermal.device_nodes.len() != specs.len() {
             return Err(Error::InvalidParameter(format!(
@@ -207,6 +289,15 @@ impl<'a> Integrator<'a> {
             ThermalScheme::Exponential,
         )?;
         let nd = specs.len();
+        if let Some(n) = record_nodes.iter().find(|&&n| n >= model.node_count()) {
+            return Err(Error::InvalidParameter(format!(
+                "record_nodes: the thermal network has no node {n}"
+            )));
+        }
+        let nodes = record_nodes.iter().map(|&node| NodeTrace {
+            node,
+            t: Vec::new(),
+        });
         Ok(Self {
             c,
             devices,
@@ -218,6 +309,7 @@ impl<'a> Integrator<'a> {
             events: 0,
             t_j: vec![Vec::new(); nd],
             energy: vec![Vec::new(); nd],
+            nodes: nodes.collect(),
         })
     }
 
@@ -227,6 +319,13 @@ impl<'a> Integrator<'a> {
             w.push(t);
         }
         self.energy.iter_mut().for_each(|w| w.push(0.0));
+        self.record_nodes();
+    }
+
+    fn record_nodes(&mut self) {
+        for n in &mut self.nodes {
+            n.t.push(self.model.node_temperatures()[n.node]);
+        }
     }
 
     fn on_states(&self, t_j: &[f64]) -> Result<Vec<OnState>> {
@@ -426,6 +525,7 @@ impl<'a> Integrator<'a> {
                 self.t_j[k].push(hot[k]);
                 self.energy[k].push(total[k]);
             }
+            self.record_nodes();
             // Part of the segment in the averaging window; an event at its start counts.
             let part = if h > 0.0 {
                 ((t1 - self.average_from.max(t0)) / h).clamp(0.0, 1.0)
@@ -457,6 +557,8 @@ impl<'a> Integrator<'a> {
             .iter()
             .zip(self.t_j.iter().zip(&self.energy))
             .map(|(d, (t_j, energy))| {
+                let ends = [times.first(), times.last()].map(|t| *t.unwrap_or(&0.0));
+                let range = TemperatureRange::of(times, t_j, ends[0], ends[1]);
                 let mut loss = vec![0.0; times.len()];
                 let mut first = 1;
                 while first < times.len() {
@@ -473,16 +575,12 @@ impl<'a> Integrator<'a> {
                 if times.len() > 1 {
                     loss[0] = loss[1];
                 }
-                let area: f64 = (1..times.len())
-                    .map(|p| 0.5 * (t_j[p] + t_j[p - 1]) * (times[p] - times[p - 1]))
-                    .sum();
-                let span = times.last().unwrap_or(&0.0) - times.first().unwrap_or(&0.0);
                 JunctionTrace {
                     device: d.spec.name.clone(),
                     loss,
-                    t_j_min: t_j.iter().copied().fold(f64::INFINITY, f64::min),
-                    t_j_max: t_j.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                    t_j_mean: area / span,
+                    t_j_min: range.min,
+                    t_j_max: range.max,
+                    t_j_mean: range.mean,
                     t_j: t_j.clone(),
                 }
             })
@@ -491,6 +589,7 @@ impl<'a> Integrator<'a> {
             times: times.to_vec(),
             loss_interval,
             devices,
+            nodes: self.nodes.clone(),
         }
     }
 
@@ -571,7 +670,7 @@ pub fn switching_transient_thermal(
             run.average_from, opts.t_start, opts.t_stop
         )));
     }
-    let mut th = Integrator::new(c, devices, thermal, run.average_from)?;
+    let mut th = Integrator::new(c, devices, thermal, run.average_from, &run.record_nodes)?;
     match &run.start {
         ThermalStart::Ambient => th.model.reset(thermal.t_ambient)?,
         ThermalStart::Uniform(t) => th
@@ -637,7 +736,8 @@ pub fn switching_transient_thermal(
 /// it was simulated and at which the device models are taken, one per device. The network starts in the
 /// state that repeats after the period, whatever its time constants. The mean of each trace is the
 /// steady-state temperature for the mean losses. [`JunctionTrace::loss`] is averaged over
-/// `loss_interval` in s (finite, > 0), e.g. one switching period.
+/// `loss_interval` in s (finite, > 0), e.g. one switching period. `record_nodes` are further nodes of
+/// the network to record.
 ///
 /// Errors: [`Error::InvalidParameter`] for an empty record, a wrong number of temperatures or nodes and
 /// the ranges of the device models; [`Error::SingularMatrix`] for a node without a path to ambient or to
@@ -650,6 +750,7 @@ pub fn periodic_junction_temperature(
     t_j: &[f64],
     thermal: &CircuitThermal,
     loss_interval: f64,
+    record_nodes: &[usize],
 ) -> Result<ThermalTrace> {
     check_interval("loss_interval", loss_interval)?;
     let (t_a, t_b) = match (res.times.first(), res.times.last()) {
@@ -662,7 +763,7 @@ pub fn periodic_junction_temperature(
             devices.len()
         )));
     }
-    let mut th = Integrator::new(c, devices, thermal, t_a)?;
+    let mut th = Integrator::new(c, devices, thermal, t_a, record_nodes)?;
     let last = res.events.partition_point(|e| e.t < t_b);
     let mut pulses = Vec::new();
     th.hard_pulses(res, 0..last, t_j, &mut pulses)?;

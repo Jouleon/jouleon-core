@@ -21,6 +21,8 @@ All notable changes to `jouleon-core` are listed here. The format follows
   L(i), a magnetic path with gap, or a DC-bias derating) in the transient and the periodic steady state;
   core loss with the flux density of the characteristic; `Circuit::linearized` for small-signal and EMC
   calculations (jouleon/jouleon#423, #424).
+- `PermeabilityBias::from_saturation`: permeability roll-off of a material of which only μ_r and B_sat are
+  known, e.g. a ferrite (jouleon/jouleon#423).
 
 ## [3.12.0] - 2026-12-28
 
