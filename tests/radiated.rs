@@ -240,7 +240,7 @@ fn bench_with_and_without_a_plane() {
     }
 }
 
-/// Values of `tests/oracle/radiated_cable.py` of jouleon/jouleon in dB(Ω/m) for a cable of 1.5 m: another
+/// Values of `tests/reference/emc/radiated-cable/oracle.py` of jouleon/jouleon in dB(Ω/m) for a cable of 1.5 m: another
 /// formulation (vector potential of the current, scalar potential of its charge), other quadrature.
 /// Far ends in the order low, open, matched.
 #[test]
