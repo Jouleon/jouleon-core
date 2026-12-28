@@ -36,6 +36,12 @@ const STEPS_PER_CYCLE: f64 = 50.0;
 /// Fewest steps of the ideal circuit per period (count).
 const STEPS_PER_PERIOD: f64 = 1000.0;
 
+/// Longest step of the ideal circuit in s without a switching cycle. The sources that stand for the devices
+/// are straight between the steps, which turns a blocked sine voltage into a chain of kinks with lines at
+/// multiples of 1/step. They must lie where they are far below the diode edges: of 325 V at 50 Hz the
+/// line at 2 MHz has 2·V·ω²/(2π·2 MHz)² = 0.4 µV, −11 dBµV.
+const STEP_WITHOUT_CYCLE: f64 = 0.5e-6;
+
 /// Relative tolerance of the integration of the ideal circuit.
 const REL_TOL: f64 = 1e-5;
 
@@ -360,7 +366,10 @@ pub(super) fn long_emission(
         EdgeModel::Real(r) => Some(r.as_ref()),
     };
     let mut drives = drives(c, real, extras)?;
-    let h_max = (cycle / STEPS_PER_CYCLE).min(period / STEPS_PER_PERIOD);
+    let mut h_max = (cycle / STEPS_PER_CYCLE).min(period / STEPS_PER_PERIOD);
+    if carrier.is_none() {
+        h_max = h_max.min(STEP_WITHOUT_CYCLE);
+    }
     let mut o = SwitchingOptions::new(period, h_max);
     o.rel_tol = opts.steady.rel_tol.min(REL_TOL);
     o.abs_tol = opts.steady.abs_tol;

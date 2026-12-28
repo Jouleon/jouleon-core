@@ -7,7 +7,7 @@ use jouleon_core::circuit::ac::Complex;
 use jouleon_core::circuit::{Circuit, Control, NodeId, Pwm, Waveform};
 use jouleon_core::emc::{
     conducted_emission_with, dbuv, ArtificialNetwork, DetectorKind, EmissionDetail, EmissionExtras,
-    EmissionOptions, MeasuringPorts, NetworkPort, Reading, Receiver, Trace,
+    EmissionOptions, MeasuringPorts, NetworkPort, Reading, Receiver, ReceiverSpectrum, Trace,
 };
 use jouleon_core::Error;
 
@@ -306,10 +306,8 @@ fn neighbour_lines_at_12_khz() {
     assert!(largest > 0.05, "{largest}");
 }
 
-/// A bridge rectifier at the mains: the sine source needs no line of its own, the diodes give a low
-/// level that falls with the frequency.
-#[test]
-fn a_mains_rectifier_gives_readings() {
+/// A bridge rectifier at the mains behind two networks, with `l_line` in H in one line.
+fn rectifier(l_line: f64) -> (Circuit, MeasuringPorts) {
     let mut c = Circuit::new();
     let [l, l1, l2, n2, p, m] = ["l", "l1", "l2", "n2", "p", "m"].map(|x| c.add_node(x));
     let sine = Waveform::Sine {
@@ -336,13 +334,22 @@ fn a_mains_rectifier_gives_readings() {
         line_2,
         reference: GND,
     };
-    c.diode("D1", l1, p, 0.05, 1e7, 0.8)
+    let a = c.add_node("a");
+    c.inductor("L", l1, a, l_line, 0.0)
+        .diode("D1", a, p, 0.05, 1e7, 0.8)
         .diode("D2", l2, p, 0.05, 1e7, 0.8)
-        .diode("D3", m, l1, 0.05, 1e7, 0.8)
+        .diode("D3", m, a, 0.05, 1e7, 0.8)
         .diode("D4", m, l2, 0.05, 1e7, 0.8)
         .capacitor("C", p, m, 100e-6, 310.0)
         .resistor("R", p, m, 300.0)
         .capacitor("Cy", m, GND, 1e-9, -150.0);
+    (c, ports)
+}
+
+/// The sine source needs no line of its own, the diodes give a low level that falls with the frequency.
+#[test]
+fn a_mains_rectifier_gives_readings() {
+    let (c, ports) = rectifier(1e-9);
     let mut o = EmissionOptions::new(20e-3);
     o.f_max = 2e6;
     let d = run(&c, ports, &o);
@@ -368,4 +375,43 @@ fn too_low_a_repetition_frequency_is_an_error() {
     let o = EmissionOptions::new(1e-3);
     let e = conducted_emission_with(&c, ports, &o, &none, &mut |_| Control::Stop);
     assert!(matches!(e, Err(Error::Cancelled)));
+}
+
+/// The average detector reads the lines between the pulses of the diodes, where the straight lines between
+/// the time steps would show. A switch without a path to the ports forces steps of 0.2 µs, less than half of
+/// those of the circuit alone, and moves no reading.
+#[test]
+fn the_average_of_a_rectifier_does_not_depend_on_the_time_step() {
+    let readings = |fine: bool| {
+        let (mut c, ports) = rectifier(1e-6);
+        if fine {
+            let [x, y] = ["x", "y"].map(|n| c.add_node(n));
+            c.voltage_source("Vx", x, GND, Waveform::Dc { value: 1e-9 });
+            c.switch("Sx", x, y, 1e-3, 1e9, Pwm::new(100e3, 0.5));
+            c.resistor("Rx", y, GND, 1e9);
+        }
+        let mut o = EmissionOptions::new(20e-3);
+        o.f_max = 1.1e6;
+        run(&c, ports, &o).receiver.unwrap()
+    };
+    let (own, fine) = (readings(false), readings(true));
+    let near = |r: &ReceiverSpectrum, f: f64| {
+        let at = |a: &f64, b: &f64| (a - f).abs().total_cmp(&(b - f).abs());
+        let k = (0..r.f.len())
+            .min_by(|a, b| at(&r.f[*a], &r.f[*b]))
+            .unwrap();
+        [
+            r.line_1.average[k],
+            r.line_1.quasi_peak[k],
+            r.line_1.peak[k],
+        ]
+    };
+    for f in [150e3, 198e3, 300e3, 450e3, 1e6] {
+        let (a, b) = (near(&own, f), near(&fine, f));
+        println!("{f}: {a:.2?} {b:.2?}");
+        assert!(
+            a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.5),
+            "{f}: {a:?} {b:?}"
+        );
+    }
 }
