@@ -1,5 +1,6 @@
-//! Measuring receiver of CISPR 16-1-1 for band B (150 kHz to 30 MHz): what its peak, quasi-peak and
-//! average detectors read for a disturbance voltage with many spectral lines in its bandwidth.
+//! Measuring receiver of CISPR 16-1-1 for band B (150 kHz to 30 MHz) and bands C and D (30 MHz to 1 GHz):
+//! what its peak, quasi-peak and average detectors read for a signal with many spectral lines in its
+//! bandwidth.
 //!
 //! A receiver tuned to the frequency f_t passes the lines c_k around it with the weight H of its
 //! intermediate-frequency filter and rectifies the sum. The envelope of a periodic signal is
@@ -9,7 +10,7 @@
 //! A(t) = |Σ_k H(k·f_0 − f_t)·c_k·e^(j2π·k·f_0·t)|,   H(Δf) = 2^(−(2·Δf/B)²)
 //! ```
 //!
-//! with the bandwidth B = 9 kHz at −6 dB. CISPR 16-1-1 gives a tolerance scheme for the filter and no
+//! with the bandwidth B at −6 dB ([`Band::bandwidth`]). CISPR 16-1-1 gives a tolerance scheme for the filter and no
 //! formula; the Gaussian shape is the one of common receivers.
 //!
 //! - **Peak** detector: the largest value of A.
@@ -24,12 +25,11 @@
 //!
 //!   The standard defines the charge time constant by the response to a sine that is switched on: 63 %
 //!   of the final value after 1 ms. That sets the time constant τ_1 of the resistor
-//!   ([`CHARGE_RC`]), and not 1 ms itself. A plain RC charging from A would miss the pulse response of
+//!   (`Constants::charge_rc`), and not 1 ms itself. A plain RC charging from A would miss the pulse response of
 //!   the standard at low repetition frequencies.
 //! - **Average** detector: the mean of A.
 //!
-//! Quasi-peak and average voltage then pass the critically damped meter with its time constant of
-//! 160 ms; the reading is the largest deflection. All readings are the RMS value of a sine that gives
+//! Quasi-peak and average voltage then pass the critically damped meter with its time constant; the reading is the largest deflection. All readings are the RMS value of a sine that gives
 //! the same reading, so for a single line in the bandwidth all three are its RMS value.
 //!
 //! Time constants and bandwidth: CISPR 16-1-1:2006, 4.2, Table 1 and Table 2. The pulse response is
@@ -48,19 +48,69 @@ use crate::{Error, Result};
 /// Bandwidth of the receiver in band B at −6 dB in Hz.
 pub const BANDWIDTH: f64 = 9e3;
 
-/// Discharge time constant of the quasi-peak detector in band B in s.
-const DISCHARGE: f64 = 160e-3;
+/// Bandwidth of the receiver in bands C and D at −6 dB in Hz.
+pub const BANDWIDTH_CD: f64 = 120e3;
 
-/// Time constant of the critically damped meter in band B in s.
-const METER: f64 = 160e-3;
+/// Frequency band of the receiver, which sets its bandwidth and its time constants (CISPR 16-1-1:2006,
+/// Table 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Band {
+    /// Band B, 150 kHz to 30 MHz: 9 kHz, discharge in 160 ms, meter 160 ms.
+    #[default]
+    B,
+    /// Bands C and D, 30 MHz to 1 GHz: 120 kHz, discharge in 550 ms, meter 100 ms.
+    Cd,
+}
 
-/// Time constant τ_1 in s of the charging resistor with the capacitor of the quasi-peak detector:
-/// the detector reaches 63.2 % of its final value 1 ms after a sine is switched on (test
-/// `the_charge_time_constant_is_1_ms`).
-const CHARGE_RC: f64 = 2.547e-4;
+/// Values of the receiver in one band.
+#[derive(Clone, Copy)]
+struct Constants {
+    /// Bandwidth at −6 dB in Hz.
+    bandwidth: f64,
+    /// Discharge time constant of the quasi-peak detector in s.
+    discharge: f64,
+    /// Time constant of the critically damped meter in s.
+    meter: f64,
+    /// Time constant τ_1 in s of the charging resistor with the capacitor of the quasi-peak detector:
+    /// the detector reaches 63.2 % of its final value 1 ms after a sine is switched on (test
+    /// `the_charge_time_constant_is_1_ms`).
+    charge_rc: f64,
+    /// Reading of the quasi-peak detector for a sine with A = 1, where charge and discharge are equal.
+    sine_reading: f64,
+}
 
-/// Reading of the quasi-peak detector for a sine with A = 1, where charge and discharge are equal.
-const SINE_READING: f64 = 0.970_208;
+impl Band {
+    fn constants(self) -> Constants {
+        match self {
+            Self::B => Constants {
+                bandwidth: BANDWIDTH,
+                discharge: 160e-3,
+                meter: 160e-3,
+                charge_rc: 2.547e-4,
+                sine_reading: 0.970_208,
+            },
+            Self::Cd => Constants {
+                bandwidth: BANDWIDTH_CD,
+                discharge: 550e-3,
+                meter: 100e-3,
+                charge_rc: 2.458e-4,
+                sine_reading: 0.986_934,
+            },
+        }
+    }
+
+    /// Bandwidth at −6 dB in Hz.
+    pub fn bandwidth(self) -> f64 {
+        self.constants().bandwidth
+    }
+
+    /// Largest distance between two tuned frequencies in Hz: a line in the middle between them reads
+    /// 0.4 dB low.
+    pub fn tuning_step(self) -> f64 {
+        self.bandwidth() / 4.0
+    }
+}
 
 /// Distance from the tuned frequency in bandwidths beyond which the filter passes nothing: 104 dB
 /// down.
@@ -98,6 +148,7 @@ pub struct Reading {
 
 /// A receiver for a signal that repeats with a given frequency.
 pub struct Receiver {
+    band: Constants,
     f_0: f64,
     fft: Fft,
     envelope: Vec<f64>,
@@ -108,15 +159,24 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    /// For signals whose spectral lines are multiples of `f_0` in Hz (finite, > 0).
+    /// For band B and signals whose spectral lines are multiples of `f_0` in Hz (finite, > 0).
     ///
-    /// Errors: [`Error::InvalidParameter`] for another `f_0`, or one so low (below about 0.01 Hz)
-    /// that more than 2²³ samples of the envelope are needed.
+    /// Errors: as [`Self::for_band`].
     pub fn new(f_0: f64) -> Result<Self> {
-        let lines = 2.0 * FILTER_REACH * BANDWIDTH / f_0;
+        Self::for_band(f_0, Band::B)
+    }
+
+    /// For `band` and signals whose spectral lines are multiples of `f_0` in Hz (finite, > 0).
+    ///
+    /// Errors: [`Error::InvalidParameter`] for another `f_0`, or one so low (in band B below about
+    /// 0.01 Hz, else 0.13 Hz) that more than 2²⁴ samples of the envelope are needed.
+    pub fn for_band(f_0: f64, band: Band) -> Result<Self> {
+        let band = band.constants();
+        let lines = 2.0 * FILTER_REACH * band.bandwidth / f_0;
         if !(f_0.is_finite() && f_0 > 0.0 && lines < 4e6) {
             return Err(Error::InvalidParameter(format!(
-                "receiver: the repetition frequency must be finite and at least 0.01 Hz, got {f_0}"
+                "receiver: the repetition frequency must be finite and at least {:.2} Hz, got {f_0}",
+                band.bandwidth / 9e5
             )));
         }
         // Four times the lines within the reach, which is 16 samples per 1/B of the envelope. Two equal
@@ -125,6 +185,7 @@ impl Receiver {
         let samples = (4.0 * lines) as usize;
         let samples = samples.next_power_of_two().max(MIN_SAMPLES);
         Ok(Self {
+            band,
             f_0,
             fft: Fft::new(samples),
             envelope: Vec::new(),
@@ -137,12 +198,12 @@ impl Receiver {
     /// against a carrier close to it. `line(k)` is the phasor (peak, in V) of the harmonic k ≥ 1.
     fn filtered(&self, f_t: f64, line: impl Fn(usize) -> Complex) -> Vec<Complex> {
         let n = self.fft.n();
-        let reach = FILTER_REACH * BANDWIDTH;
+        let reach = FILTER_REACH * self.band.bandwidth;
         let first = ((f_t - reach) / self.f_0).ceil().max(1.0) as usize;
         let last = ((f_t + reach) / self.f_0).floor() as usize;
         let mut z = vec![Complex::ZERO; n];
         for k in first..=last {
-            let d = (k as f64 * self.f_0 - f_t) / (0.5 * BANDWIDTH);
+            let d = (k as f64 * self.f_0 - f_t) / (0.5 * self.band.bandwidth);
             // The transform has e^(−j…): with the lines in reverse it sums e^(+j…), so time runs forward.
             z[(n - (k - first) % n) % n] = line(k) * (-(d * d)).exp2();
         }
@@ -158,9 +219,9 @@ impl Receiver {
         let a = &self.envelope;
         let dt = 1.0 / (self.f_0 * a.len() as f64);
         let peak = a.iter().fold(0.0f64, |m, x| m.max(*x));
-        let average = metered(a, dt);
-        quasi_peak(a, dt, peak, &mut self.held, &mut self.detected);
-        let quasi_peak = metered(&self.detected, dt) / SINE_READING;
+        let average = metered(a, dt, self.band.meter);
+        quasi_peak(&self.band, a, dt, peak, &mut self.held, &mut self.detected);
+        let quasi_peak = metered(&self.detected, dt, self.band.meter) / self.band.sine_reading;
         // A constant envelope reads the same everywhere; rounding must not change the order.
         let quasi_peak = quasi_peak.min(peak).max(average);
         let rms = std::f64::consts::FRAC_1_SQRT_2;
@@ -204,13 +265,13 @@ fn conduction(x: f64) -> (f64, f64) {
 /// Voltage of the quasi-peak detector in V over one period of the envelope `a` (V, samples every `dt` in
 /// s, largest value `peak`), in the periodic steady state. `held` is the voltage at the start and at the
 /// end as a part of `peak`: on entry a guess.
-fn quasi_peak(a: &[f64], dt: f64, peak: f64, held: &mut f64, out: &mut Vec<f64>) {
+fn quasi_peak(band: &Constants, a: &[f64], dt: f64, peak: f64, held: &mut f64, out: &mut Vec<f64>) {
     out.clear();
     if peak <= 0.0 {
         out.resize(a.len(), 0.0);
         return;
     }
-    let rate = 1.0 / (PI * CHARGE_RC);
+    let rate = 1.0 / (PI * band.charge_rc);
     // Charging rate in V/s and its derivative by V in 1/s.
     let charge = |a: f64, v: f64| {
         if v >= a {
@@ -221,7 +282,7 @@ fn quasi_peak(a: &[f64], dt: f64, peak: f64, held: &mut f64, out: &mut Vec<f64>)
     };
     // Exponential midpoint rule. Newton's iteration for V(T) = V(0): V(T) is a convex and rising
     // function of V(0) with a slope below 1.
-    let half = (-0.5 * dt / DISCHARGE).exp();
+    let half = (-0.5 * dt / band.discharge).exp();
     let full = half * half;
     let mut start = *held * peak;
     for _ in 0..30 {
@@ -250,9 +311,9 @@ fn quasi_peak(a: &[f64], dt: f64, peak: f64, held: &mut f64, out: &mut Vec<f64>)
 }
 
 /// Largest deflection of the critically damped meter for the periodic signal `y` with samples every
-/// `dt` in s: two equal first-order lags in series, each in its periodic steady state.
-fn metered(y: &[f64], dt: f64) -> f64 {
-    let keep = (-dt / METER).exp();
+/// `dt` in s and the time constant `tau` in s: two equal first-order lags in series, each in its periodic steady state.
+fn metered(y: &[f64], dt: f64, tau: f64) -> f64 {
+    let keep = (-dt / tau).exp();
     let lag = |y: &[f64]| -> Vec<f64> {
         let run = |start: f64, out: &mut dyn FnMut(f64)| {
             y.iter().fold(start, |s, y| {
@@ -262,7 +323,7 @@ fn metered(y: &[f64], dt: f64) -> f64 {
             })
         };
         let end = run(0.0, &mut |_| {});
-        let start = end / -(-(dt * y.len() as f64) / METER).exp_m1();
+        let start = end / -(-(dt * y.len() as f64) / tau).exp_m1();
         let mut out = Vec::with_capacity(y.len());
         run(start, &mut |s| out.push(s));
         out
@@ -270,7 +331,7 @@ fn metered(y: &[f64], dt: f64) -> f64 {
     lag(&lag(y)).into_iter().fold(0.0, f64::max)
 }
 
-/// Levels of the three detectors over the tuned frequencies in dBµV.
+/// Levels of the three detectors over the tuned frequencies in dBµV, or in dBµA for a current.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Detected {
     /// Peak detector.
@@ -282,7 +343,7 @@ pub struct Detected {
 }
 
 impl Detected {
-    fn push(&mut self, r: Reading) {
+    pub(super) fn push(&mut self, r: Reading) {
         self.peak.push(dbuv(r.peak));
         self.quasi_peak.push(dbuv(r.quasi_peak));
         self.average.push(dbuv(r.average));
@@ -362,28 +423,7 @@ impl ReceiverSpectrum {
     /// Tuned frequencies in Hz from [`F_MIN`] to `f_max` at most [`TUNING_STEP`] apart, with every
     /// multiple of `carrier` in Hz among them if there is one: the strongest lines of a converter.
     pub fn tuning(carrier: Option<f64>, f_max: f64) -> Vec<f64> {
-        let step = match carrier.filter(|c| c.is_finite() && *c > 0.0) {
-            // More than 1000 multiples to a bandwidth are no single lines any more.
-            Some(c) if c >= 1e-3 * TUNING_STEP => {
-                if c >= TUNING_STEP {
-                    c / (c / TUNING_STEP * (1.0 - 1e-9)).ceil()
-                } else {
-                    c * (TUNING_STEP / c).floor()
-                }
-            }
-            _ => TUNING_STEP,
-        };
-        let first = (F_MIN / step * (1.0 - 1e-9)).ceil() as usize;
-        let last = (f_max / step * (1.0 + 1e-9)).floor() as usize;
-        let mut f: Vec<f64> = (first..=last).map(|k| k as f64 * step).collect();
-        // The ends of the range belong to the measurement.
-        if f.first().is_none_or(|f| *f > F_MIN * (1.0 + 1e-9)) {
-            f.insert(0, F_MIN);
-        }
-        if f.last().is_some_and(|f| *f < f_max * (1.0 - 1e-9)) {
-            f.push(f_max);
-        }
-        f
+        tuned_frequencies(carrier, [F_MIN, f_max], TUNING_STEP)
     }
 
     /// The levels of one detector as a [`Disturbance`], whose frequencies are the tuned ones here.
@@ -405,6 +445,37 @@ impl ReceiverSpectrum {
     pub fn margins(&self, limit: &LimitLine, detector: DetectorKind) -> Result<Vec<Margin>> {
         self.disturbance(detector).margins(limit)
     }
+}
+
+/// Frequencies in Hz over the range [first, last] at most `spacing` (Hz) apart, with every multiple of
+/// `carrier` in Hz among them if there is one, and with both ends.
+pub(super) fn tuned_frequencies(
+    carrier: Option<f64>,
+    [from, to]: [f64; 2],
+    spacing: f64,
+) -> Vec<f64> {
+    let step = match carrier.filter(|c| c.is_finite() && *c > 0.0) {
+        // More than 1000 multiples to a bandwidth are no single lines any more.
+        Some(c) if c >= 1e-3 * spacing => {
+            if c >= spacing {
+                c / (c / spacing * (1.0 - 1e-9)).ceil()
+            } else {
+                c * (spacing / c).floor()
+            }
+        }
+        _ => spacing,
+    };
+    let first = (from / step * (1.0 - 1e-9)).ceil() as usize;
+    let last = (to / step * (1.0 + 1e-9)).floor() as usize;
+    let mut f: Vec<f64> = (first..=last).map(|k| k as f64 * step).collect();
+    // The ends of the range belong to the measurement.
+    if f.first().is_none_or(|f| *f > from * (1.0 + 1e-9)) {
+        f.insert(0, from);
+    }
+    if f.last().is_some_and(|f| *f < to * (1.0 - 1e-9)) {
+        f.push(to);
+    }
+    f
 }
 
 #[cfg(test)]
@@ -438,25 +509,32 @@ mod tests {
     }
 
     /// A sine that is switched on at t = 0: 63.2 % of the final value after 1 ms (the definition of
-    /// the charge time constant, CISPR 16-1-1, 3.2), and [`SINE_READING`] at the end. Integrated here
+    /// the charge time constant, CISPR 16-1-1, 3.2), and `sine_reading` at the end. Integrated here
     /// with steps of 0.1 µs, not with the code above.
     #[test]
     fn the_charge_time_constant_is_1_ms() {
-        let dt = 1e-7;
-        let rate =
-            |v: f64| ((1.0 - v * v).sqrt() - v * v.acos()) / (PI * CHARGE_RC) - v / DISCHARGE;
-        let mut v = 0.0;
-        let mut at_1_ms = 0.0;
-        for k in 0..300_000 {
-            if k == 10_000 {
-                at_1_ms = v;
+        for band in [Band::B, Band::Cd] {
+            let c = band.constants();
+            let dt = 1e-7;
+            let rate = |v: f64| {
+                ((1.0 - v * v).sqrt() - v * v.acos()) / (PI * c.charge_rc) - v / c.discharge
+            };
+            let mut v = 0.0;
+            let mut at_1_ms = 0.0;
+            for k in 0..300_000 {
+                if k == 10_000 {
+                    at_1_ms = v;
+                }
+                let half = v + 0.5 * dt * rate(v);
+                v += dt * rate(half);
             }
-            let half = v + 0.5 * dt * rate(v);
-            v += dt * rate(half);
+            assert!((v - c.sine_reading).abs() < 1e-5, "{band:?}: {v}");
+            let part = at_1_ms / v;
+            assert!(
+                (part - (1.0 - (-1f64).exp())).abs() < 1e-3,
+                "{band:?}: {part}"
+            );
         }
-        assert!((v - SINE_READING).abs() < 1e-5, "{v}");
-        let part = at_1_ms / v;
-        assert!((part - (1.0 - (-1f64).exp())).abs() < 1e-3, "{part}");
     }
 
     #[test]

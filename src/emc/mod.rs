@@ -61,7 +61,8 @@ pub use filter::{
 };
 pub use network::{ArtificialNetwork, NetworkPort};
 pub use receiver::{
-    Detected, DetectorKind, Reading, Receiver, ReceiverSpectrum, BANDWIDTH, TUNING_STEP,
+    Band, Detected, DetectorKind, Reading, Receiver, ReceiverSpectrum, BANDWIDTH, BANDWIDTH_CD,
+    TUNING_STEP,
 };
 pub use run::{
     conducted_emission, conducted_emission_with, DeviceLoss, EdgeModel, ElementCurrent,

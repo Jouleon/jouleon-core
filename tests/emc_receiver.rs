@@ -6,8 +6,9 @@ use std::f64::consts::PI;
 use jouleon_core::circuit::ac::Complex;
 use jouleon_core::circuit::{Circuit, Control, NodeId, Pwm, Waveform};
 use jouleon_core::emc::{
-    conducted_emission_with, dbuv, ArtificialNetwork, DetectorKind, EmissionDetail, EmissionExtras,
-    EmissionOptions, MeasuringPorts, NetworkPort, Reading, Receiver, ReceiverSpectrum, Trace,
+    conducted_emission_with, dbuv, ArtificialNetwork, Band, DetectorKind, EmissionDetail,
+    EmissionExtras, EmissionOptions, MeasuringPorts, NetworkPort, Reading, Receiver,
+    ReceiverSpectrum, Trace,
 };
 use jouleon_core::Error;
 
@@ -18,6 +19,13 @@ const GND: NodeId = NodeId::GROUND;
 fn pulses(area: f64, f: f64) -> Reading {
     let line = |_: usize| Complex::new(2.0 * area * f, 0.0);
     Receiver::new(f).unwrap().read(10e6, line)
+}
+
+/// The same with the receiver of bands C and D, tuned to 100 MHz.
+fn pulses_cd(area: f64, f: f64) -> Reading {
+    let line = |_: usize| Complex::new(2.0 * area * f, 0.0);
+    let mut r = Receiver::for_band(f, Band::Cd).unwrap();
+    r.read(100e6, line)
 }
 
 fn db(ratio: f64) -> f64 {
@@ -53,6 +61,29 @@ fn quasi_peak_follows_the_pulse_response_of_cispr_16() {
 #[test]
 fn quasi_peak_of_the_calibration_pulse() {
     let got = db(pulses(0.316e-6, 100.0).quasi_peak / 2e-3);
+    println!("calibration pulse: {got:.2} dB");
+    assert!(got.abs() <= 1.5, "{got}");
+}
+
+/// Bands C and D (jouleon/jouleon#453): pulse response as above, same source and table; the calibration
+/// pulse has 0.044 µV·s (CISPR 16-1-1:2006, 4.4.1, Table 2, 30 MHz to 300 MHz), again for the reading of a
+/// sine of 2 mV, ± 1.5 dB.
+#[test]
+fn quasi_peak_of_bands_c_and_d_follows_cispr_16() {
+    let reference = pulses_cd(1e-6, 100.0).quasi_peak;
+    for (f, want, tol) in [
+        (1000.0, -8.0, 1.0),
+        (20.0, 9.0, 1.0),
+        (10.0, 14.0, 1.5),
+        (2.0, 26.0, 2.0),
+        (1.0, 28.5, 2.0),
+        (0.2, 31.5, 2.0),
+    ] {
+        let got = db(reference / pulses_cd(1e-6, f).quasi_peak);
+        println!("{f} Hz: {got:.2} dB, CISPR {want} ± {tol}");
+        assert!((got - want).abs() <= tol, "{f} Hz: {got} instead of {want}");
+    }
+    let got = db(pulses_cd(0.044e-6, 100.0).quasi_peak / 2e-3);
     println!("calibration pulse: {got:.2} dB");
     assert!(got.abs() <= 1.5, "{got}");
 }
