@@ -33,11 +33,16 @@ use crate::{Error, Result};
 pub const MAX_CURVE_POINTS: usize = 10_000;
 
 /// Largest relative change of the slope from one segment to the next when a table of slopes is
-/// integrated ([`ReactiveCurve::from_incremental`]; dimensionless).
+/// integrated ([`ReactiveCurve::from_incremental`]), and between the halves of a segment when a formula
+/// is sampled (dimensionless).
 const SLOPE_STEP: f64 = 0.02;
 
-/// Samples of a characteristic that is given by a formula (count, from 0 to the largest value).
-const SAMPLES: usize = 160;
+/// Equal parts of the range of a characteristic that is given by a formula (count), which are then
+/// halved where it bends.
+const PARTS: usize = 64;
+
+/// Most halvings of one of these parts (count).
+const HALVINGS: u32 = 16;
 
 /// A piecewise-linear, strictly increasing characteristic y(x): flux linkage ψ in Wb over the current i
 /// in A, or charge q in C over the voltage v in V. Its slope is the incremental inductance in H or
@@ -211,13 +216,13 @@ impl ReactiveCurve {
         }
         let i_k = i_sat / left.sqrt().recip().acosh();
         let psi = |i: f64| l_min * i + (l_0 - l_min) * i_k * (i / i_k).tanh();
-        Self::sampled(6.0 * i_k, psi)
+        Self::sampled(6.0 * i_k, |i| Ok(psi(i)))
     }
 
     /// Characteristic of an inductor from its design: `turns` turns (≥ 1) on the core `path` with the
     /// permeability roll-off `bias` ([`MagneticPath::inductance_at_current`]): ψ(i) = N·A_e·B(H(i)),
-    /// sampled up to `i_max` in A (> 0); above it the last slope continues, so `i_max` should lie above
-    /// the largest current of the run.
+    /// calculated up to `i_max` in A (> 0), with more points where the inductance changes; above it the
+    /// last slope continues, so `i_max` should lie above the largest current of the run.
     ///
     /// Errors: those of [`MagneticPath::inductance_at_current`]; [`Error::InvalidParameter`] for `i_max`.
     pub fn from_magnetic_path(
@@ -228,13 +233,9 @@ impl ReactiveCurve {
     ) -> Result<Self> {
         positive("largest current of the table", i_max, "A")?;
         let area = f64::from(turns) * path.a_e;
-        let (mut x, mut y) = (Vec::new(), Vec::new());
-        for k in 1..=SAMPLES {
-            let i = i_max * k as f64 / SAMPLES as f64;
-            x.push(i);
-            y.push(area * path.inductance_at_current(turns, bias, i)?.b);
-        }
-        Self::symmetric(&x, &y)
+        Self::sampled(i_max, |i| {
+            Ok(area * path.inductance_at_current(turns, bias, i)?.b)
+        })
     }
 
     /// Characteristic of a class-2 ceramic capacitor: nominal capacitance `c_nominal` in F (> 0) and
@@ -249,13 +250,30 @@ impl ReactiveCurve {
         Self::from_incremental(&derating.v, &c)
     }
 
-    /// Symmetric table of `f` from 0 to `x_max` at [`SAMPLES`] equidistant points.
-    fn sampled(x_max: f64, f: impl Fn(f64) -> f64) -> Result<Self> {
-        let x: Vec<f64> = (1..=SAMPLES)
-            .map(|k| x_max * k as f64 / SAMPLES as f64)
-            .collect();
-        let y: Vec<f64> = x.iter().map(|&x| f(x)).collect();
-        Self::symmetric(&x, &y)
+    /// Symmetric table of `f`, whose slope is monotonic, from 0 to `x_max`: [`PARTS`] equal parts, halved
+    /// until the slopes of both halves differ by at most half of [`SLOPE_STEP`].
+    fn sampled(x_max: f64, f: impl Fn(f64) -> Result<f64>) -> Result<Self> {
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        let mut from = (0.0, f(0.0)?);
+        for k in 1..=PARTS {
+            let x = x_max * k as f64 / PARTS as f64;
+            // Ends of the parts still to do, the nearest one last.
+            let mut ends = vec![(x, f(x)?, HALVINGS)];
+            while let Some((x, y, left)) = ends.pop() {
+                let m = 0.5 * (from.0 + x);
+                let y_m = f(m)?;
+                let bend = ((y_m - from.1) / (y - y_m)).ln().abs();
+                if left > 0 && bend > 0.5 * SLOPE_STEP {
+                    ends.push((x, y, left - 1));
+                    ends.push((m, y_m, left - 1));
+                } else {
+                    xs.extend([m, x]);
+                    ys.extend([y_m, y]);
+                    from = (x, y);
+                }
+            }
+        }
+        Self::symmetric(&xs, &ys)
     }
 
     /// Checks the ranges of the fields ([`Error::InvalidParameter`]).
@@ -387,6 +405,32 @@ mod tests {
 
     fn close(a: f64, b: f64, tol: f64) {
         assert!((a - b).abs() <= tol * b.abs().max(1e-300), "{a} != {b}");
+    }
+
+    /// The inductance without current does not depend on how far the table reaches: an ungapped ferrite
+    /// toroid that saturates at 1/50 of its end has L = µ0·µr·N²·A_e/l_e at 0.
+    #[test]
+    fn a_long_table_resolves_an_early_knee() {
+        let path = MagneticPath {
+            a_e: 1e-4,
+            l_e: 0.06,
+            mu_r: 2000.0,
+            l_g: 0.0,
+            fringing_window: None,
+        };
+        let bias = PermeabilityBias::from_saturation(path.mu_r, 0.4).unwrap();
+        let l_0 = 4e-7 * std::f64::consts::PI * path.mu_r * 400.0 * path.a_e / path.l_e;
+        for i_max in [1.0, 25.0, 400.0] {
+            let c = ReactiveCurve::from_magnetic_path(&path, 20, &bias, i_max).unwrap();
+            close(c.incremental(0.0), l_0, 0.01);
+            assert!(c.x.len() < 3000, "{} points", c.x.len());
+            // Between the points the flux is that of the formula.
+            for k in 1..400 {
+                let i = i_max * f64::from(k) / 400.0;
+                let b = path.inductance_at_current(20, &bias, i).unwrap().b;
+                close(c.value(i), 20.0 * path.a_e * b, 1e-3);
+            }
+        }
     }
 
     /// Hand-made table: slopes 2, 1 and 0.5 (three segments on each side of 0).
