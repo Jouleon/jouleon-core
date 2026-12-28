@@ -256,61 +256,106 @@ struct PeriodMap {
     laws: Vec<Vec<f64>>,
 }
 
+/// Collects the switching states of a period, given as one or more runs that follow each other.
+struct MapBuilder<'a> {
+    c: &'a Circuit,
+    m: Option<Matrix>,
+    /// State matrices of the switching states that have occurred.
+    matrices: Vec<(Vec<bool>, Matrix)>,
+    loops: Vec<Vec<f64>>,
+    segments: usize,
+    max_segments: usize,
+}
+
+impl<'a> MapBuilder<'a> {
+    fn new(c: &'a Circuit, max_segments: usize) -> Self {
+        Self {
+            c,
+            m: None,
+            matrices: Vec::new(),
+            loops: Vec::new(),
+            segments: 0,
+            max_segments,
+        }
+    }
+
+    /// Adds `run`, a run of the circuit with all points recorded.
+    ///
+    /// Errors: [`Error::Unsupported`] for too many segments; [`Error::NonFinite`] and
+    /// [`Error::SingularMatrix`] from the state equations.
+    fn add(&mut self, run: &SwitchingResult) -> Result<()> {
+        let n = run.state_elements.len();
+        let state = |k: usize| -> Vec<bool> {
+            run.on_states
+                .iter()
+                .map(|s| s.get(k).copied().unwrap_or(false))
+                .collect()
+        };
+        let mut segments: Vec<(Vec<bool>, f64)> = Vec::new();
+        for k in 1..run.times.len() {
+            let dt = run.times[k] - run.times[k - 1];
+            if dt <= 0.0 {
+                continue;
+            }
+            let on = state(k);
+            match segments.last_mut() {
+                Some((last, t)) if *last == on => *t += dt,
+                _ => segments.push((on, dt)),
+            }
+            if self.segments + segments.len() > self.max_segments {
+                return Err(Error::Unsupported(format!(
+                    "more than {} switching states in a period",
+                    self.max_segments
+                )));
+            }
+        }
+        self.segments += segments.len();
+        let mut m = self.m.take().unwrap_or_else(|| Matrix::identity(n + 1));
+        for (on, dt) in segments {
+            let k = match self.matrices.iter().position(|(o, _)| *o == on) {
+                Some(k) => k,
+                None => {
+                    let e = self.c.state_equations(&on, run.abs_tol)?;
+                    self.loops = e.laws;
+                    // d/dt [x; 1] = [A b; 0 0]·[x; 1].
+                    let mut a = Vec::with_capacity((n + 1) * (n + 1));
+                    for (row, b) in e.a.chunks_exact(n).zip(&e.b) {
+                        a.extend_from_slice(row);
+                        a.push(*b);
+                    }
+                    a.resize((n + 1) * (n + 1), 0.0);
+                    self.matrices.push((on, Matrix { n: n + 1, a }));
+                    self.matrices.len() - 1
+                }
+            };
+            m = self.matrices[k].1.exp(dt)?.times(&m);
+        }
+        self.m = Some(m);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<PeriodMap> {
+        let m = self
+            .m
+            .ok_or_else(|| Error::InvalidParameter("a period without a run".into()))?;
+        let mut laws = conserved(self.c);
+        laws.extend(self.loops);
+        Ok(PeriodMap {
+            n: m.n - 1,
+            m,
+            laws,
+        })
+    }
+}
+
 /// The period map for the switching sequence of `run`, a run of `c` over one period with all points
 /// recorded. Its c holds for constant sources only.
 ///
-/// Errors: [`Error::Unsupported`] for more than [`MAX_SEGMENTS`] segments; [`Error::NonFinite`] and
-/// [`Error::SingularMatrix`] from the state equations.
+/// Errors: those of [`MapBuilder::add`], with [`MAX_SEGMENTS`].
 fn period_map(c: &Circuit, run: &SwitchingResult) -> Result<PeriodMap> {
-    let n = run.state_elements.len();
-    let state = |k: usize| -> Vec<bool> {
-        run.on_states
-            .iter()
-            .map(|s| s.get(k).copied().unwrap_or(false))
-            .collect()
-    };
-    let mut segments: Vec<(Vec<bool>, f64)> = Vec::new();
-    for k in 1..run.times.len() {
-        let dt = run.times[k] - run.times[k - 1];
-        if dt <= 0.0 {
-            continue;
-        }
-        let on = state(k);
-        match segments.last_mut() {
-            Some((last, t)) if *last == on => *t += dt,
-            _ => segments.push((on, dt)),
-        }
-        if segments.len() > MAX_SEGMENTS {
-            return Err(Error::Unsupported(format!(
-                "more than {MAX_SEGMENTS} switching states in a period"
-            )));
-        }
-    }
-    let mut matrices: Vec<(Vec<bool>, Matrix)> = Vec::new();
-    let mut m = Matrix::identity(n + 1);
-    let mut loops = Vec::new();
-    for (on, dt) in segments {
-        let k = match matrices.iter().position(|(o, _)| *o == on) {
-            Some(k) => k,
-            None => {
-                let e = c.state_equations(&on, run.abs_tol)?;
-                loops = e.laws;
-                // d/dt [x; 1] = [A b; 0 0]·[x; 1].
-                let mut a = Vec::with_capacity((n + 1) * (n + 1));
-                for (row, b) in e.a.chunks_exact(n).zip(&e.b) {
-                    a.extend_from_slice(row);
-                    a.push(*b);
-                }
-                a.resize((n + 1) * (n + 1), 0.0);
-                matrices.push((on, Matrix { n: n + 1, a }));
-                matrices.len() - 1
-            }
-        };
-        m = matrices[k].1.exp(dt)?.times(&m);
-    }
-    let mut laws = conserved(c);
-    laws.append(&mut loops);
-    Ok(PeriodMap { n, m, laws })
+    let mut b = MapBuilder::new(c, MAX_SEGMENTS);
+    b.add(run)?;
+    b.finish()
 }
 
 impl PeriodMap {
@@ -336,6 +381,25 @@ impl PeriodMap {
             }
         }
         out
+    }
+
+    /// c of the map for constant sources.
+    fn constant_drive(&self) -> Vec<f64> {
+        let rows = self.m.a.chunks_exact(self.n + 1).take(self.n);
+        rows.map(|r| r[self.n]).collect()
+    }
+
+    /// The state with x = M·x + c for `drive` = c. `end` is a state that satisfies the laws.
+    fn fixed_point(&self, drive: &[f64], end: &[f64]) -> Result<Vec<f64>> {
+        let mut rhs: Vec<f64> = drive.iter().map(|c| -c).collect();
+        for l in &self.laws {
+            // L·x of the loop, which the end of the run satisfies.
+            let s: f64 = l.iter().zip(end).map(|(y, x)| y * x).sum();
+            for (r, y) in rhs.iter_mut().zip(l) {
+                *r -= y * s / square(l);
+            }
+        }
+        Lu::factor_dense(self.newton_matrix(), self.n)?.solve(&rhs)
     }
 }
 
@@ -367,16 +431,8 @@ fn fixed_point(c: &Circuit, run: &SwitchingResult) -> Result<Vec<f64>> {
         )));
     }
     let map = period_map(c, run)?;
-    let n = map.n;
-    let mut rhs: Vec<f64> = map.m.a.chunks_exact(n + 1).take(n).map(|r| -r[n]).collect();
-    for l in &map.laws {
-        // L·x of the loop, which the end of the run satisfies.
-        let s: f64 = l.iter().zip(&run.final_state).map(|(y, x)| y * x).sum();
-        for (r, y) in rhs.iter_mut().zip(l) {
-            *r -= y * s / square(l);
-        }
-    }
-    Lu::factor_dense(map.newton_matrix(), n)?.solve(&rhs)
+    let drive = map.constant_drive();
+    map.fixed_point(&drive, &run.final_state)
 }
 
 /// Start state of the periodic steady state of `c` with constant sources, for calculations that
@@ -396,10 +452,109 @@ pub(crate) fn periodic_start(
     rounds: usize,
     observer: &mut dyn FnMut(Progress) -> Control,
 ) -> Result<Vec<f64>> {
+    if !c.elements.iter().any(super::Element::is_state) {
+        return Ok(Vec::new());
+    }
     let mut x: Option<Vec<f64>> = None;
     for _ in 0..rounds {
         let run = c.switching_transient_observed(opts, x.as_deref(), observer)?;
         let new = fixed_point(c, &run)?;
+        let settled = x.is_some_and(|x| {
+            x.iter()
+                .zip(&new)
+                .all(|(a, b)| (a - b).abs() <= tol * b.abs().max(1.0))
+        });
+        if settled {
+            return Ok(new);
+        }
+        x = Some(new);
+    }
+    Err(Error::NoConvergence { iterations: rounds })
+}
+
+/// Runs `c` through the instants `bounds` (s, ascending, at least two), one run from each to the next
+/// with `opts` for all else, and gives every result to `each`: a long run whose waveforms need not be
+/// kept. The first run starts from `x0`. A bound at the instant of a gate edge hides that edge from
+/// [`SwitchingResult::events`]. Returns the last state.
+pub(crate) fn run_in_parts(
+    c: &Circuit,
+    opts: &SwitchingOptions,
+    bounds: &[f64],
+    x0: Option<&[f64]>,
+    observer: &mut dyn FnMut(Progress) -> Control,
+    each: &mut dyn FnMut(SwitchingResult) -> Result<()>,
+) -> Result<Vec<f64>> {
+    let mut x = x0.map(<[f64]>::to_vec);
+    for b in bounds.windows(2) {
+        let mut o = opts.clone();
+        (o.t_start, o.t_stop) = (b[0], b[1]);
+        let run = c.switching_transient_observed(&o, x.as_deref(), observer)?;
+        x = Some(run.final_state.clone());
+        each(run)?;
+    }
+    Ok(x.unwrap_or_default())
+}
+
+/// State at the first point of `run`: after a redistribution in capacitor loops.
+fn start_state(c: &Circuit, run: &SwitchingResult) -> Vec<f64> {
+    let at = |n: super::NodeId| n.0.checked_sub(1).map_or(0.0, |k| run.node_voltages[k][0]);
+    run.state_elements
+        .iter()
+        .map(|&j| match &c.elements[j] {
+            e if matches!(e.kind, ElementKind::Capacitor { .. }) => at(e.a) - at(e.b),
+            _ => run.element_currents[j][0],
+        })
+        .collect()
+}
+
+/// [`periodic_start`] for a long period with many switching cycles: the period from `bounds`' first to
+/// its last instant is calculated in parts ([`run_in_parts`]), up to `max_segments` switching states are
+/// allowed, and the sources need not be constant. For those, c = x(T) − M·x(0) comes from the
+/// integration, whose tolerance then limits the result. `seen` gets every part of every round.
+///
+/// Errors: as [`periodic_start`].
+pub(crate) fn long_periodic_start(
+    c: &Circuit,
+    opts: &SwitchingOptions,
+    bounds: &[f64],
+    max_segments: usize,
+    tol: f64,
+    rounds: usize,
+    observer: &mut dyn FnMut(Progress) -> Control,
+    seen: &mut dyn FnMut(&SwitchingResult),
+) -> Result<Vec<f64>> {
+    let constant = c.elements.iter().all(|e| match &e.kind {
+        ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) => {
+            matches!(w, Waveform::Dc { .. })
+        }
+        _ => true,
+    });
+    if !c.elements.iter().any(super::Element::is_state) {
+        run_in_parts(c, opts, bounds, None, observer, &mut |run| {
+            seen(&run);
+            Ok(())
+        })?;
+        return Ok(Vec::new());
+    }
+    let mut x: Option<Vec<f64>> = None;
+    for _ in 0..rounds {
+        let mut map = MapBuilder::new(c, max_segments);
+        let mut first: Option<Vec<f64>> = None;
+        let end = run_in_parts(c, opts, bounds, x.as_deref(), observer, &mut |run| {
+            seen(&run);
+            first.get_or_insert_with(|| start_state(c, &run));
+            map.add(&run)
+        })?;
+        let map = map.finish()?;
+        let mut drive = map.constant_drive();
+        if !constant {
+            let x_0 = first.unwrap_or_default();
+            let rows = map.m.a.chunks_exact(map.n + 1);
+            for ((d, row), e) in drive.iter_mut().zip(rows).zip(&end) {
+                *d = e - row.iter().zip(&x_0).map(|(m, x)| m * x).sum::<f64>();
+            }
+        }
+        let new = map.fixed_point(&drive, &end)?;
         let settled = x.is_some_and(|x| {
             x.iter()
                 .zip(&new)

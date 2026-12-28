@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::circuit::ac::Complex;
 use crate::losses::fourier;
 use crate::{Error, Result};
 
@@ -24,6 +25,15 @@ impl Harmonics {
     /// Frequency of harmonic `k` (count, from 1) in Hz.
     pub fn frequency(&self, k: usize) -> f64 {
         k as f64 * self.f_0
+    }
+
+    /// Phasors (peak, of a cosine; unit of the signal) of the harmonics 1, 2, …
+    pub fn phasors(&self) -> Vec<Complex> {
+        let of = |(rms, phase): (&f64, &f64)| {
+            let (s, c) = phase.sin_cos();
+            Complex::new(c, s) * (std::f64::consts::SQRT_2 * rms)
+        };
+        self.rms.iter().zip(&self.phase).map(of).collect()
     }
 }
 

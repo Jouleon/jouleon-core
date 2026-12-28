@@ -10,9 +10,9 @@ use jouleon_core::circuit::detailed::{
 };
 use jouleon_core::circuit::{Circuit, Control, NodeId, Pwm, Waveform};
 use jouleon_core::emc::{
-    conducted_emission, conducted_emission_with, dbuv, harmonics, ArtificialNetwork, EdgeModel,
-    EmissionExtras, EmissionOptions, EmissionRun, MeasuringPorts, NetworkPort, RealEdges,
-    StrayInductance, Trace,
+    conducted_emission, conducted_emission_with, dbuv, harmonics, ArtificialNetwork, DetectorKind,
+    EdgeModel, EmissionExtras, EmissionOptions, EmissionRun, MeasuringPorts, NetworkPort,
+    RealEdges, StrayInductance, Trace,
 };
 use jouleon_core::Error;
 
@@ -372,6 +372,57 @@ fn matches_ngspice(filtered: bool, reference: &[(usize, [f64; 4])]) -> EmissionR
     run
 }
 
+/// The unfiltered half bridge over 12 cycles, as if its waveforms repeated only with 8.3 kHz: the run in
+/// pieces and the detectors of the receiver against the line spectrum of one cycle, which
+/// `half_bridge_with_real_edges_matches_ngspice` checks. The losses and a current are the same, too.
+#[test]
+fn real_edges_over_many_cycles_give_the_line_spectrum() {
+    let (c, ports, real) = half_bridge(false);
+    let mut extras = EmissionExtras::default();
+    extras.currents = vec!["Iload".into()];
+    let mut run = |cycles: f64| {
+        let mut o = EmissionOptions::new(cycles * 10e-6);
+        o.edges = EdgeModel::Real(Box::new(real.clone()));
+        o.f_max = 10e6;
+        conducted_emission_with(&c, ports, &o, &extras, &mut |_| Control::Continue).unwrap()
+    };
+    let (one, many) = (run(1.0), run(12.0));
+    let r = many.receiver.as_ref().unwrap();
+    for trace in [
+        Trace::Line1,
+        Trace::Line2,
+        Trace::Common,
+        Trace::Differential,
+    ] {
+        let want = &one.run.disturbance;
+        for (f, want) in want.f.iter().zip(want.levels(trace)) {
+            if *want < 30.0 {
+                continue;
+            }
+            for kind in [
+                DetectorKind::Peak,
+                DetectorKind::QuasiPeak,
+                DetectorKind::Average,
+            ] {
+                let read = r.disturbance(kind);
+                let at = read.f.iter().position(|x| (x - f).abs() < 1.0).unwrap();
+                let got = read.levels(trace)[at];
+                assert!(
+                    (got - want).abs() < 0.15,
+                    "{trace:?} {kind:?} {f}: {got} {want}"
+                );
+            }
+        }
+    }
+    for (a, b) in one.losses.iter().zip(&many.losses) {
+        assert_eq!(a.element, b.element);
+        assert!((a.p / b.p - 1.0).abs() < 5e-3, "{a:?} {b:?}");
+    }
+    assert_eq!(many.losses.len(), 2);
+    assert!(many.currents[0].i.iter().all(|i| (i - 15.0).abs() < 1e-9));
+    assert_eq!(many.currents[0].i.len(), many.run.times.len());
+}
+
 #[test]
 fn bad_cases_are_errors() {
     let (c, ports, real) = half_bridge(false);
@@ -380,9 +431,9 @@ fn bad_cases_are_errors() {
     };
     let o = EmissionOptions::new(10e-6);
     let invalid = |e| matches!(e, Error::InvalidParameter(_));
-    // Several lines within the receiver bandwidth.
+    // Too many harmonics up to 30 MHz.
     assert!(matches!(
-        run(ports, &EmissionOptions::new(1.0 / 50.0)),
+        run(ports, &EmissionOptions::new(1.0 / 5.0)),
         Error::Unsupported(_)
     ));
     for period in [0.0, -1e-5, f64::NAN] {
