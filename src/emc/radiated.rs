@@ -449,8 +449,12 @@ impl Transfer {
         Some([mix(&self.low), mix(&self.high)])
     }
 
-    /// Field strength for the current `level` in dBµA (RMS) at the frequencies `f` in Hz (ascending). Frequencies
-    /// outside the transfer are left out.
+    /// Field strength for the current `level` in dBµA (RMS) at the frequencies `f` in Hz (ascending; twice the same
+    /// one is a step).
+    ///
+    /// The current runs straight over lg f between its points, so the result holds its frequencies and the
+    /// calculated ones between them: a resonance of the cable between two points is not missed. For single
+    /// lines (harmonics) this is the envelope. Frequencies outside the transfer are left out.
     ///
     /// Errors: [`Error::InvalidParameter`] for lists of different lengths, values that are not finite or
     /// frequencies that do not ascend.
@@ -462,8 +466,25 @@ impl Transfer {
         if !f.iter().chain(level).all(|x| x.is_finite()) || f.windows(2).any(|w| w[1] < w[0]) {
             return bad("needs finite levels and ascending frequencies");
         }
+        let mut points = Vec::with_capacity(f.len() + self.f.len());
+        for (k, (&f_1, &i_1)) in f.iter().zip(level).enumerate() {
+            if k > 0 {
+                let (f_0, i_0) = (f[k - 1], level[k - 1]);
+                let from = self.f.partition_point(|&x| x <= f_0);
+                for &x in self.f[from..].iter().take_while(|&&x| x < f_1) {
+                    // A point at 0 Hz or below has no logarithm; the current is constant from there.
+                    let part = if f_0 > 0.0 {
+                        (x / f_0).ln() / (f_1 / f_0).ln()
+                    } else {
+                        1.0
+                    };
+                    points.push((x, i_0 + part * (i_1 - i_0)));
+                }
+            }
+            points.push((f_1, i_1));
+        }
         let mut out = FieldStrength::default();
-        for (&f, &i) in f.iter().zip(level) {
+        for (f, i) in points {
             if let Some([low, high]) = self.at(f) {
                 out.f.push(f);
                 out.low.push(low + i);

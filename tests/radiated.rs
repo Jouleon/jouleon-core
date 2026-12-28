@@ -349,6 +349,30 @@ fn allowed_current_gives_exactly_the_limit() {
     assert!((5.0..35.0).contains(&level[0]), "{}", level[0]);
 }
 
+/// Two points of a current that falls by 20 dB per decade: the field is transfer + 40 − 20·lg(f / 30 MHz) at every
+/// calculated frequency, also at the resonances between the points.
+#[test]
+fn a_sparse_current_misses_no_resonance() {
+    let grid = frequencies(101);
+    let t = cable_transfer(&Cable::new(3.0), &AntennaSetup::SITE_3_M, &grid).unwrap();
+    let field = t.field(&[30e6, 300e6], &[40.0, 20.0]).unwrap();
+    assert_eq!(field.f, grid);
+    for (k, f) in grid.iter().enumerate() {
+        let want = t.high[k] + 40.0 - 20.0 * (f / 30e6).log10();
+        assert!((field.high[k] - want).abs() < 1e-9, "{f}");
+    }
+    // Wider than the range, with a step at 100 MHz: both levels are there.
+    let f = [1e6, 100e6, 100e6, 1e9];
+    let field = t.field(&f, &[10.0, 10.0, 30.0, 30.0]).unwrap();
+    assert_eq!((field.f[0], field.f.last()), (30e6, grid.last()));
+    let at_step: Vec<f64> = (0..field.f.len())
+        .filter(|&k| field.f[k] == 100e6)
+        .map(|k| field.high[k])
+        .collect();
+    assert_eq!(at_step.len(), 2);
+    assert!((at_step[1] - at_step[0] - 20.0).abs() < 1e-9);
+}
+
 #[test]
 fn between_the_calculated_frequencies() {
     let cable = Cable::new(1.5);
