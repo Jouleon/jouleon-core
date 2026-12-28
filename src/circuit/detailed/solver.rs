@@ -1,4 +1,11 @@
 //! Time integration of the detailed transient: TR-BDF2 with Newton iterations.
+//!
+//! Only the devices are non-linear, and each of them acts on the circuit through at most two ports
+//! (gate-source and drain-source). Newton therefore runs on the port voltages alone: the matrix of
+//! the circuit is factorised once per step ([`Reference`]), and a linearisation of the devices that
+//! differs from the factorised one is a correction of low rank (Sherman-Morrison-Woodbury formula;
+//! Golub & Van Loan, *Matrix Computations*, 4th ed., §2.1.4). The iterates are those of a Newton
+//! method on all unknowns.
 
 use super::model::{Bipolar, Channel, DiodeAt};
 use super::{
@@ -18,6 +25,10 @@ const W: f64 = 0.5 * std::f64::consts::FRAC_1_SQRT_2;
 
 /// Newton iterations per stage before the step is retaken shorter (count).
 const MAX_NEWTON: usize = 25;
+/// Largest entry of Z·ΔG (dimensionless, [`Reference`]) for which a changed linearisation of the
+/// devices is a correction of the factorised one. The correction loses about as many digits as this
+/// number has; beyond it the circuit is factorised again.
+const MAX_CORRECTION: f64 = 1e5;
 /// Newton tolerance as a fraction of the local error tolerance (dimensionless).
 const NEWTON_FRACTION: f64 = 1e-3;
 /// Largest growth of the step length per step (dimensionless).
@@ -193,6 +204,137 @@ fn add_a(sys: &mut MnaSystem, r: NodeId, c: NodeId, v: f64) {
 fn add_b(sys: &mut MnaSystem, r: NodeId, v: f64) {
     if let Some(r) = row(r) {
         sys.b[r] += v;
+    }
+}
+
+/// Derivatives of the terminal currents of a device by its port voltages in S, as [`DevStamp::g`].
+type Slopes = [f64; 4];
+
+/// Voltages (V) or currents (A) of the ports of every device: gate-source, drain-source.
+type Ports = Vec<[f64; 2]>;
+
+/// Factorised matrix A of a stage with the devices linearised at some port voltages, and its
+/// response to the port currents.
+///
+/// Port 2k of device k is the gate-source port, port 2k + 1 the drain-source port. With U the
+/// incidence of the port currents (in at the gate or drain, out at the source) and Uᵀ the one of the port
+/// voltages, another linearisation has the matrix A + U·ΔG·Uᵀ.
+struct Reference {
+    lu: Lu,
+    /// Linearisation of the devices in A.
+    slopes: Vec<Slopes>,
+    /// Solution of A·w = u for a unit current into every port; empty for the gate port of a
+    /// diode, which does not exist.
+    w: Vec<Vec<f64>>,
+    /// Port voltage p for a unit current into port q in Ω, Z = Uᵀ·A⁻¹·U, row-major.
+    z: Vec<f64>,
+}
+
+impl Reference {
+    /// Solves (A + U·ΔG·Uᵀ)·x = b − U·j with the devices linearised at `slopes` for the port
+    /// voltages of x. `v_b` are the port voltages (V) of A⁻¹·b and `j` port currents (A), both
+    /// as [gate-source, drain-source] per device. Returns the port voltages and the port currents y
+    /// with x = A⁻¹·(b − U·y) ([`Reference::solution`]), or
+    /// `None` when the correction would lose too many digits ([`MAX_CORRECTION`]).
+    fn ports(&self, slopes: &[Slopes], v_b: &[[f64; 2]], j: &[[f64; 2]]) -> Option<(Ports, Ports)> {
+        let m = self.w.len();
+        let change: Vec<Slopes> = slopes
+            .iter()
+            .zip(&self.slopes)
+            .map(|(g, g_0)| std::array::from_fn(|n| g[n] - g_0[n]))
+            .collect();
+        // (I + Z·ΔG)·v = v_b − Z·j.
+        let mut a = vec![0.0; m * m];
+        let mut v = v_b.to_vec();
+        let mut largest = 0.0f64;
+        for (p, (row, z)) in a
+            .chunks_exact_mut(m.max(1))
+            .zip(self.z.chunks_exact(m.max(1)))
+            .enumerate()
+        {
+            let mut b = v_b[p / 2][p % 2];
+            for (k, (d, j)) in change.iter().zip(j).enumerate() {
+                // Port currents [i_g, i_d] by the port voltages [v_gs, v_ds].
+                let (z_g, z_d) = (z[2 * k], z[2 * k + 1]);
+                row[2 * k] = z_g * d[2] + z_d * d[0];
+                row[2 * k + 1] = z_g * d[3] + z_d * d[1];
+                largest = largest.max(row[2 * k].abs()).max(row[2 * k + 1].abs());
+                b -= z_g * j[0] + z_d * j[1];
+            }
+            row[p] += 1.0;
+            v[p / 2][p % 2] = b;
+        }
+        if largest > MAX_CORRECTION || !eliminate(&mut a, v.as_flattened_mut()) {
+            return None;
+        }
+        let y = change.iter().zip(j).zip(&v);
+        let y = y.map(|((d, j), v)| {
+            [
+                j[0] + d[2] * v[0] + d[3] * v[1],
+                j[1] + d[0] * v[0] + d[1] * v[1],
+            ]
+        });
+        let y = y.collect();
+        Some((v, y))
+    }
+
+    /// x = A⁻¹·(b − U·y) from `x` = A⁻¹·b and the port currents `y` of [`Reference::ports`].
+    fn solution(&self, mut x: Vec<f64>, y: &[[f64; 2]]) -> Vec<f64> {
+        for (w, i) in self.w.iter().zip(y.as_flattened()) {
+            for (x, w) in x.iter_mut().zip(w) {
+                *x -= w * i;
+            }
+        }
+        x
+    }
+}
+
+/// Solves the dense row-major system `a`·x = `b` in place by elimination with partial pivoting;
+/// `false` for a singular matrix.
+fn eliminate(a: &mut [f64], b: &mut [f64]) -> bool {
+    let n = b.len();
+    for k in 0..n {
+        let mut p = k;
+        for i in k + 1..n {
+            if a[i * n + k].abs() > a[p * n + k].abs() {
+                p = i;
+            }
+        }
+        let pivot = a[p * n + k];
+        if pivot == 0.0 || !pivot.is_finite() {
+            return false;
+        }
+        if p != k {
+            for c in k..n {
+                a.swap(k * n + c, p * n + c);
+            }
+            b.swap(k, p);
+        }
+        let (top, below) = a.split_at_mut((k + 1) * n);
+        let top = &top[k * n..];
+        for (i, row) in below.chunks_exact_mut(n).enumerate() {
+            let f = row[k] / pivot;
+            if f != 0.0 {
+                for (x, t) in row[k + 1..].iter_mut().zip(&top[k + 1..]) {
+                    *x -= f * t;
+                }
+                b[k + 1 + i] -= f * b[k];
+            }
+        }
+    }
+    for k in (0..n).rev() {
+        let s: f64 = (k + 1..n).map(|c| a[k * n + c] * b[c]).sum();
+        b[k] = (b[k] - s) / a[k * n + k];
+    }
+    b.iter().all(|x| x.is_finite())
+}
+
+/// `None` instead of [`Error::NonFinite`].
+fn finite<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(x) => Ok(Some(x)),
+        Err(Error::NonFinite(_)) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -376,8 +518,8 @@ impl<'a> Engine<'a> {
     }
 
     /// Matrix of a stage of length `dh` (s): linear elements plus the devices linearised at
-    /// `stamps`.
-    fn assemble(&mut self, dh: f64, t: f64, stamps: &[DevStamp]) {
+    /// `slopes`.
+    fn assemble(&mut self, dh: f64, t: f64, slopes: &[Slopes]) {
         let c = &self.dc.circuit;
         let sys = &mut self.sys;
         sys.a.clear_values();
@@ -386,14 +528,14 @@ impl<'a> Engine<'a> {
         }
         self.mag
             .stamp_matrix(sys, &self.map, dh, StepMethod::BackwardEuler);
-        for (dev, st) in self.devs.iter().zip(stamps) {
+        for (dev, y) in self.devs.iter().zip(slopes) {
             let (d, g, s) = (dev.d, dev.g, dev.s);
             // i_d enters at the drain, i_g at the gate, both leave at the source (a diode has
             // gate = source = anode and no gate terms).
             for (n, g_gs, g_ds) in [
-                (d, st.g[0], st.g[1]),
-                (g, st.g[2], st.g[3]),
-                (s, -st.g[0] - st.g[2], -st.g[1] - st.g[3]),
+                (d, y[0], y[1]),
+                (g, y[2], y[3]),
+                (s, -y[0] - y[2], -y[1] - y[3]),
             ] {
                 add_a(sys, n, g, g_gs);
                 add_a(sys, n, d, g_ds);
@@ -409,9 +551,52 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Factorises the matrix of a stage of length `dh` (s) with the devices linearised at `slopes`.
+    /// `None` when the response to a port current is not finite.
+    fn reference(&mut self, dh: f64, t: f64, slopes: Vec<Slopes>) -> Result<Option<Reference>> {
+        self.assemble(dh, t, &slopes);
+        let lu = Lu::factor(&mut self.sys.a)?;
+        let m = 2 * self.devs.len();
+        let mut w = Vec::with_capacity(m);
+        for p in 0..m {
+            let dev = &self.devs[p / 2];
+            let from = if p % 2 == 1 { dev.d } else { dev.g };
+            if p % 2 == 0 && !dev.has_gate {
+                w.push(Vec::new());
+                continue;
+            }
+            self.sys.b.iter_mut().for_each(|b| *b = 0.0);
+            add_b(&mut self.sys, from, 1.0);
+            add_b(&mut self.sys, dev.s, -1.0);
+            match finite(lu.solve(&self.sys.b))? {
+                Some(x) => w.push(x),
+                None => return Ok(None),
+            }
+        }
+        let mut z = vec![0.0; m * m];
+        for (q, w) in w.iter().enumerate().filter(|(_, w)| !w.is_empty()) {
+            for (k, v) in self.port_voltages(w).iter().enumerate() {
+                z[2 * k * m + q] = v[0];
+                z[(2 * k + 1) * m + q] = v[1];
+            }
+        }
+        Ok(Some(Reference { lu, slopes, w, z }))
+    }
+
+    /// [v_gs, v_ds] (V) of every device for the solution `x`.
+    fn port_voltages(&self, x: &[f64]) -> Ports {
+        self.devs
+            .iter()
+            .map(|d| [self.sys.voltage(x, d.g, d.s), self.sys.voltage(x, d.d, d.s)])
+            .collect()
+    }
+
     /// Solves one implicit stage that ends at `t` (s) with the diagonal step `dh` (s) from the
     /// histories `hx` (elements) and `hq` (devices). `t_side` selects the segment of the
-    /// driver resistance. `None` when Newton does not converge.
+    /// driver resistance. `reference` is the factorised matrix of an earlier stage with the same
+    /// `dh` and `t_side`, if there is one; the stage leaves there the one it ended with. Returns the stage and the
+    /// linearisation of the devices in its last iteration, `None` when Newton does not converge.
+    #[allow(clippy::too_many_arguments)]
     fn stage(
         &mut self,
         t: f64,
@@ -420,7 +605,8 @@ impl<'a> Engine<'a> {
         hx: &[f64],
         hq: &[Charges],
         guess: &[[f64; 2]],
-    ) -> Result<Option<(Stage, Lu)>> {
+        reference: &mut Option<Reference>,
+    ) -> Result<Option<(Stage, Vec<Slopes>)>> {
         let c = &self.dc.circuit;
         // Right-hand side of the linear elements, the same in every iteration.
         self.sys.b.iter_mut().for_each(|b| *b = 0.0);
@@ -446,46 +632,48 @@ impl<'a> Engine<'a> {
             add_b(&mut self.sys, drv.out, i);
             add_b(&mut self.sys, drv.reference, -i);
         }
-        let b0 = self.sys.b.clone();
+        let b = self.sys.b.clone();
+        // Solution without the port currents and its port voltages, for the present reference.
+        let mut base: Option<(Vec<f64>, Ports)> = None;
         let mut v = guess.to_vec();
         for _ in 0..MAX_NEWTON {
             self.newton += 1;
-            let stamps: Vec<DevStamp> = self
-                .devs
-                .iter()
-                .zip(&v)
-                .zip(hq)
-                .map(|((dev, v), h)| dev.stage(*v, h, dh))
-                .collect();
-            self.assemble(dh, t_side, &stamps);
-            self.sys.b.copy_from_slice(&b0);
-            for ((dev, st), v) in self.devs.iter().zip(&stamps).zip(&v) {
-                let j_d = st.i_d - st.g[0] * v[0] - st.g[1] * v[1];
-                let j_g = st.i_g - st.g[2] * v[0] - st.g[3] * v[1];
-                add_b(&mut self.sys, dev.d, -j_d);
-                if dev.has_gate {
-                    add_b(&mut self.sys, dev.g, -j_g);
-                    add_b(&mut self.sys, dev.s, j_d + j_g);
-                } else {
-                    add_b(&mut self.sys, dev.s, j_d);
-                }
+            let mut slopes = Vec::with_capacity(self.devs.len());
+            let mut j = Vec::with_capacity(self.devs.len());
+            for ((dev, v), h) in self.devs.iter().zip(&v).zip(hq) {
+                let st = dev.stage(*v, h, dh);
+                j.push([
+                    st.i_g - st.g[2] * v[0] - st.g[3] * v[1],
+                    st.i_d - st.g[0] * v[0] - st.g[1] * v[1],
+                ]);
+                slopes.push(st.g);
             }
-            let lu = Lu::factor(&mut self.sys.a)?;
-            let x = match lu.solve(&self.sys.b) {
-                Ok(x) => x,
-                Err(Error::NonFinite(_)) => return Ok(None),
-                Err(e) => return Err(e),
+            let mut solved = None;
+            // An earlier matrix, unless it is too far from this linearisation.
+            if let Some(r) = reference.as_ref() {
+                if base.is_none() {
+                    base = finite(r.lu.solve(&b))?.map(|x| {
+                        let v = self.port_voltages(&x);
+                        (x, v)
+                    });
+                }
+                solved = base.as_ref().and_then(|(_, v)| r.ports(&slopes, v, &j));
+            }
+            if solved.is_none() {
+                *reference = self.reference(dh, t_side, slopes.clone())?;
+                let Some(r) = reference.as_ref() else {
+                    return Ok(None);
+                };
+                let Some(x) = finite(r.lu.solve(&b))? else {
+                    return Ok(None);
+                };
+                let v = self.port_voltages(&x);
+                solved = r.ports(&slopes, &v, &j);
+                base = Some((x, v));
+            }
+            let Some((v_new, y)) = solved else {
+                return Ok(None);
             };
-            let v_new: Vec<[f64; 2]> = self
-                .devs
-                .iter()
-                .map(|d| {
-                    [
-                        self.sys.voltage(&x, d.g, d.s),
-                        self.sys.voltage(&x, d.d, d.s),
-                    ]
-                })
-                .collect();
             // The devices are the only non-linear part: once their voltages stand still, the last
             // linear solution is the solution.
             let converged = v_new.iter().zip(&v).enumerate().all(|(k, (a, b))| {
@@ -493,7 +681,11 @@ impl<'a> Engine<'a> {
             });
             v = v_new;
             if converged {
-                return Ok(Some((self.finish(x, v, dh, hx, hq), lu)));
+                let (Some(r), Some((x, _))) = (reference.as_ref(), base) else {
+                    return Ok(None);
+                };
+                let x = r.solution(x, &y);
+                return Ok(Some((self.finish(x, v, dh, hx, hq), slopes)));
             }
         }
         Ok(None)
@@ -544,12 +736,14 @@ impl<'a> Engine<'a> {
     }
 
     /// Largest ratio of the filtered local error of the states to its tolerance. `ex` and `eq` are the
-    /// errors of the integrated quantities, `v` the device voltages; the solve with the stage matrix turns them into
+    /// errors of the integrated quantities, `v` the device voltages; the solve with the stage matrix (the
+    /// devices linearised at `slopes`) turns them into
     /// errors of the node voltages and branch currents and damps the stiff ones (Hosea &
     /// Shampine 1996, sec. 5; Hairer & Wanner, *Solving ODEs II*, §IV.8).
     fn error_ratio(
         &mut self,
-        lu: &Lu,
+        reference: &Reference,
+        slopes: &[Slopes],
         dh: f64,
         ex: &[f64],
         eq: &[Charges],
@@ -600,11 +794,14 @@ impl<'a> Engine<'a> {
                 add_b(&mut self.sys, dev.s, -j_d);
             }
         }
-        let e = match lu.solve(&self.sys.b) {
-            Ok(e) => e,
-            Err(Error::NonFinite(_)) => return Ok(f64::INFINITY),
-            Err(e) => return Err(e),
+        let Some(x) = finite(reference.lu.solve(&self.sys.b))? else {
+            return Ok(f64::INFINITY);
         };
+        let none = vec![[0.0; 2]; slopes.len()];
+        let Some((v_e, y)) = reference.ports(slopes, &self.port_voltages(&x), &none) else {
+            return Ok(f64::INFINITY);
+        };
+        let e = reference.solution(x, &y);
         let mut r: f64 = 0.0;
         // The stored charge is a state of its own: with a voltage across the diode that the
         // circuit imposes, no other error shows it.
@@ -636,11 +833,7 @@ impl<'a> Engine<'a> {
             if d.c_ds.is_none() {
                 continue;
             }
-            let v = [
-                self.sys.voltage(&e, d.g, d.s),
-                self.sys.voltage(&e, d.d, d.s),
-            ];
-            for (m, v) in v.iter().enumerate() {
+            for (m, v) in v_e[k].iter().enumerate() {
                 r = r.max(v.abs() / self.tol_dev(k, m));
             }
         }
@@ -694,7 +887,9 @@ impl<'a> Engine<'a> {
         };
         let (c1, a1) = if restart { (D, 0.0) } else { (2.0 * D, D) };
         let (hx, hq) = hist(&[(st, a1)]);
-        let Some((s1, _)) = self.stage(t0 + c1 * h, mid, dh, &hx, &hq, &st.v)? else {
+        // Both stages have the same length, so they share the factorised matrix.
+        let mut lu = None;
+        let Some((s1, _)) = self.stage(t0 + c1 * h, mid, dh, &hx, &hq, &st.v, &mut lu)? else {
             return Ok(None);
         };
         let (hx, hq) = if restart {
@@ -702,9 +897,10 @@ impl<'a> Engine<'a> {
         } else {
             hist(&[(st, W), (&s1.st, W)])
         };
-        let Some((s2, lu)) = self.stage(t1, mid, dh, &hx, &hq, &s1.st.v)? else {
+        let Some((s2, slopes)) = self.stage(t1, mid, dh, &hx, &hq, &s1.st.v, &mut lu)? else {
             return Ok(None);
         };
+        let Some(lu) = lu else { return Ok(None) };
         // Differences b − b̂ of the solution and the embedded one.
         let (e0, e1, e2) = if restart {
             (0.0, -D, D) // embedded: first order, b̂ = (1, 0)
@@ -727,7 +923,7 @@ impl<'a> Engine<'a> {
             })
             .collect();
         self.update_scale(&s2);
-        let r = self.error_ratio(&lu, dh, &ex, &eq, &s2.st.v)?;
+        let r = self.error_ratio(&lu, &slopes, dh, &ex, &eq, &s2.st.v)?;
         Ok(Some((s1, s2, r)))
     }
 
@@ -989,4 +1185,136 @@ pub(super) fn run(
         rec.clear();
     }
     Ok(rec.res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit::detailed::{
+        DeviceStart, DiodeModel, GateDrive, GateSignal, MosfetModel, Package,
+    };
+    use crate::circuit::Circuit;
+
+    #[test]
+    fn elimination_with_row_exchange() {
+        // [0 2; 4 1]·[1; 3] = [6; 7]: the first pivot is zero without an exchange.
+        let mut b = [6.0, 7.0];
+        assert!(eliminate(&mut [0.0, 2.0, 4.0, 1.0], &mut b));
+        assert_eq!(b, [1.0, 3.0]);
+        assert!(!eliminate(&mut [1.0, 2.0, 2.0, 4.0], &mut [1.0, 1.0]));
+        assert!(!eliminate(&mut [f64::NAN], &mut [1.0]));
+        assert!(eliminate(&mut [], &mut []));
+    }
+
+    /// The correction of the factorised matrix gives the solution of a factorisation with the new
+    /// linearisation: a MOSFET and a diode at an inductive node, with slopes from blocking to
+    /// fully on.
+    #[test]
+    fn port_correction_equals_a_new_factorisation() {
+        let mut c = Circuit::new();
+        let (bus, sw) = (c.add_node("bus"), c.add_node("sw"));
+        c.voltage_source("v", bus, NodeId::GROUND, Waveform::Dc { value: 400.0 });
+        c.inductor("l", bus, sw, 100e-6, 10.0);
+        c.capacitor("c", sw, NodeId::GROUND, 50e-12, 0.0);
+        let mut dc = DetailedCircuit::new(c);
+        let curve = CapacitanceCurve::constant(100e-12);
+        let diode = DiodeModel {
+            v_f0: 1.0,
+            v_f0_tc: 0.0,
+            r_f: 0.02,
+            r_f_tc: 0.0,
+            v_smooth: 0.05,
+            c_j: Some(curve.clone()),
+            recovery: None,
+        };
+        let mosfet = MosfetModel {
+            v_th: 4.0,
+            v_th_tc: 0.0,
+            k: 6.0,
+            alpha: 1.6,
+            mobility_exp: 0.0,
+            lambda: 0.0,
+            dibl: 0.0,
+            v_smooth: 0.2,
+            v_gs_on: 15.0,
+            r_ds_on_25: 0.04,
+            r_ds_on_tc: 0.0,
+            c_gs: 2e-9,
+            c_gd: curve.clone(),
+            c_ds: curve,
+            r_g_int: 2.0,
+            body: Some(diode.clone()),
+        };
+        let package = Package {
+            l_d: 3e-9,
+            l_s: 5e-9,
+            l_g: 4e-9,
+            kelvin_source: true,
+        };
+        let drive = GateDrive {
+            v_on: 15.0,
+            v_off: 0.0,
+            r_g_on: 5.0,
+            r_g_off: 5.0,
+            t_edge: 5e-9,
+        };
+        let start = DeviceStart::default();
+        let gate = GateSignal::constant(true);
+        dc.mosfet(
+            "q",
+            sw,
+            NodeId::GROUND,
+            &mosfet,
+            &package,
+            &drive,
+            &gate,
+            25.0,
+            start,
+        )
+        .unwrap();
+        dc.diode("d", sw, bus, &diode, 25.0, start).unwrap();
+        let opts = DetailedOptions::new(0.0, 1e-6);
+        let mut eng = Engine::new(&dc, &opts).unwrap();
+        let dh = 1e-9;
+        let slopes = |v: [[f64; 2]; 2]| -> Vec<Slopes> {
+            let stamp = |(d, v): (&Dev, [f64; 2])| d.stage(v, &[0.0; N_Q], dh).g;
+            eng.devs.iter().zip(v).map(stamp).collect()
+        };
+        let off = slopes([[0.0, 400.0], [0.0, 5.0]]);
+        let on = slopes([[15.0, 0.4], [0.0, -1.3]]);
+        // The channel in its ohmic range conducts about 1/r_ds_on = 25 S more.
+        assert!(on[0][1] - off[0][1] > 10.0, "{on:?} {off:?}");
+        let j = vec![[0.3, -7.0], [0.0, 4.0]];
+        for (from, to) in [(&off, &on), (&on, &off), (&on, &on)] {
+            let r = eng.reference(dh, 0.0, from.clone()).unwrap().unwrap();
+            let n = eng.sys.b.len();
+            let b: Vec<f64> = (0..n).map(|k| 1.0 + k as f64).collect();
+            let x_b = r.lu.solve(&b).unwrap();
+            let (v, y) = r.ports(to, &eng.port_voltages(&x_b), &j).unwrap();
+            let x = r.solution(x_b, &y);
+
+            eng.assemble(dh, 0.0, to);
+            eng.sys.b.copy_from_slice(&b);
+            for (dev, [j_g, j_d]) in eng.devs.iter().zip(&j) {
+                add_b(&mut eng.sys, dev.g, -j_g);
+                add_b(&mut eng.sys, dev.d, -j_d);
+                add_b(&mut eng.sys, dev.s, j_g + j_d);
+            }
+            let want = Lu::factor(&mut eng.sys.a)
+                .unwrap()
+                .solve(&eng.sys.b)
+                .unwrap();
+            let largest = want.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            for (got, want) in x.iter().zip(&want) {
+                assert!((got - want).abs() <= 1e-10 * largest, "{got} {want}");
+            }
+            for (got, want) in v
+                .iter()
+                .flatten()
+                .zip(eng.port_voltages(&want).iter().flatten())
+            {
+                assert!((got - want).abs() <= 1e-10 * largest, "{got} {want}");
+            }
+        }
+    }
 }
