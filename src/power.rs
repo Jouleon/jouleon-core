@@ -33,7 +33,7 @@ pub const MAINS_ORDERS: usize = 40;
 pub const MAX_LINES: usize = 1 << 21;
 
 /// Lines times points up to which the sums are calculated directly (count).
-const DIRECT: usize = 20_000_000;
+const DIRECT: usize = 1_000_000;
 
 /// Harmonics of a signal over a whole number of periods.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -422,10 +422,61 @@ mod tests {
             close(s.harmonics[h - 1], want, 1e-12);
         }
         close(s.thd_f.unwrap(), (PI.powi(4) / 96.0 - 1.0).sqrt(), 1e-5);
+        // THD_R refers to the RMS value with the mean: the harmonics have √(3 − 288/π⁴), all together √7.
+        let harmonics = (3.0 - 288.0 / PI.powi(4)).sqrt();
+        close(s.thd_r.unwrap(), harmonics / 7f64.sqrt(), 1e-5);
         // Without a fundamental frequency the range is one period: order 2 is 1 Hz.
         let r = signal_spectrum(&t, &y, [0.0, 2.0], None, 4).unwrap();
         close(r.harmonics[1], s.harmonics[0], 1e-12);
         close(r.harmonics[0], 0.0, 1e-12);
+    }
+
+    /// Voltage of a leg with naturally sampled sine PWM (trailing edge, carrier f_c, ±1): order 1 has the
+    /// modulation index m, and the carrier groups the double Fourier series of Holmes, Lipo, *Pulse Width
+    /// Modulation for Power Converters* (2003), section 3.3.2: line at f_c with 2/π·(1 + J_0(πm)) (4/π of the square wave for m = 0), lines at
+    /// f_c ± n·f_1 with 2/π·|J_n(πm)|. Both ways of the calculation: 500 orders × 1 period directly
+    /// and 500 orders × 40 periods by the transform.
+    #[test]
+    fn sine_pwm_has_the_lines_of_its_double_fourier_series() {
+        let (m, ratio) = (0.8, 400usize);
+        let bessel = |n: f64, x: f64| {
+            let steps = 2000;
+            let f = |k: usize| {
+                let a = PI * (k as f64 + 0.5) / steps as f64;
+                (n * a - x * a.sin()).cos()
+            };
+            (0..steps).map(f).sum::<f64>() / steps as f64
+        };
+        for periods in [1usize, 40] {
+            let (mut t, mut y) = (vec![0.0], vec![1.0]);
+            for k in 0..ratio * periods {
+                let at = |x: f64| (k as f64 + x) / ratio as f64;
+                // On until the falling edge x with x = 1/2 + m/2·sin(2π·t), by bisection.
+                let (mut a, mut b) = (0.0, 1.0);
+                for _ in 0..50 {
+                    let x = 0.5 * (a + b);
+                    if x < 0.5 + 0.5 * m * (2.0 * PI * at(x)).sin() {
+                        a = x;
+                    } else {
+                        b = x;
+                    }
+                }
+                t.extend([at(a), at(a), at(1.0), at(1.0)]);
+                y.extend([1.0, -1.0, -1.0, 1.0]);
+            }
+            let s = signal_spectrum(&t, &y, [0.0, periods as f64], Some(1.0), 500).unwrap();
+            assert_eq!(s.periods, periods);
+            let peak = |h: usize| s.harmonics[h - 1] * 2f64.sqrt();
+            assert!((peak(1) - m).abs() < 1e-6, "{}", peak(1));
+            let carrier = 2.0 / PI * (1.0 + bessel(0.0, PI * m));
+            assert!((peak(ratio) - carrier).abs() < 1e-5, "{}", peak(ratio));
+            for n in 1..=4usize {
+                let want = 2.0 / PI * bessel(n as f64, PI * m).abs();
+                for h in [ratio - n, ratio + n] {
+                    assert!((peak(h) - want).abs() < 1e-5, "{h}: {} {want}", peak(h));
+                }
+            }
+        }
     }
 
     /// The transform for long signals gives the same as the direct sums, also with a jump between the

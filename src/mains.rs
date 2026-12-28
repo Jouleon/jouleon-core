@@ -156,7 +156,7 @@ impl HarmonicTable {
     /// the nearest row.
     ///
     /// Errors: [`Error::InvalidParameter`] for a table or operation outside the documented ranges, a
-    /// current that is not finite and ≥ 0, a missing power factor where a limit depends on it.
+    /// current that is not finite and ≥ 0.
     pub fn compare(
         &self,
         currents: &[f64],
