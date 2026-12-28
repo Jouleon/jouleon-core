@@ -43,6 +43,7 @@ mod network;
 pub mod radiated;
 mod receiver;
 mod run;
+mod source_current;
 mod spectrum;
 mod transform;
 
@@ -61,12 +62,17 @@ pub use filter::{
 };
 pub use network::{ArtificialNetwork, NetworkPort};
 pub use receiver::{
-    Detected, DetectorKind, Reading, Receiver, ReceiverSpectrum, BANDWIDTH, TUNING_STEP,
+    Band, Detected, DetectorKind, Reading, Receiver, ReceiverSpectrum, BANDWIDTH, BANDWIDTH_CD,
+    TUNING_STEP,
 };
 pub use run::{
     conducted_emission, conducted_emission_with, DeviceLoss, EdgeModel, ElementCurrent,
     EmissionDetail, EmissionExtras, EmissionOptions, EmissionRun, MeasuringPorts, RealEdges,
     StrayInductance, POINTS_PER_CYCLE, REPEAT_LEVEL,
+};
+pub use source_current::{
+    source_currents, CableGeometry, SourceCurrentOptions, SourceCurrents, SupplyCable,
+    REPEAT_CURRENT,
 };
 pub use spectrum::{harmonics, Harmonics};
 pub(crate) use transform::{Corners, TrainPlan};

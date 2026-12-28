@@ -4,6 +4,17 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.12.0] - 2026-12-28
+
+### Added
+
+- Measuring receiver of CISPR 16-1-1 bands C and D with 120 kHz bandwidth (`emc::Band`,
+  `Receiver::for_band`, jouleon/jouleon#453).
+- Currents that radiate, from the circuit with real switching edges from 30 MHz to 300 MHz
+  (`emc::source_currents`, jouleon/jouleon#453): the common-mode current of a supply cable over a plane, at the place
+  where it is largest, and the currents of elements, as readings of this receiver.
+- `emc::radiated::Cable::way`: the way of the current with the pieces down to the plane.
+
 ## [3.11.0] - 2026-12-28
 
 ### Added

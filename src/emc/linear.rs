@@ -97,6 +97,20 @@ pub(super) struct Port {
     pub i: Vec<f64>,
 }
 
+impl Port {
+    /// The resistance in Ω and the source voltage in V that stand for the part.
+    pub fn source(&self) -> (f64, Vec<f64>) {
+        let span = |y: &[f64]| {
+            let mut s = Span::default();
+            y.iter().for_each(|y| s.add(*y));
+            s.size()
+        };
+        let r = device_resistance(span(&self.v), span(&self.i));
+        let e = self.v.iter().zip(&self.i).map(|(v, i)| v - r * i);
+        (r, e.collect())
+    }
+}
+
 /// The circuit without its devices in the periodic steady state.
 pub(super) struct LinearPart {
     circuit: Circuit,
@@ -120,13 +134,7 @@ impl LinearPart {
         let mut f_0 = 0.0;
         let mut drives = Vec::with_capacity(ports.len());
         for (k, p) in ports.iter().enumerate() {
-            let span = |y: &[f64]| {
-                let mut s = Span::default();
-                y.iter().for_each(|y| s.add(*y));
-                s.size()
-            };
-            let r = device_resistance(span(&p.v), span(&p.i));
-            let e: Vec<f64> = p.v.iter().zip(&p.i).map(|(v, i)| v - r * i).collect();
+            let (r, e) = p.source();
             let h = harmonics(t, &e, n)?;
             f_0 = h.f_0;
             add_source(&mut circuit, k, [p.a, p.b], r, h.mean);

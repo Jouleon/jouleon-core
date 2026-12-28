@@ -85,7 +85,7 @@ pub const TABLE_HEIGHT: f64 = 0.8;
 const DISTANCES: [f64; 2] = [0.5, 30.0];
 
 /// Largest height of a source in m.
-const MAX_HEIGHT: f64 = 4.0;
+pub(super) const MAX_HEIGHT: f64 = 4.0;
 
 /// Elements per wavelength (count).
 const PER_WAVELENGTH: f64 = 24.0;
@@ -314,6 +314,42 @@ impl Cable {
         in_range("cable length", self.length, MIN_LENGTH, MAX_LENGTH)?;
         check_height("cable", self.height)
     }
+
+    /// Way of the common-mode current in m from the converter to the plane or the floor at the far end:
+    /// `length` and the vertical pieces that [`cable_transfer`] adds. A route or a far end that is not known
+    /// counts as horizontal and as closed.
+    pub fn way(&self, setup: &AntennaSetup) -> f64 {
+        let h = self.height.unwrap_or(setup.default_height());
+        if setup.site == Site::TestSite && self.route == Some(Route::Down) {
+            return self.length;
+        }
+        let closed = self.far_end != Some(FarEnd::Open);
+        path_length(&horizontal_path(self.length, h, setup.site, closed))
+    }
+}
+
+/// Corners of a horizontal cable of the length `l` in the height `h` (m) over a plane, from the converter to
+/// the far end, which goes down to the plane if it is `closed`.
+fn horizontal_path(l: f64, h: f64, site: Site, closed: bool) -> Vec<Vec3> {
+    let [a, b] = [-0.5, 0.5].map(|s| [s * l, 0.0, h]);
+    let mut out = vec![[a[0], 0.0, 0.0], a, b, [b[0], 0.0, 0.0]];
+    if !closed {
+        out.pop();
+    }
+    // The converter stands on the plane of a bench, but on the table of a test site.
+    if site == Site::TestSite {
+        out.remove(0);
+    }
+    out
+}
+
+/// Length in m of the straight pieces between `points`.
+fn path_length(points: &[Vec3]) -> f64 {
+    let piece = |w: &[Vec3]| {
+        let v = sub(w[1], w[0]);
+        dot(v, v).sqrt()
+    };
+    points.windows(2).map(piece).sum()
 }
 
 /// A loop with differential-mode current, e.g. the commutation loop on a board.
@@ -686,12 +722,7 @@ pub fn cable_transfer(cable: &Cable, setup: &AntennaSetup, f: &[f64]) -> Result<
                         return;
                     }
                     let parts = elements(points, rest, step);
-                    let way = rest
-                        + points
-                            .windows(2)
-                            .map(|w| sub(w[1], w[0]))
-                            .map(|v| dot(v, v).sqrt())
-                            .sum::<f64>();
+                    let way = rest + path_length(points);
                     out.extend(largest_fields(f, &parts, way, ends, ground, &antennas));
                 };
                 if route == Route::Down {
@@ -699,18 +730,16 @@ pub fn cable_transfer(cable: &Cable, setup: &AntennaSetup, f: &[f64]) -> Result<
                     add(&[[0.0, 0.0, h], [0.0, 0.0, h - down]], l - down, &far_ends);
                     continue;
                 }
-                let [a, b] = [-0.5, 0.5].map(|s| [s * l, 0.0, h]);
                 if !ground {
-                    add(&[a, b], 0.0, &far_ends);
+                    let ends = [-0.5, 0.5].map(|s| [s * l, 0.0, h]);
+                    add(&ends, 0.0, &far_ends);
                     continue;
                 }
-                let [a_0, b_0] = [[a[0], 0.0, 0.0], [b[0], 0.0, 0.0]];
                 let (open, closed): (Vec<_>, Vec<_>) =
                     far_ends.iter().partition(|&&e| e == FarEnd::Open);
-                // The converter stands on the plane of a bench, but on the table of a test site.
-                let from = usize::from(setup.site == Site::TestSite);
-                add(&[a_0, a, b][from..], 0.0, &open);
-                add(&[a_0, a, b, b_0][from..], 0.0, &closed);
+                let path = |closed| horizontal_path(l, h, setup.site, closed);
+                add(&path(false), 0.0, &open);
+                add(&path(true), 0.0, &closed);
             }
         }
         out
@@ -844,6 +873,29 @@ mod tests {
     ///
     /// Tolerance: 0.5 dB, and 5 dB where the field is near a minimum and small differences of the current
     /// decide: from 200 MHz on, the minima of the two wires lie at slightly different frequencies.
+    #[test]
+    fn way_of_a_cable_with_its_vertical_pieces() {
+        let cable = Cable {
+            far_end: Some(FarEnd::Low),
+            ..Cable::new(1.5)
+        };
+        let way = |c: &Cable, s: AntennaSetup, m: f64| assert!((c.way(&s) - m).abs() < 1e-12);
+        way(&cable, AntennaSetup::BENCH_1_M, 1.6);
+        way(&cable, AntennaSetup::SITE_3_M, 2.3);
+        let open = Cable {
+            far_end: Some(FarEnd::Open),
+            height: Some(1.0),
+            ..cable
+        };
+        way(&open, AntennaSetup::BENCH_1_M, 2.5);
+        way(&open, AntennaSetup::SITE_10_M, 1.5);
+        let down = Cable {
+            route: Some(Route::Down),
+            ..cable
+        };
+        way(&down, AntennaSetup::SITE_3_M, 1.5);
+    }
+
     #[test]
     fn current_distribution_of_nec2() {
         let nec = [
