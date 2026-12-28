@@ -29,6 +29,7 @@
 //!   networks (LISN), disturbance voltage in dBµV, measuring receiver, limit lines.
 //! - [`power`]: harmonics and distortion (THD) of a signal, active, reactive and apparent power,
 //!   power factor.
+//! - [`mains`]: harmonic currents at the public mains against a table of limits.
 //! - [`coupling`]: electro-thermal fixed-point iteration (losses ↔ junction temperature),
 //!   for one device or several devices in one thermal network.
 //!
@@ -38,6 +39,7 @@ pub mod circuit;
 pub mod coupling;
 pub mod emc;
 pub mod losses;
+pub mod mains;
 pub mod measurement;
 pub mod mission;
 pub mod network;
