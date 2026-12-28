@@ -281,7 +281,7 @@ fn bad_cases_are_errors() {
     let new = CableGeometry::new;
     for geometry in [
         new(0.0, 0.05),
-        new(11.0, 0.05),
+        new(18.1, 0.05),
         new(1.5, 0.004),
         new(1.5, f64::NAN),
         CableGeometry {
