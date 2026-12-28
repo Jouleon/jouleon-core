@@ -10,9 +10,9 @@ use jouleon_core::circuit::detailed::{
 };
 use jouleon_core::circuit::{Circuit, Control, NodeId, Pwm, Waveform};
 use jouleon_core::emc::{
-    conducted_emission, conducted_emission_with, dbuv, harmonics, ArtificialNetwork, EdgeModel,
-    EmissionExtras, EmissionOptions, EmissionRun, MeasuringPorts, NetworkPort, RealEdges,
-    StrayInductance, Trace,
+    conducted_emission, conducted_emission_with, dbuv, harmonics, ArtificialNetwork, DetectorKind,
+    EdgeModel, EmissionExtras, EmissionOptions, EmissionRun, MeasuringPorts, NetworkPort,
+    RealEdges, StrayInductance, Trace,
 };
 use jouleon_core::Error;
 
@@ -372,6 +372,57 @@ fn matches_ngspice(filtered: bool, reference: &[(usize, [f64; 4])]) -> EmissionR
     run
 }
 
+/// The unfiltered half bridge over 12 cycles, as if its waveforms repeated only with 8.3 kHz: the run in
+/// pieces and the detectors of the receiver against the line spectrum of one cycle, which
+/// `half_bridge_with_real_edges_matches_ngspice` checks. The losses and a current are the same, too.
+#[test]
+fn real_edges_over_many_cycles_give_the_line_spectrum() {
+    let (c, ports, real) = half_bridge(false);
+    let mut extras = EmissionExtras::default();
+    extras.currents = vec!["Iload".into()];
+    let run = |cycles: f64| {
+        let mut o = EmissionOptions::new(cycles * 10e-6);
+        o.edges = EdgeModel::Real(Box::new(real.clone()));
+        o.f_max = 10e6;
+        conducted_emission_with(&c, ports, &o, &extras, &mut |_| Control::Continue).unwrap()
+    };
+    let (one, many) = (run(1.0), run(12.0));
+    let r = many.receiver.as_ref().unwrap();
+    for trace in [
+        Trace::Line1,
+        Trace::Line2,
+        Trace::Common,
+        Trace::Differential,
+    ] {
+        let want = &one.run.disturbance;
+        for (f, want) in want.f.iter().zip(want.levels(trace)) {
+            if *want < 30.0 {
+                continue;
+            }
+            for kind in [
+                DetectorKind::Peak,
+                DetectorKind::QuasiPeak,
+                DetectorKind::Average,
+            ] {
+                let read = r.disturbance(kind);
+                let at = read.f.iter().position(|x| (x - f).abs() < 1.0).unwrap();
+                let got = read.levels(trace)[at];
+                assert!(
+                    (got - want).abs() < 0.15,
+                    "{trace:?} {kind:?} {f}: {got} {want}"
+                );
+            }
+        }
+    }
+    for (a, b) in one.losses.iter().zip(&many.losses) {
+        assert_eq!(a.element, b.element);
+        assert!((a.p / b.p - 1.0).abs() < 5e-3, "{a:?} {b:?}");
+    }
+    assert_eq!(many.losses.len(), 2);
+    assert!(many.currents[0].i.iter().all(|i| (i - 15.0).abs() < 1e-9));
+    assert_eq!(many.currents[0].i.len(), many.run.times.len());
+}
+
 #[test]
 fn bad_cases_are_errors() {
     let (c, ports, real) = half_bridge(false);
@@ -380,9 +431,9 @@ fn bad_cases_are_errors() {
     };
     let o = EmissionOptions::new(10e-6);
     let invalid = |e| matches!(e, Error::InvalidParameter(_));
-    // Several lines within the receiver bandwidth.
+    // Too many harmonics up to 30 MHz.
     assert!(matches!(
-        run(ports, &EmissionOptions::new(1.0 / 50.0)),
+        run(ports, &EmissionOptions::new(1.0 / 5.0)),
         Error::Unsupported(_)
     ));
     for period in [0.0, -1e-5, f64::NAN] {
@@ -513,4 +564,39 @@ fn a_circuit_without_a_unique_dc_state() {
     let i = &parallel.currents[0].i;
     let mean = harmonics(&parallel.run.times, i, 1).unwrap().mean;
     assert!((mean / 2.5 - 1.0).abs() < 1e-3, "{mean}");
+}
+
+/// A pulsed load on the lines of the half bridge, 5 A with 10 kHz: the circuit repeats with 10 kHz, and
+/// the lines between the multiples of 100 kHz come from the load alone, with ideal and with real
+/// edges.
+#[test]
+fn a_pulsed_current_source_counts_with_real_edges() {
+    let (mut c, ports, mut real) = half_bridge(false);
+    let node = |name: &str| NodeId(c.nodes.iter().position(|n| n == name).unwrap() + 1);
+    let (p1, n1) = (node("p1"), node("n1"));
+    // Edges of 100 ns, for more periods than the calculation needs.
+    let edges = (0..10).flat_map(|k| {
+        let t = k as f64 * 100e-6;
+        [(10e-6, 0.0), (10.1e-6, 5.0), (43e-6, 5.0), (43.1e-6, 0.0)].map(|(x, i)| (t + x, i))
+    });
+    let pulse = Waveform::Pwl {
+        points: edges.collect(),
+    };
+    c.current_source("Ipulse", p1, n1, pulse);
+    // The same circuit for both: without the inductance of the capacitors.
+    real.stray.clear();
+    let mut o = EmissionOptions::new(100e-6);
+    o.f_max = 1e6;
+    let ideal = conducted_emission(&c, ports, &o, &mut |_| Control::Continue).unwrap();
+    o.edges = EdgeModel::Real(Box::new(real));
+    let real = conducted_emission(&c, ports, &o, &mut |_| Control::Continue).unwrap();
+    for f in [170e3, 250e3, 340e3] {
+        let at = |r: &EmissionRun| {
+            let k = r.disturbance.f.iter().position(|x| (x - f).abs() < 1.0);
+            r.disturbance.differential[k.unwrap()]
+        };
+        let (a, b) = (at(&ideal), at(&real));
+        println!("{f}: {a:.2} {b:.2}");
+        assert!((a - b).abs() < 0.5, "{f}: {a} {b}");
+    }
 }

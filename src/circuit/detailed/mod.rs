@@ -587,7 +587,18 @@ impl DetailedCircuit {
         opts: &DetailedOptions,
         observer: &mut dyn FnMut(Progress) -> Control,
     ) -> Result<DetailedResult> {
-        solver::run(self, opts, observer)
+        solver::run(self, opts, observer, None)
+    }
+
+    /// [`DetailedCircuit::run_observed`] for a long run: the points go to `sink` in pieces that follow
+    /// each other, and the result holds none.
+    pub(crate) fn run_in_pieces(
+        &self,
+        opts: &DetailedOptions,
+        observer: &mut dyn FnMut(Progress) -> Control,
+        sink: &mut dyn FnMut(&DetailedResult) -> Result<()>,
+    ) -> Result<DetailedResult> {
+        solver::run(self, opts, observer, Some(sink))
     }
 }
 

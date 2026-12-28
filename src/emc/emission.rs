@@ -50,7 +50,8 @@ pub enum Trace {
 pub struct Disturbance {
     /// Fundamental frequency in Hz.
     pub f_0: f64,
-    /// Frequencies of the lines in Hz, ascending, all multiples of `f_0`.
+    /// Frequencies in Hz, ascending: lines at multiples of `f_0`, or the tuned frequencies of a receiver for
+    /// a period longer than 1/[`super::F_0_MIN`].
     pub f: Vec<f64>,
     /// Level of line 1 in dBµV (RMS).
     pub line_1: Vec<f64>,
@@ -80,14 +81,7 @@ impl Disturbance {
             }
         };
         let n = Self::lines(period, f_max)?.1;
-        let phasors = |v: &[f64]| -> Result<Vec<Complex>> {
-            let h = harmonics(t, v, n)?;
-            let of = |(rms, phase): (&f64, &f64)| {
-                let (s, c) = phase.sin_cos();
-                Complex::new(c, s) * (std::f64::consts::SQRT_2 * rms)
-            };
-            Ok(h.rms.iter().zip(&h.phase).map(of).collect())
-        };
+        let phasors = |v: &[f64]| harmonics(t, v, n).map(|h| h.phasors());
         Self::from_phasors(period, f_max, &phasors(v_1)?, &phasors(v_2)?)
     }
 
@@ -188,10 +182,9 @@ pub(super) fn check_fundamental(f_0: f64) -> Result<()> {
         return Ok(());
     }
     Err(Error::Unsupported(format!(
-        "the disturbance voltage of a circuit whose waveforms repeat with {f_0:.4} Hz: below \
-         {F_0_MIN} Hz several spectral lines lie within the bandwidth of the measuring receiver, \
-         and its reading does not follow from single lines (e.g. inverters with sine PWM, mains \
-         rectifiers)"
+        "a line spectrum of waveforms that repeat with {f_0:.4} Hz: below {F_0_MIN} Hz several \
+         spectral lines lie within the bandwidth of the measuring receiver, and its reading does not \
+         follow from single lines (use the readings of a receiver)"
     )))
 }
 

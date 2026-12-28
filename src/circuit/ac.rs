@@ -181,10 +181,13 @@ pub fn log_frequencies(f_min: f64, f_max: f64, n: usize) -> Result<Vec<f64>> {
 struct System {
     a: SparseMatrix,
     b: Vec<f64>,
+    /// The transposed matrix (without conjugation), for [`Circuit::ac_transfer`].
+    transposed: bool,
 }
 
 impl System {
     fn add(&mut self, r: Option<usize>, c: Option<usize>, z: Complex) {
+        let (r, c) = if self.transposed { (c, r) } else { (r, c) };
         if let (Some(r), Some(c)) = (r, c) {
             self.a.add(2 * r, 2 * c, z.re);
             self.a.add(2 * r, 2 * c + 1, -z.im);
@@ -290,22 +293,8 @@ impl Circuit {
         drive: impl Fn(usize, usize) -> Complex,
     ) -> Result<AcResult> {
         let n = self.node_count();
-        let mut branches = n;
-        let branch: Vec<Option<usize>> = self
-            .elements
-            .iter()
-            .map(|e| {
-                e.has_branch_current().then(|| {
-                    branches += 1;
-                    branches - 1
-                })
-            })
-            .collect();
+        let (branch, mut sys) = self.ac_system(false);
         let mag = Magnetics::new(self, &[]);
-        let mut sys = System {
-            a: SparseMatrix::new(2 * branches),
-            b: vec![0.0; 2 * branches],
-        };
         let mut out = AcResult {
             f: f.to_vec(),
             node_voltages: vec![Vec::with_capacity(f.len()); n],
@@ -313,65 +302,18 @@ impl Circuit {
         };
         for (at_f, &f) in f.iter().enumerate() {
             let w = 2.0 * std::f64::consts::PI * f;
-            sys.a.clear_values();
+            self.assemble_ac(&mut sys, &branch, &mag, w);
             sys.b.iter_mut().for_each(|b| *b = 0.0);
             for (j, (e, br)) in self.elements.iter().zip(&branch).enumerate() {
                 let u = drive(j, at_f);
-                let (a, b) = (row(e.a), row(e.b));
                 match (&e.kind, br) {
-                    (ElementKind::Resistor { r }, _) => {
-                        sys.admittance(a, b, Complex::new(1.0 / r, 0.0))
-                    }
-                    (ElementKind::Capacitor { c, .. }, _) => {
-                        sys.admittance(a, b, Complex::new(0.0, w * c))
-                    }
-                    (ElementKind::Inductor { l, .. }, Some(k)) => {
-                        sys.kcl(*k, a, b);
-                        sys.law(*k, a, b, 1.0);
-                        sys.add(Some(*k), Some(*k), Complex::new(0.0, -w * l));
-                    }
-                    (ElementKind::VoltageSource(_), Some(k)) => {
-                        sys.kcl(*k, a, b);
-                        sys.law(*k, a, b, 1.0);
-                        sys.rhs(Some(*k), u);
-                    }
+                    (ElementKind::VoltageSource(_), Some(k)) => sys.rhs(Some(*k), u),
                     (ElementKind::CurrentSource(_), _) => {
-                        sys.rhs(a, -u);
-                        sys.rhs(b, u);
-                    }
-                    (ElementKind::Transformer { .. } | ElementKind::Winding { .. }, Some(k)) => {
-                        let (r, _) = e.winding_r_i0().unwrap_or_default();
-                        sys.kcl(*k, a, b);
-                        sys.law(*k, a, b, 1.0);
-                        sys.add(Some(*k), Some(*k), Complex::new(-r, 0.0));
-                    }
-                    (ElementKind::Vcvs { gain, control }, Some(k)) => {
-                        sys.kcl(*k, a, b);
-                        sys.law(*k, a, b, 1.0);
-                        sys.law(*k, row(control[0]), row(control[1]), -gain);
-                    }
-                    (ElementKind::Vccs { gm, control }, _) => {
-                        for (r, g) in [(a, *gm), (b, -gm)] {
-                            sys.add(r, row(control[0]), Complex::new(g, 0.0));
-                            sys.add(r, row(control[1]), Complex::new(-g, 0.0));
-                        }
-                    }
-                    (ElementKind::OpAmp { inputs }, Some(k)) => {
-                        sys.kcl(*k, a, b);
-                        sys.law(*k, row(inputs[0]), row(inputs[1]), 1.0);
+                        sys.rhs(row(e.a), -u);
+                        sys.rhs(row(e.b), u);
                     }
                     _ => {}
                 }
-            }
-            for g in &mag.groups {
-                for (k, &ek) in g.elements.iter().enumerate() {
-                    for (j, &ej) in g.elements.iter().enumerate() {
-                        sys.add(branch[ek], branch[ej], Complex::new(0.0, -w * g.l(k, j)));
-                    }
-                }
-            }
-            for r in &mag.refs {
-                sys.add(row(*r), row(*r), Complex::new(G_REF, 0.0));
             }
             let x = Lu::factor(&mut sys.a)?.solve(&sys.b)?;
             let at = |k: Option<usize>| {
@@ -393,6 +335,126 @@ impl Circuit {
             }
         }
         Ok(out)
+    }
+
+    /// Rows of the branch currents, and the empty system.
+    fn ac_system(&self, transposed: bool) -> (Vec<Option<usize>>, System) {
+        let mut branches = self.node_count();
+        let branch = self
+            .elements
+            .iter()
+            .map(|e| {
+                e.has_branch_current().then(|| {
+                    branches += 1;
+                    branches - 1
+                })
+            })
+            .collect();
+        let sys = System {
+            a: SparseMatrix::new(2 * branches),
+            b: vec![0.0; 2 * branches],
+            transposed,
+        };
+        (branch, sys)
+    }
+
+    /// Matrix at the angular frequency `w` in rad/s.
+    fn assemble_ac(&self, sys: &mut System, branch: &[Option<usize>], mag: &Magnetics, w: f64) {
+        sys.a.clear_values();
+        for (e, br) in self.elements.iter().zip(branch) {
+            let (a, b) = (row(e.a), row(e.b));
+            match (&e.kind, br) {
+                (ElementKind::Resistor { r }, _) => {
+                    sys.admittance(a, b, Complex::new(1.0 / r, 0.0))
+                }
+                (ElementKind::Capacitor { c, .. }, _) => {
+                    sys.admittance(a, b, Complex::new(0.0, w * c))
+                }
+                (ElementKind::Inductor { l, .. }, Some(k)) => {
+                    sys.kcl(*k, a, b);
+                    sys.law(*k, a, b, 1.0);
+                    sys.add(Some(*k), Some(*k), Complex::new(0.0, -w * l));
+                }
+                (ElementKind::VoltageSource(_), Some(k)) => {
+                    sys.kcl(*k, a, b);
+                    sys.law(*k, a, b, 1.0);
+                }
+                (ElementKind::Transformer { .. } | ElementKind::Winding { .. }, Some(k)) => {
+                    let (r, _) = e.winding_r_i0().unwrap_or_default();
+                    sys.kcl(*k, a, b);
+                    sys.law(*k, a, b, 1.0);
+                    sys.add(Some(*k), Some(*k), Complex::new(-r, 0.0));
+                }
+                (ElementKind::Vcvs { gain, control }, Some(k)) => {
+                    sys.kcl(*k, a, b);
+                    sys.law(*k, a, b, 1.0);
+                    sys.law(*k, row(control[0]), row(control[1]), -gain);
+                }
+                (ElementKind::Vccs { gm, control }, _) => {
+                    for (r, g) in [(a, *gm), (b, -gm)] {
+                        sys.add(r, row(control[0]), Complex::new(g, 0.0));
+                        sys.add(r, row(control[1]), Complex::new(-g, 0.0));
+                    }
+                }
+                (ElementKind::OpAmp { inputs }, Some(k)) => {
+                    sys.kcl(*k, a, b);
+                    sys.law(*k, row(inputs[0]), row(inputs[1]), 1.0);
+                }
+                _ => {}
+            }
+        }
+        for g in &mag.groups {
+            for (k, &ek) in g.elements.iter().enumerate() {
+                for (j, &ej) in g.elements.iter().enumerate() {
+                    sys.add(branch[ek], branch[ej], Complex::new(0.0, -w * g.l(k, j)));
+                }
+            }
+        }
+        for r in &mag.refs {
+            sys.add(row(*r), row(*r), Complex::new(G_REF, 0.0));
+        }
+    }
+
+    /// Transfer functions at the frequencies `f` (Hz) from the sources with the indices `sources` to
+    /// the voltages between the node pairs `outputs`: `[k][s][o]` is the voltage phasor o over the
+    /// phasor of source s, at `f[k]`. For a valid circuit without switches.
+    ///
+    /// One solve with the transposed matrix gives the transfer from every source to one output (S. W.
+    /// Director, R. A. Rohrer, "The generalized adjoint network and network sensitivities", IEEE
+    /// Trans. Circuit Theory 16(3), 1969).
+    pub(crate) fn ac_transfer(
+        &self,
+        f: &[f64],
+        sources: &[usize],
+        outputs: &[[NodeId; 2]],
+    ) -> Result<Vec<Vec<Vec<Complex>>>> {
+        let (branch, mut sys) = self.ac_system(true);
+        let mag = Magnetics::new(self, &[]);
+        f.iter()
+            .map(|f| {
+                self.assemble_ac(&mut sys, &branch, &mag, 2.0 * std::f64::consts::PI * f);
+                let lu = Lu::factor(&mut sys.a)?;
+                let mut at_f = vec![Vec::with_capacity(outputs.len()); sources.len()];
+                for [a, b] in outputs {
+                    sys.b.iter_mut().for_each(|b| *b = 0.0);
+                    sys.rhs(row(*a), Complex::ONE);
+                    sys.rhs(row(*b), -Complex::ONE);
+                    let x = lu.solve(&sys.b)?;
+                    let at = |k: Option<usize>| {
+                        k.map_or(Complex::ZERO, |k| Complex::new(x[2 * k], x[2 * k + 1]))
+                    };
+                    for (h, &j) in at_f.iter_mut().zip(sources) {
+                        let e = &self.elements[j];
+                        h.push(match (&e.kind, branch[j]) {
+                            (ElementKind::VoltageSource(_), Some(k)) => at(Some(k)),
+                            (ElementKind::CurrentSource(_), _) => at(row(e.b)) - at(row(e.a)),
+                            _ => Complex::ZERO,
+                        });
+                    }
+                }
+                Ok(at_f)
+            })
+            .collect()
     }
 }
 
@@ -519,6 +581,34 @@ mod tests {
         assert!(close(x.voltage(e, 0), want * 3.0, 1e-9));
         assert!(close(x.voltage(g, 0), want * 5.0, 1e-9));
         assert!(close(x.element_currents[6][0], want * 0.1, 1e-9));
+    }
+
+    /// The transfer functions equal the voltages of one analysis per source, also where the matrix is
+    /// not symmetric (controlled sources, a transformer).
+    #[test]
+    fn transfer_functions_equal_one_analysis_per_source() {
+        let mut c = Circuit::new();
+        let [a, b, d, e, g] = ["a", "b", "d", "e", "g"].map(|x| c.add_node(x));
+        c.voltage_source("V", a, GND, ZERO)
+            .resistor("R", a, b, 5.0)
+            .inductor("L", b, d, 3e-6, 0.0)
+            .capacitor("C", d, GND, 1e-8, 0.0)
+            .current_source("I", d, b, ZERO)
+            .vccs("G", GND, e, [d, b], 0.02)
+            .resistor("RG", e, GND, 50.0)
+            .vcvs("E", g, GND, [e, a], 3.0);
+        let f = [1e5, 1e6];
+        let out = [[d, GND], [e, b], [GND, a], [g, d]];
+        let h = c.ac_transfer(&f, &[0, 4], &out).unwrap();
+        for (s, name) in ["V", "I"].iter().enumerate() {
+            let x = c.ac_analysis(&[unit(name)], &f).unwrap();
+            for (k, h) in h.iter().enumerate() {
+                for (o, [p, m]) in out.iter().enumerate() {
+                    let want = x.voltage(*p, k) - x.voltage(*m, k);
+                    assert!((h[s][o] - want).abs() < 1e-12 * (1.0 + want.abs()));
+                }
+            }
+        }
     }
 
     #[test]

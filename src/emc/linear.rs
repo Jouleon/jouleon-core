@@ -26,6 +26,65 @@ use crate::circuit::ac::Complex;
 use crate::circuit::{Circuit, Element, ElementKind, NodeId, Waveform};
 use crate::{Error, Result};
 
+/// Range of a waveform.
+#[derive(Clone, Copy)]
+pub(super) struct Span(f64, f64);
+
+impl Default for Span {
+    fn default() -> Self {
+        Self(f64::MAX, f64::MIN)
+    }
+}
+
+impl Span {
+    pub fn add(&mut self, y: f64) {
+        *self = Self(self.0.min(y), self.1.max(y));
+    }
+
+    /// Peak-to-peak value, negative without a value.
+    pub fn size(self) -> f64 {
+        self.1 - self.0
+    }
+}
+
+/// Resistance in Ω in series with the source that stands for a device, from the peak-to-peak values of
+/// its voltage in V and its current in A. Any value > 0 gives the same result, but for the rounding.
+pub(super) fn device_resistance(v: f64, i: f64) -> f64 {
+    if v > 0.0 && i > 0.0 {
+        v / i
+    } else {
+        1.0
+    }
+}
+
+/// Puts the resistance `r` (Ω) and a source of `mean` (V) in series between two nodes of `circuit`,
+/// for the part number `k`. Returns the index of the source.
+pub(super) fn add_source(
+    circuit: &mut Circuit,
+    k: usize,
+    [a, b]: [NodeId; 2],
+    r: f64,
+    mean: f64,
+) -> usize {
+    let middle = circuit.add_node(&format!("port {k}"));
+    let wave = Waveform::Dc { value: mean };
+    circuit.elements.extend([
+        Element {
+            name: format!("port {k} r"),
+            a,
+            b: middle,
+            kind: ElementKind::Resistor { r },
+        },
+        Element {
+            name: format!("port {k} e"),
+            a: middle,
+            b,
+            kind: ElementKind::VoltageSource(wave),
+        },
+    ]);
+    circuit.elements.len() - 1
+}
+
 /// Waveforms of a two-terminal part over one period.
 pub(super) struct Port {
     /// First terminal.
@@ -62,32 +121,15 @@ impl LinearPart {
         let mut drives = Vec::with_capacity(ports.len());
         for (k, p) in ports.iter().enumerate() {
             let span = |y: &[f64]| {
-                let (lo, hi) = y
-                    .iter()
-                    .fold((f64::MAX, f64::MIN), |(l, h), y| (l.min(*y), h.max(*y)));
-                hi - lo
+                let mut s = Span::default();
+                y.iter().for_each(|y| s.add(*y));
+                s.size()
             };
-            let (dv, di) = (span(&p.v), span(&p.i));
-            let r = if dv > 0.0 && di > 0.0 { dv / di } else { 1.0 };
+            let r = device_resistance(span(&p.v), span(&p.i));
             let e: Vec<f64> = p.v.iter().zip(&p.i).map(|(v, i)| v - r * i).collect();
             let h = harmonics(t, &e, n)?;
             f_0 = h.f_0;
-            let middle = circuit.add_node(&format!("port {k}"));
-            let wave = Waveform::Dc { value: h.mean };
-            circuit.elements.extend([
-                Element {
-                    name: format!("port {k} r"),
-                    a: p.a,
-                    b: middle,
-                    kind: ElementKind::Resistor { r },
-                },
-                Element {
-                    name: format!("port {k} e"),
-                    a: middle,
-                    b: p.b,
-                    kind: ElementKind::VoltageSource(wave),
-                },
-            ]);
+            add_source(&mut circuit, k, [p.a, p.b], r, h.mean);
             drives.push(h);
         }
         let f: Vec<f64> = (1..=n).map(|k| k as f64 * f_0).collect();

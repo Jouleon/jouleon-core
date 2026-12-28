@@ -763,6 +763,16 @@ struct Recorder {
 }
 
 impl Recorder {
+    fn clear(&mut self) {
+        let r = &mut self.res;
+        r.times.clear();
+        let waves = r.node_voltages.iter_mut().chain(&mut r.element_currents);
+        waves.for_each(Vec::clear);
+        for d in &mut r.devices {
+            *d = DeviceTrace::named(&d.name);
+        }
+    }
+
     fn push(&mut self, eng: &Engine<'_>, t: f64, s: &Stage) {
         let r = &mut self.res;
         r.times.push(t);
@@ -828,10 +838,19 @@ fn breakpoints(dc: &DetailedCircuit, t_start: f64, t_stop: f64) -> Result<Vec<f6
     Ok(t)
 }
 
+/// Receives the points of a run in pieces of about [`PIECE`] points.
+type Sink<'a> = &'a mut dyn FnMut(&DetailedResult) -> Result<()>;
+
+/// Points of a piece (count).
+const PIECE: usize = 4096;
+
+/// The run of `dc`. With a `sink` the points go there in pieces and the result holds none; the energies
+/// of the devices count from the start of the run in every piece.
 pub(super) fn run(
     dc: &DetailedCircuit,
     opts: &DetailedOptions,
     observer: &mut dyn FnMut(Progress) -> Control,
+    mut sink: Option<Sink<'_>>,
 ) -> Result<DetailedResult> {
     dc.validate()?;
     opts.validate()?;
@@ -915,7 +934,7 @@ pub(super) fn run(
                     continue;
                 }
             };
-            if rec.res.times.is_empty() {
+            if rec.res.steps_accepted == 0 {
                 // The start point: the first solved stage lies D·h after it, h being 1e-4 of the
                 // first interval or less.
                 rec.push(&eng, t, &s1);
@@ -939,6 +958,10 @@ pub(super) fn run(
             t = t1;
             rec.push(&eng, t, &s2);
             rec.res.steps_accepted += 1;
+            if let Some(sink) = sink.as_mut().filter(|_| rec.res.times.len() >= PIECE) {
+                sink(&rec.res)?;
+                rec.clear();
+            }
             st = s2.st;
             restart = false;
             let grow = if r > 0.0 {
@@ -961,5 +984,9 @@ pub(super) fn run(
         }
     }
     rec.res.newton_iterations = eng.newton;
+    if let Some(sink) = sink {
+        sink(&rec.res)?;
+        rec.clear();
+    }
     Ok(rec.res)
 }
