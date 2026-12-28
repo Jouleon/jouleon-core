@@ -297,13 +297,14 @@ fn prepare(
             | ElementKind::Switch { .. }
             | ElementKind::Igbt { .. }
             | ElementKind::Diode { .. } => p_diss += p,
-            ElementKind::Capacitor { c, .. } => {
-                e_a += 0.5 * c * res.value_for_balance(&v, t_a).powi(2);
-                e_b += 0.5 * c * res.value_for_balance(&v, t_b).powi(2);
-            }
-            ElementKind::Inductor { l, .. } => {
-                e_a += 0.5 * l * res.value_for_balance(i, t_a).powi(2);
-                e_b += 0.5 * l * res.value_for_balance(i, t_b).powi(2);
+            ElementKind::Capacitor { .. }
+            | ElementKind::NonlinearCapacitor { .. }
+            | ElementKind::Inductor { .. }
+            | ElementKind::SaturableInductor { .. } => {
+                let x: &[f64] = if e.kind.is_capacitor() { &v } else { i };
+                let at = |t: f64| e.kind.stored_energy(res.value_for_balance(x, t));
+                e_a += at(t_a).unwrap_or(0.0);
+                e_b += at(t_b).unwrap_or(0.0);
             }
             // Copper loss R·∫i²dt/T; the magnetic energy is added per transformer below.
             ElementKind::Transformer { r, .. } | ElementKind::Winding { r, .. } => {

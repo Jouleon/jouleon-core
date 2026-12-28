@@ -47,6 +47,10 @@
 //! - [`Circuit::ac_analysis`] (module [`ac`]): sinusoidal steady state of a linear circuit over
 //!   the frequency.
 //!
+//! - Non-linear reactive elements (module [`reactive`]): [`ElementKind::SaturableInductor`] with a
+//!   flux linkage ψ(i) and [`ElementKind::NonlinearCapacitor`] with a charge q(v), both as tables.
+//!   The switching transient integrates flux and charge.
+//!
 //! - Controlled elements for amplifiers and signal chains: [`ElementKind::Vcvs`],
 //!   [`ElementKind::Vccs`] and the ideal operational amplifier [`ElementKind::OpAmp`]
 //!   (nullor); [`Circuit::op_amp_single_pole`] builds an amplifier with finite gain and one
@@ -80,6 +84,7 @@ pub mod electro_thermal;
 pub mod losses;
 pub(crate) mod lu;
 pub(crate) mod monodromy;
+pub mod reactive;
 #[cfg(test)]
 mod roundoff_tests;
 mod shooting;
@@ -112,6 +117,7 @@ pub use control_design::{
 pub use coupled::{
     CompanionDevice, CoupledDevice, CoupledTransientResult, Linearization, MAX_NEWTON_ITERATIONS,
 };
+pub use reactive::ReactiveCurve;
 pub use shooting::{
     periodic_steady_state, periodic_steady_state_observed, PeriodicMode, PeriodicOptions,
     PeriodicSolution, MAX_FD_STATES, MAX_LINE_SEARCH,
@@ -173,6 +179,27 @@ pub enum ElementKind {
     /// Inductor `l` (H, finite, > 0); `i0` (A) is its current a → b at t = 0 for
     /// [`InitialCondition::Elements`].
     Inductor { l: f64, i0: f64 },
+    /// Inductor with a flux linkage ψ(i) that is not proportional to the current (saturation):
+    /// v_a − v_b = dψ/dt. `flux` is ψ in Wb over the current a → b in A ([`ReactiveCurve`]); `i0` (A)
+    /// is the current at t = 0. [`Circuit::switching_transient`] and the analyses built on it
+    /// simulate it, integrating the flux; the fixed-step, field-coupled and AC analyses do not
+    /// ([`Circuit::linearized`] gives them the inductance at an operating point).
+    SaturableInductor {
+        /// Flux linkage ψ (Wb) over the current (A).
+        flux: ReactiveCurve,
+        /// Current a → b in A at t = 0.
+        i0: f64,
+    },
+    /// Capacitor with a charge q(v) that is not proportional to the voltage (class-2 ceramics,
+    /// junction capacitances): i = dq/dt. `charge` is q in C over v_a − v_b in V
+    /// ([`ReactiveCurve`]); `v0` (V) is the voltage at t = 0. Simulated by the same analyses as
+    /// [`ElementKind::SaturableInductor`], integrating the charge.
+    NonlinearCapacitor {
+        /// Charge q (C) over the voltage v_a − v_b (V).
+        charge: ReactiveCurve,
+        /// Voltage v_a − v_b in V at t = 0.
+        v0: f64,
+    },
     /// Independent voltage source: v_a − v_b = waveform(t) (V).
     VoltageSource(Waveform),
     /// Independent current source: waveform(t) (A) flows from `a` through the source into `b`.
@@ -316,6 +343,54 @@ pub enum ElementKind {
     },
 }
 
+impl ElementKind {
+    /// True for a capacitor, linear or not.
+    pub fn is_capacitor(&self) -> bool {
+        matches!(
+            self,
+            ElementKind::Capacitor { .. } | ElementKind::NonlinearCapacitor { .. }
+        )
+    }
+
+    /// True for an inductor, linear or not (not for the windings of a transformer).
+    pub fn is_inductor(&self) -> bool {
+        matches!(
+            self,
+            ElementKind::Inductor { .. } | ElementKind::SaturableInductor { .. }
+        )
+    }
+
+    /// The characteristic of a non-linear reactive element: ψ(i) of a
+    /// [`ElementKind::SaturableInductor`], q(v) of a [`ElementKind::NonlinearCapacitor`].
+    pub fn curve(&self) -> Option<&ReactiveCurve> {
+        match self {
+            ElementKind::SaturableInductor { flux: c, .. }
+            | ElementKind::NonlinearCapacitor { charge: c, .. } => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Incremental inductance (H) of an inductor at the current `x` (A), or capacitance (F) of a
+    /// capacitor at the voltage `x` (V); `None` for other kinds.
+    pub fn incremental(&self, x: f64) -> Option<f64> {
+        match self {
+            ElementKind::Capacitor { c: k, .. } | ElementKind::Inductor { l: k, .. } => Some(*k),
+            _ => self.curve().map(|c| c.incremental(x)),
+        }
+    }
+
+    /// Stored energy (J) of an inductor at the current `x` (A) or of a capacitor at the voltage `x`
+    /// (V); `None` for other kinds.
+    pub fn stored_energy(&self, x: f64) -> Option<f64> {
+        match self {
+            ElementKind::Capacitor { c: k, .. } | ElementKind::Inductor { l: k, .. } => {
+                Some(0.5 * k * x * x)
+            }
+            _ => self.curve().map(|c| c.energy(x)),
+        }
+    }
+}
+
 /// A two-terminal circuit element between nodes `a` and `b`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Element {
@@ -337,6 +412,7 @@ impl Element {
             self.kind,
             ElementKind::VoltageSource(_)
                 | ElementKind::Inductor { .. }
+                | ElementKind::SaturableInductor { .. }
                 | ElementKind::Transformer { .. }
                 | ElementKind::Winding { .. }
                 | ElementKind::Vcvs { .. }
@@ -376,18 +452,19 @@ impl Element {
 
     /// True for the reactive state elements: capacitors, inductors, transformer windings.
     pub(crate) fn is_state(&self) -> bool {
-        matches!(
-            self.kind,
-            ElementKind::Capacitor { .. } | ElementKind::Inductor { .. }
-        ) || self.is_winding()
+        self.kind.is_capacitor() || self.kind.is_inductor() || self.is_winding()
     }
 
     /// Initial state of a state element: `v0` (V) of a capacitor, `i0` (A) of an inductor
     /// or winding.
     pub(crate) fn initial_state(&self) -> Option<f64> {
         match &self.kind {
-            ElementKind::Capacitor { v0, .. } => Some(*v0),
-            ElementKind::Inductor { i0, .. } => Some(*i0),
+            ElementKind::Capacitor { v0, .. } | ElementKind::NonlinearCapacitor { v0, .. } => {
+                Some(*v0)
+            }
+            ElementKind::Inductor { i0, .. } | ElementKind::SaturableInductor { i0, .. } => {
+                Some(*i0)
+            }
             _ => self.winding_r_i0().map(|(_, i0)| i0),
         }
     }
@@ -410,6 +487,15 @@ impl Element {
             }
             ElementKind::Inductor { l, i0 } => {
                 check("l", *l, true, "H").and(check("i0", *i0, false, "A"))
+            }
+            ElementKind::SaturableInductor { flux: c, i0: x0 }
+            | ElementKind::NonlinearCapacitor { charge: c, v0: x0 } => {
+                c.validate().map_err(|e| match e {
+                    Error::InvalidParameter(m) => Error::InvalidParameter(format!("{name}: {m}")),
+                    e => e,
+                })?;
+                let unit = if self.kind.is_inductor() { "A" } else { "V" };
+                check("initial value", *x0, false, unit)
             }
             ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) => w.validate(name),
             ElementKind::Switch { r_on, r_off, gate } => {
@@ -556,8 +642,55 @@ impl Circuit {
                 "{}: switches and diodes need Circuit::switching_transient",
                 e.name
             ))),
+            None => self.reject_nonlinear(),
+        }
+    }
+
+    /// Errors with [`Error::InvalidParameter`] if the circuit has a saturable inductor or a
+    /// voltage-dependent capacitor.
+    pub(crate) fn reject_nonlinear(&self) -> Result<()> {
+        match self.elements.iter().find(|e| e.kind.curve().is_some()) {
+            Some(e) => Err(Error::InvalidParameter(format!(
+                "{}: a saturable inductor or voltage-dependent capacitor needs \
+                 Circuit::switching_transient, or Circuit::linearized for its value at an operating \
+                 point",
+                e.name
+            ))),
             None => Ok(()),
         }
+    }
+
+    /// The circuit with every saturable inductor and voltage-dependent capacitor replaced by a linear
+    /// one with its incremental value at an operating point, which also becomes its initial value: for
+    /// small signals around this point (AC analysis, filters, a switching edge).
+    ///
+    /// `x`: capacitor voltages (V) and inductor and winding currents (A) of all state elements in
+    /// element order, as in [`SwitchingResult::state_elements`]; `None` takes the initial values of the
+    /// elements.
+    ///
+    /// Errors: [`Error::InvalidParameter`] if `x` does not have one finite entry per state element.
+    pub fn linearized(&self, x: Option<&[f64]>) -> Result<Circuit> {
+        let mut c = self.clone();
+        let n = self.elements.iter().filter(|e| e.is_state()).count();
+        if x.is_some_and(|x| x.len() != n || x.iter().any(|v| !v.is_finite())) {
+            return Err(Error::InvalidParameter(format!(
+                "the operating point needs {n} finite entries (V or A)"
+            )));
+        }
+        let states = c.elements.iter_mut().filter(|e| e.is_state());
+        for (k, e) in states.enumerate() {
+            let Some(curve) = e.kind.curve() else {
+                continue;
+            };
+            let x_k = x.map_or(e.initial_state().unwrap_or(0.0), |x| x[k]);
+            let slope = curve.incremental(x_k);
+            e.kind = if e.kind.is_inductor() {
+                ElementKind::Inductor { l: slope, i0: x_k }
+            } else {
+                ElementKind::Capacitor { c: slope, v0: x_k }
+            };
+        }
+        Ok(c)
     }
 }
 
@@ -615,6 +748,32 @@ impl Circuit {
     /// Adds an inductor `l` (H) from `a` to `b` with initial current `i0` (A).
     pub fn inductor(&mut self, name: &str, a: NodeId, b: NodeId, l: f64, i0: f64) -> &mut Self {
         self.add(name, a, b, ElementKind::Inductor { l, i0 })
+    }
+
+    /// Adds a saturable inductor with the flux linkage `flux` (Wb over A) from `a` to `b` with
+    /// initial current `i0` (A).
+    pub fn saturable_inductor(
+        &mut self,
+        name: &str,
+        a: NodeId,
+        b: NodeId,
+        flux: ReactiveCurve,
+        i0: f64,
+    ) -> &mut Self {
+        self.add(name, a, b, ElementKind::SaturableInductor { flux, i0 })
+    }
+
+    /// Adds a voltage-dependent capacitor with the charge `charge` (C over V) between `a` and `b`
+    /// with initial voltage `v0` (V).
+    pub fn nonlinear_capacitor(
+        &mut self,
+        name: &str,
+        a: NodeId,
+        b: NodeId,
+        charge: ReactiveCurve,
+        v0: f64,
+    ) -> &mut Self {
+        self.add(name, a, b, ElementKind::NonlinearCapacitor { charge, v0 })
     }
 
     /// Adds a voltage source v_a − v_b = `w(t)` (V).

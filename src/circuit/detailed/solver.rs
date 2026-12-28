@@ -853,6 +853,7 @@ pub(super) fn run(
     mut sink: Option<Sink<'_>>,
 ) -> Result<DetailedResult> {
     dc.validate()?;
+    dc.circuit.reject_nonlinear()?;
     opts.validate()?;
     let c = &dc.circuit;
     // The gates start at the level of `start_on`: an earlier edge would contradict it.

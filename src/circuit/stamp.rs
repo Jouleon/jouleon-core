@@ -312,12 +312,8 @@ impl Element {
         }
         match (&self.kind, br) {
             (ElementKind::Resistor { r }, _) => sys.conductance(a, b, 1.0 / r),
-            (ElementKind::Capacitor { c, .. }, _) => sys.conductance(a, b, alpha(method, *c, h)),
-            (ElementKind::Inductor { l, .. }, Some(br)) => {
-                // v_a − v_b − alpha·i = −beta
-                sys.branch(br, a, b);
-                let k = sys.branch_row(br);
-                sys.a.add(k, k, -alpha(method, *l, h));
+            (ElementKind::Capacitor { c: k, .. } | ElementKind::Inductor { l: k, .. }, _) => {
+                self.stamp_companion(sys, br, alpha(method, *k, h))
             }
             (ElementKind::VoltageSource(_), Some(br)) => sys.branch(br, a, b),
             // v_a − v_b − R·i − Σ_j α(L_kj)·i_j = −β: the inductance terms are stamped per
@@ -343,10 +339,8 @@ impl Element {
     ) {
         let (a, b) = (self.a, self.b);
         match (&self.kind, br) {
-            // i = alpha·v − beta: beta is a current b → a, i.e. into node a.
-            (ElementKind::Capacitor { c, .. }, _) => sys.current(b, a, beta(method, *c, h, hist)),
-            (ElementKind::Inductor { l, .. }, Some(br)) => {
-                sys.branch_rhs(br, -beta(method, *l, h, hist))
+            (ElementKind::Capacitor { c: k, .. } | ElementKind::Inductor { l: k, .. }, _) => {
+                self.stamp_companion_rhs(sys, br, beta(method, *k, h, hist))
             }
             (ElementKind::VoltageSource(w), Some(br)) => sys.branch_rhs(br, w.value(t)),
             (ElementKind::CurrentSource(w), _) => sys.current(a, b, w.value(t)),
@@ -356,6 +350,30 @@ impl Element {
 }
 
 impl Element {
+    /// Matrix part of the companion model y = `alpha`·x − β of a capacitor (`alpha` in S) or an
+    /// inductor with the branch `br` (`alpha` in Ω), linear or in one segment of its characteristic.
+    pub(crate) fn stamp_companion(&self, sys: &mut MnaSystem, br: Option<usize>, alpha: f64) {
+        match br {
+            // v_a − v_b − alpha·i = −beta
+            Some(br) => {
+                sys.branch(br, self.a, self.b);
+                let k = sys.branch_row(br);
+                sys.a.add(k, k, -alpha);
+            }
+            None => sys.conductance(self.a, self.b, alpha),
+        }
+    }
+
+    /// Right-hand side of the companion model of [`Self::stamp_companion`]: `beta` in A for a
+    /// capacitor, in V for an inductor.
+    pub(crate) fn stamp_companion_rhs(&self, sys: &mut MnaSystem, br: Option<usize>, beta: f64) {
+        match br {
+            Some(br) => sys.branch_rhs(br, -beta),
+            // i = alpha·v − beta: beta is a current b → a, i.e. into node a.
+            None => sys.current(self.b, self.a, beta),
+        }
+    }
+
     /// Matrix and right-hand side of a switch or diode with branch `br` in state `on`
     /// (piecewise-linear model, branch current a → b):
     /// - on: v_a − v_b − r_on·i = v_f0 (v_f0 = 0 for a switch, v_ce0 for an IGBT); r_on = 0 is an exact short;
@@ -399,12 +417,13 @@ impl Element {
     ) {
         let (a, b) = (self.a, self.b);
         match (&self.kind, br) {
-            (ElementKind::Capacitor { .. }, Some(br)) => {
+            (ElementKind::Capacitor { .. } | ElementKind::NonlinearCapacitor { .. }, Some(br)) => {
                 sys.branch(br, a, b);
                 sys.branch_rhs(br, state);
             }
             (
                 ElementKind::Inductor { .. }
+                | ElementKind::SaturableInductor { .. }
                 | ElementKind::Transformer { .. }
                 | ElementKind::Winding { .. },
                 Some(br),
@@ -431,12 +450,14 @@ impl Element {
     ) {
         let (a, b) = (self.a, self.b);
         match (&self.kind, br) {
-            (ElementKind::Capacitor { .. }, Some(br)) => {
+            (ElementKind::Capacitor { .. } | ElementKind::NonlinearCapacitor { .. }, Some(br)) => {
                 let k = sys.branch_row(br);
                 sys.branch_kcl(br, a, b);
                 sys.a.set(k, k, 1.0);
             }
-            (ElementKind::Inductor { .. }, Some(br)) => sys.branch(br, a, b),
+            (ElementKind::Inductor { .. } | ElementKind::SaturableInductor { .. }, Some(br)) => {
+                sys.branch(br, a, b)
+            }
             (ElementKind::Transformer { .. } | ElementKind::Winding { .. }, Some(br)) => {
                 let (r, _) = self.winding_r_i0().unwrap_or_default();
                 sys.resistive_branch(br, a, b, r);

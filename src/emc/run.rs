@@ -231,6 +231,10 @@ pub struct EmissionDetail {
 /// `observer` gets the progress ([`Progress::t`] is the time in the current integration) and may
 /// stop the calculation ([`Error::Cancelled`]).
 ///
+/// The spectra come from the superposition of the harmonics, so the circuit without its switches must
+/// be linear: give a circuit with saturable inductors or voltage-dependent capacitors as
+/// [`Circuit::linearized_in_steady_state`].
+///
 /// Errors: [`Error::Unsupported`] for a fundamental below [`super::F_0_LOWEST`], and with real
 /// edges for IGBTs (use [`conducted_emission_with`]); [`Error::InvalidParameter`] for invalid options, ports or
 /// models, edges that follow each other too closely, or a run of more than 3 million time steps (40 million below [`super::F_0_MIN`]);
@@ -339,6 +343,7 @@ pub fn conducted_emission_with(
             "period must be finite and > 0 s, got {period}"
         )));
     }
+    c.reject_nonlinear()?;
     if period * super::F_0_LOWEST > 1.0 + 1e-6 {
         return Err(Error::Unsupported(format!(
             "the disturbance voltage of a circuit whose waveforms repeat with {:.4} Hz, less than {} \

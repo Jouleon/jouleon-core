@@ -244,6 +244,7 @@ impl Circuit {
                 e.name
             )));
         }
+        self.reject_nonlinear()?;
         if f.len() > MAX_AC_POINTS {
             return Err(Error::InvalidParameter(format!(
                 "AC analysis: at most {MAX_AC_POINTS} frequencies, got {}",

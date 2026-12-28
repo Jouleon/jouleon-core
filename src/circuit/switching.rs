@@ -225,6 +225,26 @@
 //! the global error grows like C·rel_tol^(2/3) (C about 10 to 1000, depending on run length and
 //! oscillation), unless `dt_max` limits the step.
 //!
+//! **Non-linear inductors and capacitors (#423, #424).** A [`ElementKind::SaturableInductor`] or
+//! [`ElementKind::NonlinearCapacitor`] has a piecewise-linear characteristic y(x), the flux ψ(i) or the
+//! charge q(v) ([`super::ReactiveCurve`]). The state stays x (current or voltage), the step integrates y:
+//! y(x₁) = y(x₀) + h/2·(y′₀ + y′₁) for the trapezoidal rule, so flux and charge are conserved for
+//! every characteristic and step length. In the segment s with y = y_s + k_s·(x − x_s) this is the
+//! companion model of a linear element k_s whose history value is the x at which the line of the
+//! segment has the value y(x₀). The segment of the step end is found by solving with the segments of
+//! the step start and moving to the segments of the solution; if that does not settle within a few
+//! rounds, the way from the step start to the solution is followed and one segment is changed at
+//! each boundary (J. Katzenelson, "An algorithm for solving nonlinear resistor networks", Bell
+//! Syst. Tech. J. 44(8), 1965), which ends for increasing characteristics between passive
+//! elements; else the step is shortened. The factors are cached per set of segments.
+//!
+//! The error estimate is that of y, divided by the slope at the step end. Because the waveforms are
+//! linear between the points, a step is also shortened until the characteristic leaves the straight line
+//! between its two points by at most 10·`rel_tol` of the largest value: a current peak behind the
+//! knee is resolved also where a constant voltage makes the flux exactly linear. In the laws of
+//! capacitor loops and inductor cut sets and in the derivatives at an event the incremental value at
+//! the state counts, for the bound of a stiff off-state loop the largest one. SDIRK4 is not used.
+//!
 //! **SDIRK4 for error-controlled steps (#262).** In a circuit without switches, IGBTs and
 //! diodes whose sources are all smooth (DC or sine, [`super::Waveform::is_smooth`]), a step
 //! whose length the error control sets (h < h_max) is taken with SDIRK4 instead
@@ -310,12 +330,12 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::control::{ControlLoop, ControlTrace, ControlledResult, Controller, Input, LoopState};
-use super::cutset::{dependent_currents, find_cut_laws, CutLaw};
+use super::cutset::{dependent_currents, find_cut_laws, is_inductive, CutLaw};
 use super::lu::Lu;
 use super::sparse::SparseMatrix;
 use super::stamp::{alpha, beta, History, MnaSystem, StepMethod};
 use super::transformer::{find, union, Magnetics};
-use super::{Circuit, ElementKind, NodeId};
+use super::{Circuit, ElementKind, NodeId, ReactiveCurve};
 use crate::{Error, Result};
 
 /// Upper limit of accepted plus rejected steps per [`Circuit::switching_transient`] run.
@@ -326,6 +346,16 @@ pub const MAX_SWITCHING_STEPS: usize = 20_000_000;
 /// closed loop samples × (time + inputs + duties). A memory guard: [`MAX_SWITCHING_STEPS`] alone
 /// lets a large circuit fill the memory.
 pub const MAX_RECORDED_VALUES: usize = 1 << 27;
+
+/// Rounds of a step with non-linear elements that take the segments of the last solution at once,
+/// before the boundaries are followed one by one (module docs, "Non-linear inductors and
+/// capacitors"; count).
+const SEGMENT_JUMPS: usize = 4;
+
+/// Largest distance of the waveform of a non-linear element from the straight line between two
+/// points, in units of the tolerance of the local error (module docs, "Non-linear inductors and
+/// capacitors"; dimensionless).
+const BEND_TOL_RATIO: f64 = 10.0;
 
 /// Maximum number of retakes to locate one diode sign change inside a step.
 pub const MAX_EVENT_REFINEMENTS: usize = 6;
@@ -1039,6 +1069,20 @@ struct Engine<'c> {
     /// Closed loop: the duty cycles of the controlled gates (module `control`); `None` without
     /// a controller.
     control: RefCell<Option<LoopState>>,
+    /// Non-linear inductors and capacitors, in element order.
+    curves: Vec<Curve<'c>>,
+    /// Segments of `curves` to take instead of those at the state (one per entry of `curves`; for
+    /// the state equations of a segment).
+    fixed_segments: Option<Vec<usize>>,
+}
+
+/// A non-linear reactive element of a circuit.
+struct Curve<'c> {
+    /// Index of the element.
+    element: usize,
+    /// Index of its state.
+    state: usize,
+    curve: &'c ReactiveCurve,
 }
 
 /// A loop law Σ y_k·v_k + Σ y_j·V_j(t) = 0 between the voltages v_k of capacitors and the
@@ -1050,8 +1094,8 @@ struct Engine<'c> {
 struct CapLoop {
     /// Capacitor element whose voltage row is replaced.
     pivot: usize,
-    /// (capacitor element, y_k, C_k in F), the pivot included.
-    caps: Vec<(usize, f64, f64)>,
+    /// (capacitor element, y_k), the pivot included.
+    caps: Vec<(usize, f64)>,
     /// (voltage source element, y_j).
     sources: Vec<(usize, f64)>,
 }
@@ -1071,9 +1115,8 @@ fn layout(c: &Circuit, with_caps: bool) -> (Vec<Option<usize>>, usize) {
         .elements
         .iter()
         .map(|e| {
-            let has = e.has_branch_current()
-                || e.is_switched()
-                || (with_caps && matches!(e.kind, ElementKind::Capacitor { .. }));
+            let has =
+                e.has_branch_current() || e.is_switched() || (with_caps && e.kind.is_capacitor());
             has.then(|| {
                 n += 1;
                 n - 1
@@ -1099,6 +1142,18 @@ impl<'c> Engine<'c> {
                 e.is_state().then(|| {
                     state_elements.push(j);
                     state_elements.len() - 1
+                })
+            })
+            .collect();
+        let curves = state_elements
+            .iter()
+            .enumerate()
+            .filter_map(|(state, &element)| {
+                let curve = c.elements[element].kind.curve()?;
+                Some(Curve {
+                    element,
+                    state,
+                    curve,
                 })
             })
             .collect();
@@ -1131,6 +1186,8 @@ impl<'c> Engine<'c> {
             loop_residual: Cell::new(0.0),
             source_shift: Cell::new(0.0),
             control: RefCell::new(None),
+            curves,
+            fixed_segments: None,
         };
         (eng, state_elements)
     }
@@ -1145,6 +1202,24 @@ impl Engine<'_> {
 
     fn count_solve(&self) {
         self.solves.set(self.solves.get() + 1);
+    }
+
+    /// Inductance (H) or capacitance (F) of the inductor or capacitor `j` at its state `x` (A or V):
+    /// the incremental value of a non-linear element.
+    fn reactance(&self, j: usize, x: f64) -> f64 {
+        if let Some(segments) = &self.fixed_segments {
+            for (c, &s) in self.curves.iter().zip(segments) {
+                if c.element == j {
+                    return c.curve.slope(s);
+                }
+            }
+        }
+        self.c.elements[j].kind.incremental(x).unwrap_or(0.0)
+    }
+
+    /// Characteristic of state `k`, if it is not linear.
+    fn curve_of_state(&self, k: usize) -> Option<&ReactiveCurve> {
+        self.curves.iter().find(|c| c.state == k).map(|c| c.curve)
     }
 
     fn ev(&self, sol: &Sol, j: usize) -> f64 {
@@ -1230,7 +1305,7 @@ impl Engine<'_> {
         let laws = self.laws.get().filter(|_| !self.dc);
         for l in laws.iter().flat_map(|l| &l.loops) {
             let (mut rho, mut scale, mut dv) = (0.0, 0.0, 0.0);
-            for &(j, y, _) in &l.caps {
+            for &(j, y) in &l.caps {
                 let term = y * self.state_of[j].map_or(0.0, |k| x[k]);
                 rho += term;
                 scale += term.abs();
@@ -1247,10 +1322,10 @@ impl Engine<'_> {
             }
             let e = &self.c.elements[l.pivot];
             let br = self.map_c[l.pivot].expect("capacitor branch");
-            let currents = l
-                .caps
-                .iter()
-                .map(|&(j, y, c)| (self.map_c[j].expect("capacitor branch"), y / c));
+            let currents = l.caps.iter().map(|&(j, y)| {
+                let c = self.reactance(j, self.state_of[j].map_or(0.0, |k| x[k]));
+                (self.map_c[j].expect("capacitor branch"), y / c)
+            });
             sys.replace_voltage_row(br, e.a, e.b, currents, -dv);
         }
         // Inductor cut sets: the derivative of the cut law replaces the held current of one element.
@@ -1275,7 +1350,7 @@ impl Engine<'_> {
                     if let Some(d) = extra[j] {
                         amps.push((d, s));
                     } else {
-                        self.add_didt(j, s, &mut volts, &mut amps);
+                        self.add_didt(j, s, x, &mut volts, &mut amps);
                     }
                 }
                 let mut rhs = 0.0;
@@ -1292,7 +1367,17 @@ impl Engine<'_> {
             }
         }
         self.loop_residual.set(residual);
-        if !lu.lookup(|(o, r)| o.as_slice() == on && r.as_deref() == relax) {
+        // The laws contain the incremental values of non-linear elements.
+        let segments: Vec<usize> = match (laws, &self.fixed_segments) {
+            (None, _) => Vec::new(),
+            (_, Some(s)) => s.clone(),
+            _ => self
+                .curves
+                .iter()
+                .map(|c| c.curve.segment_at(x[c.state]))
+                .collect(),
+        };
+        if !lu.lookup(|(o, r, s)| o.as_slice() == on && r.as_deref() == relax && *s == segments) {
             let factors = match self.factor(&mut sys.a) {
                 // Laws that are not known yet: find them and solve again.
                 Err(Error::SingularMatrix) if !self.dc && self.laws.get().is_none() => {
@@ -1306,7 +1391,10 @@ impl Engine<'_> {
                 }
                 other => other?,
             };
-            lu.insert((on.to_vec(), relax.map(<[bool]>::to_vec)), factors);
+            lu.insert(
+                (on.to_vec(), relax.map(<[bool]>::to_vec), segments),
+                factors,
+            );
         }
         let x_sol = lu.front().expect("factorised").solve(&sys.b)?;
         self.count_solve();
@@ -1339,17 +1427,19 @@ impl Engine<'_> {
         }
     }
 
-    /// Adds `s`·di/dt of the inductor or winding `j` as coefficients of element voltages (1/H) and
+    /// Adds `s`·di/dt of the inductor or winding `j` in the states `x` as coefficients of element voltages (1/H) and
     /// branch currents (Ω/H).
     fn add_didt(
         &self,
         j: usize,
         s: f64,
+        x: &[f64],
         volts: &mut Vec<(NodeId, NodeId, f64)>,
         amps: &mut Vec<(usize, f64)>,
     ) {
         let e = &self.c.elements[j];
-        if let ElementKind::Inductor { l, .. } = e.kind {
+        if e.kind.is_inductor() {
+            let l = self.reactance(j, self.state_of[j].map_or(0.0, |k| x[k]));
             volts.push((e.a, e.b, s / l));
         } else if let Some((g, _)) = self.mag.winding_of[j] {
             for &m in &self.mag.groups[g].elements {
@@ -1449,10 +1539,14 @@ impl Engine<'_> {
         let (full, half) = (after(h)?, after(0.5 * h)?);
         let mut x = x.to_vec();
         for (j, s) in self.state_of.iter().enumerate() {
-            let is_cap = matches!(self.c.elements[j].kind, ElementKind::Capacitor { .. });
+            let is_cap = self.c.elements[j].kind.is_capacitor();
             let in_cut = self.laws.get().is_some_and(|l| l.elements.contains(&j));
             if let Some(k) = s.as_ref().filter(|_| is_cap || in_cut) {
-                x[*k] = 2.0 * half[*k] - full[*k];
+                x[*k] = match self.curve_of_state(*k) {
+                    // The charge or flux is what the step moves.
+                    Some(c) => c.inverse(2.0 * c.value(half[*k]) - c.value(full[*k])),
+                    None => 2.0 * half[*k] - full[*k],
+                };
             }
         }
         Ok(x)
@@ -1482,16 +1576,16 @@ impl Engine<'_> {
                 *row.entry(n.0).or_insert(0.0) += v;
             }
         };
-        let is_cap = |j: usize| matches!(self.c.elements[j].kind, ElementKind::Capacitor { .. });
+        let is_cap = |j: usize| self.c.elements[j].kind.is_capacitor();
         let mut order: Vec<usize> = (0..self.c.elements.len())
             .filter(|&j| {
-                matches!(
-                    self.c.elements[j].kind,
-                    ElementKind::VoltageSource(_)
-                        | ElementKind::Vcvs { .. }
-                        | ElementKind::OpAmp { .. }
-                        | ElementKind::Capacitor { .. }
-                )
+                is_cap(j)
+                    || matches!(
+                        self.c.elements[j].kind,
+                        ElementKind::VoltageSource(_)
+                            | ElementKind::Vcvs { .. }
+                            | ElementKind::OpAmp { .. }
+                    )
             })
             .collect();
         order.sort_by_key(|&j| is_cap(j));
@@ -1539,10 +1633,10 @@ impl Engine<'_> {
                     let big = combo.values().fold(0.0_f64, |m, v| m.max(v.abs()));
                     let (mut caps, mut sources) = (Vec::new(), Vec::new());
                     for (&k, &y) in combo.iter().filter(|(_, y)| y.abs() > ZERO * big) {
-                        match self.c.elements[k].kind {
-                            ElementKind::Capacitor { c, .. } => caps.push((k, y, c)),
-                            ElementKind::VoltageSource(_) => sources.push((k, y)),
-                            _ => {}
+                        if is_cap(k) {
+                            caps.push((k, y));
+                        } else if let ElementKind::VoltageSource(_) = self.c.elements[k].kind {
+                            sources.push((k, y));
                         }
                     }
                     loops.push(CapLoop {
@@ -1634,14 +1728,6 @@ impl Engine<'_> {
         if self.tau_stiff <= 0.0 {
             return stiff;
         }
-        let inductive = |k: &ElementKind| {
-            matches!(
-                k,
-                ElementKind::Inductor { .. }
-                    | ElementKind::Transformer { .. }
-                    | ElementKind::Winding { .. }
-            )
-        };
         // Components of the conducting non-inductive elements.
         let mut comp: Vec<usize> = (0..=self.n_nodes).collect();
         for (j, e) in c.elements.iter().enumerate() {
@@ -1651,6 +1737,7 @@ impl Engine<'_> {
                 // which it acts as a conductance.
                 ElementKind::Resistor { .. }
                 | ElementKind::Capacitor { .. }
+                | ElementKind::NonlinearCapacitor { .. }
                 | ElementKind::VoltageSource(_)
                 | ElementKind::Vcvs { .. }
                 | ElementKind::OpAmp { .. } => true,
@@ -1662,13 +1749,13 @@ impl Engine<'_> {
         }
         let roots: Vec<usize> = (0..=self.n_nodes).map(|n| find(&mut comp, n)).collect();
         for (j, e) in c.elements.iter().enumerate() {
-            if !inductive(&e.kind) || roots[e.a.0] == roots[e.b.0] {
+            if !is_inductive(&e.kind) || roots[e.a.0] == roots[e.b.0] {
                 continue;
             }
             // Bridge test: the other inductive elements do not join its terminals.
             let mut side = roots.clone();
             for (k, o) in c.elements.iter().enumerate() {
-                if k != j && inductive(&o.kind) {
+                if k != j && is_inductive(&o.kind) {
                     union(&mut side, o.a.0, o.b.0);
                 }
             }
@@ -1707,10 +1794,11 @@ impl Engine<'_> {
                     g_cut += 1.0 / r_off;
                 }
             }
-            // Upper bound of the loop inductance: L, or the trace of the transformer's
+            // Upper bound of the loop inductance: L (its largest value for a characteristic), or the trace of the transformer's
             // inductance matrix.
-            let l = match e.kind {
-                ElementKind::Inductor { l, .. } => l,
+            let l = match &e.kind {
+                ElementKind::Inductor { l, .. } => *l,
+                ElementKind::SaturableInductor { flux, .. } => flux.largest_slope(),
                 _ => match self.mag.winding_of[j] {
                     Some((g, _)) => {
                         let grp = &self.mag.groups[g];
@@ -1832,11 +1920,13 @@ impl Engine<'_> {
             .c
             .elements
             .iter()
-            .map(|e| match e.kind {
-                ElementKind::Capacitor { c, .. } => {
-                    4.0 * c * s0.volt(e.a).abs().max(s0.volt(e.b).abs())
-                }
-                _ => 0.0,
+            .map(|e| {
+                let c = match &e.kind {
+                    ElementKind::Capacitor { c, .. } => *c,
+                    ElementKind::NonlinearCapacitor { charge, .. } => charge.largest_slope(),
+                    _ => return 0.0,
+                };
+                4.0 * c * s0.volt(e.a).abs().max(s0.volt(e.b).abs())
             })
             .sum();
         if slope > 0.0 && slope.is_finite() {
@@ -1930,9 +2020,9 @@ impl Engine<'_> {
     /// dx/dt of state element `j` from a consistent solution: i/C of a capacitor, v/L of
     /// an inductor, L⁻¹·y of a transformer winding (y = v − R·i of all its windings).
     fn derivative(&self, sol: &Sol, j: usize) -> f64 {
-        match self.c.elements[j].kind {
-            ElementKind::Capacitor { c, .. } => sol.i[j] / c,
-            ElementKind::Inductor { l, .. } => self.ev(sol, j) / l,
+        match &self.c.elements[j].kind {
+            k if k.is_capacitor() => sol.i[j] / self.reactance(j, self.ev(sol, j)),
+            k if k.is_inductor() => self.ev(sol, j) / self.reactance(j, sol.i[j]),
             _ => self.mag.didt(j, |e| self.y_of(sol, e)).unwrap_or(0.0),
         }
     }
@@ -1941,8 +2031,8 @@ impl Engine<'_> {
     /// voltage, inductive voltage v − R·i of a transformer winding.
     fn y_of(&self, sol: &Sol, j: usize) -> f64 {
         let e = &self.c.elements[j];
-        match e.kind {
-            ElementKind::Inductor { .. } => self.ev(sol, j),
+        match &e.kind {
+            k if k.is_inductor() => self.ev(sol, j),
             _ => match e.winding_r_i0() {
                 Some((r, _)) => self.ev(sol, j) - r * sol.i[j],
                 None => sol.i[j],
@@ -2017,12 +2107,13 @@ impl<K> LuCache<K> {
     }
 }
 
-/// Result of [`Engine::sdirk_step`]: solution at the step end, states x, y = k·dx/dt and the
+/// Result of a step with its error estimate ([`Engine::sdirk_step`]): solution at the step end, states x, y = k·dx/dt and the
 /// error estimate per state (V or A).
-type SdirkStep = (Sol, Vec<f64>, Vec<f64>, Vec<f64>);
+type StepEnd = (Sol, Vec<f64>, Vec<f64>, Vec<f64>);
 
-/// Step-system factors: key (step length bits, rule of the non-stiff rows, switch states).
-type StepLuCache = LuCache<(u64, StepMethod, Vec<bool>)>;
+/// Step-system factors: key (step length bits, rule of the non-stiff rows, switch states, segments
+/// of the non-linear elements).
+type StepLuCache = LuCache<(u64, StepMethod, Vec<bool>, Vec<usize>)>;
 
 /// Relative violation of a capacitor-loop law above which the start state counts as
 /// inconsistent and the charges are redistributed (dimensionless; rounding of a consistent
@@ -2039,14 +2130,17 @@ const JUMP_STEP_FRACTION: f64 = 1e-9;
 /// that length.
 const JUMP_SNAP_FRACTION: f64 = 1e-9;
 
+type ConsistentKey = (Vec<bool>, Option<Vec<bool>>, Vec<usize>);
+
 /// Assembly and factors of the consistent solutions ([`Engine::consistent`]): one system per
 /// number of extra unknowns (its pattern and symbolic analysis are kept), factors keyed by
-/// (switch states, relaxed elements). The matrix depends on nothing else (states, time and
+/// (switch states, relaxed elements, segments of the non-linear elements if there are laws of
+/// capacitor loops or inductor cut sets). The matrix depends on nothing else (states, time and
 /// sources enter only the right-hand side).
 #[derive(Default)]
 struct ConsistentCache {
     systems: Vec<(usize, MnaSystem)>,
-    lu: LuCache<(Vec<bool>, Option<Vec<bool>>)>,
+    lu: LuCache<ConsistentKey>,
 }
 
 /// Step k of the ladder h_max·2^(−k/2) in s (k ≥ 0). Even and odd k are computed from h_max
@@ -2173,9 +2267,12 @@ impl Circuit {
         let (sol, _) = eng.settle(t, &[], &mut on, true)?;
         let x: Vec<f64> = state_elements
             .iter()
-            .map(|&j| match self.elements[j].kind {
-                ElementKind::Capacitor { .. } => eng.ev(&sol, j),
-                _ => sol.i[j],
+            .map(|&j| {
+                if self.elements[j].kind.is_capacitor() {
+                    eng.ev(&sol, j)
+                } else {
+                    sol.i[j]
+                }
             })
             .collect();
         if x.iter().any(|v| !v.is_finite()) {
@@ -2185,11 +2282,19 @@ impl Circuit {
     }
 
     /// The equations dx/dt = A·x + b (x per [`SwitchingResult::state_elements`]) while the switched
-    /// elements are in the states `on` (one entry per element), with the sources at t = 0.
+    /// elements are in the states `on` (one entry per element) and the non-linear elements in the
+    /// `segments` of their characteristics (one entry each, in element order), with the sources at
+    /// t = 0.
     ///
     /// Errors: those of a consistent solution of this switch state.
-    pub(super) fn state_equations(&self, on: &[bool], abs_tol: f64) -> Result<StateEquations> {
-        let (eng, states) = Engine::new(self, abs_tol, false);
+    pub(super) fn state_equations(
+        &self,
+        on: &[bool],
+        segments: &[usize],
+        abs_tol: f64,
+    ) -> Result<StateEquations> {
+        let (mut eng, states) = Engine::new(self, abs_tol, false);
+        eng.fixed_segments = Some(segments.to_vec());
         let n = states.len();
         let rates = |x: &[f64]| -> Result<Vec<f64>> {
             let sol = eng.consistent(0.0, x, on, None)?;
@@ -2217,7 +2322,7 @@ impl Circuit {
         };
         if let Some(l) = eng.laws.get() {
             for l in &l.loops {
-                add(&mut l.caps.iter().map(|&(j, y, _)| (j, y)));
+                add(&mut l.caps.iter().copied());
             }
             for (q, _) in dependent_currents(&l.cuts, |_| true) {
                 add(&mut l.cuts[q].terms.iter().copied());
@@ -2426,6 +2531,8 @@ impl Circuit {
         let mut hist: Vec<History> = Vec::new();
         let mut seg: Vec<Vec<(f64, f64)>> = Vec::new();
         let mut d0: Vec<f64> = Vec::new();
+        // What the step integrates: the flux or charge of a non-linear element, else the state.
+        let integrated = |k: usize, x: f64| eng.curve_of_state(k).map_or(x, |c| c.value(x));
         let restart = |sol: &Sol,
                        x: &[f64],
                        hist: &mut Vec<History>,
@@ -2440,10 +2547,14 @@ impl Circuit {
                     y: eng.y_of(sol, j),
                 })
                 .collect();
-            *seg = x.iter().map(|&v| vec![(0.0, v)]).collect();
+            *seg = (0..ns).map(|k| vec![(0.0, integrated(k, x[k]))]).collect();
             *d0 = state_elements
                 .iter()
-                .map(|&j| eng.derivative(sol, j))
+                .enumerate()
+                .map(|(k, &j)| match eng.curve_of_state(k) {
+                    Some(_) => eng.y_of(sol, j),
+                    None => eng.derivative(sol, j),
+                })
                 .collect();
         };
         restart(&sol, &x, &mut hist, &mut seg, &mut d0);
@@ -2484,7 +2595,9 @@ impl Circuit {
         let mut tr_retry = 0usize;
         // No switch, IGBT or diode and only smooth sources: SDIRK4 may take the
         // error-controlled steps (module docs).
-        let smooth = smooth_sources && !self.elements.iter().any(|e| e.is_switched());
+        let smooth = smooth_sources
+            && eng.curves.is_empty()
+            && !self.elements.iter().any(|e| e.is_switched());
         while t < opts.t_stop {
             if res.steps_accepted + res.steps_rejected >= MAX_SWITCHING_STEPS {
                 return Err(Error::InvalidParameter(format!(
@@ -2549,63 +2662,83 @@ impl Circuit {
             // SDIRK4 where the error control sets it; the trapezoidal rule throughout in a
             // switched circuit.
             let use_sdirk = smooth && ns > 0 && (h_step < opts.h_max || tr_retry > 0);
-            let (new, x1, y1, lte, p) = if use_sdirk {
+            let attempt = if use_sdirk {
                 res.steps_sdirk += 1;
                 let (new, x1, y1, err) =
                     eng.sdirk_step(&mut sys, &mut lu_cache, t, t1, ht, &hist, &on, &stiff)?;
                 // The estimate is the error of the embedded third-order solution: ∝ h⁴.
-                (new, x1, y1, err, 3.0)
+                Ok(((new, x1, y1, err), 3.0))
             } else {
-                let (new, x1, y1) = eng.step(
-                    &mut sys,
-                    &mut lu_cache,
-                    t1,
-                    ht,
-                    &hist,
-                    &on,
-                    &stiff,
-                    StepMethod::Trapezoidal,
-                    true,
-                )?;
-                // First step after an event: no x‴ estimate from the segment yet; estimate the
-                // LTE by step doubling (two half steps, Richardson: LTE ≈ 4/3·|x_h/2 − x_h| for
-                // a second-order method).
-                let x_half = if first && ns > 0 {
-                    // Both half steps use the same length hh (one factorisation for the pair).
-                    let hh = 0.5 * ht;
-                    let tm = t + hh;
-                    let tr = StepMethod::Trapezoidal;
-                    let (_, xm, ym) = eng.step(
+                let mut trapezoidal = || -> Result<(StepEnd, f64)> {
+                    let (new, x1, y1) = eng.step(
                         &mut sys,
                         &mut lu_cache,
-                        tm,
-                        hh,
+                        t1,
+                        ht,
                         &hist,
                         &on,
                         &stiff,
-                        tr,
+                        StepMethod::Trapezoidal,
                         true,
                     )?;
-                    let hm: Vec<History> = xm
-                        .iter()
-                        .zip(&ym)
-                        .zip(&hist)
-                        .map(|((&x, &y), h0)| History { x, x_prev: h0.x, y })
+                    // First step after an event: no x‴ estimate from the segment yet; estimate the
+                    // LTE by step doubling (two half steps, Richardson: LTE ≈ 4/3·|x_h/2 − x_h| for
+                    // a second-order method).
+                    let x_half = if first && ns > 0 {
+                        // Both half steps use the same length hh (one factorisation for the pair).
+                        let hh = 0.5 * ht;
+                        let tm = t + hh;
+                        let tr = StepMethod::Trapezoidal;
+                        let (_, xm, ym) = eng.step(
+                            &mut sys,
+                            &mut lu_cache,
+                            tm,
+                            hh,
+                            &hist,
+                            &on,
+                            &stiff,
+                            tr,
+                            true,
+                        )?;
+                        let hm: Vec<History> = xm
+                            .iter()
+                            .zip(&ym)
+                            .zip(&hist)
+                            .map(|((&x, &y), h0)| History { x, x_prev: h0.x, y })
+                            .collect();
+                        Some(
+                            eng.step(&mut sys, &mut lu_cache, t1, hh, &hm, &on, &stiff, tr, true)?
+                                .1,
+                        )
+                    } else {
+                        None
+                    };
+                    let lte = (0..ns)
+                        .map(|k| match &x_half {
+                            Some(xh) => (xh[k] - x1[k]).abs() * 4.0 / 3.0,
+                            None => {
+                                let p = (ht, integrated(k, x1[k]));
+                                let lte = ht.powi(3) / 12.0 * (6.0 * dd3(&seg[k], p, d0[k])).abs();
+                                lte / eng.curve_of_state(k).map_or(1.0, |c| c.incremental(x1[k]))
+                            }
+                        })
                         .collect();
-                    Some(
-                        eng.step(&mut sys, &mut lu_cache, t1, hh, &hm, &on, &stiff, tr, true)?
-                            .1,
-                    )
-                } else {
-                    None
+                    Ok(((new, x1, y1, lte), 2.0))
                 };
-                let lte = (0..ns)
-                    .map(|k| match &x_half {
-                        Some(xh) => (xh[k] - x1[k]).abs() * 4.0 / 3.0,
-                        None => ht.powi(3) / 12.0 * (6.0 * dd3(&seg[k], (ht, x1[k]), d0[k])).abs(),
-                    })
-                    .collect();
-                (new, x1, y1, lte, 2.0)
+                trapezoidal()
+            };
+            let ((new, x1, y1, lte), p) = match attempt {
+                // The segments of the non-linear elements at the step end were not found: they
+                // are for a short enough step, whose end lies next to its start.
+                Err(Error::NoConvergence { .. }) if !eng.curves.is_empty() => {
+                    res.steps_rejected += 1;
+                    h = 0.25 * ht;
+                    if h < opts.h_min {
+                        return Err(Error::StepTooSmall { t, h });
+                    }
+                    continue;
+                }
+                other => other?,
             };
 
             // Error ratio against the limit abs_tol + rel_tol·max|x|; a winding current is
@@ -2627,6 +2760,14 @@ impl Circuit {
                     sc = sc.max(group_scale[g] / n);
                 }
                 r = r.max(lte[k] / (opts.abs_tol + opts.rel_tol * sc));
+                if let Some(c) = eng.curve_of_state(k) {
+                    // Distance of the characteristic from the straight line between the two points
+                    // of the waveform at the mean flux or charge; ∝ h² (module docs).
+                    let mean = 0.5 * (c.value(hist[k].x) + c.value(x1[k]));
+                    let bend = (c.inverse(mean) - 0.5 * (hist[k].x + x1[k])).abs();
+                    let limit = opts.abs_tol + BEND_TOL_RATIO * opts.rel_tol * sc;
+                    r = r.max((bend / limit).powf(1.5));
+                }
             }
             let fac = if r > 0.0 {
                 (0.9 * r.powf(-1.0 / (p + 1.0))).clamp(0.2, 2.0)
@@ -2804,7 +2945,7 @@ impl Circuit {
             }
             for k in 0..ns {
                 let s = &mut seg[k];
-                s.push((ht, x1[k]));
+                s.push((ht, integrated(k, x1[k])));
                 if s.len() > 4 {
                     s.remove(1);
                 }
@@ -2936,6 +3077,94 @@ impl Engine<'_> {
         method: StepMethod,
         sources: bool,
     ) -> Result<(Sol, Vec<f64>, Vec<f64>)> {
+        if self.curves.is_empty() {
+            return self.step_on(sys, lu_cache, t1, ht, hist, on, stiff, method, sources, &[]);
+        }
+        // Segments of the characteristics that contain the end of the step (module docs,
+        // "Non-linear inductors and capacitors").
+        let start = || -> (Vec<usize>, Vec<f64>) {
+            let x: Vec<f64> = self.curves.iter().map(|c| hist[c.state].x).collect();
+            let s = self.curves.iter().zip(&x);
+            (s.map(|(c, &x)| c.curve.segment_at(x)).collect(), x)
+        };
+        let (mut segments, mut at) = start();
+        let limit = 64
+            + 4 * self
+                .curves
+                .iter()
+                .map(|c| c.curve.segments())
+                .sum::<usize>();
+        for round in 0..limit {
+            let end = self.step_on(
+                sys, lu_cache, t1, ht, hist, on, stiff, method, sources, &segments,
+            )?;
+            // The first characteristic that leaves its segment on the way from `at` to the end:
+            // (fraction of the way, index, boundary, next segment).
+            let mut leaves: Option<(f64, usize, f64, usize)> = None;
+            for (q, (c, &s)) in self.curves.iter().zip(&segments).enumerate() {
+                let (lo, hi) = c.curve.range(s);
+                let x = end.1[c.state];
+                if !x.is_finite() {
+                    return Err(Error::NonFinite("state of a non-linear element".into()));
+                }
+                let (edge, next) = if x > hi {
+                    (hi, s + 1)
+                } else if x < lo {
+                    (lo, s.wrapping_sub(1))
+                } else {
+                    continue;
+                };
+                // On the boundary up to rounding: either segment has this point.
+                if (x - edge).abs() <= 1e-12 * edge.abs().max(x.abs()) {
+                    continue;
+                }
+                let way = x - at[q];
+                let f = if way == 0.0 {
+                    0.0
+                } else {
+                    ((edge - at[q]) / way).clamp(0.0, 1.0)
+                };
+                if leaves.is_none_or(|l| f < l.0) {
+                    leaves = Some((f, q, edge, next));
+                }
+            }
+            let Some((f, q, edge, next)) = leaves else {
+                return Ok(end);
+            };
+            if round < SEGMENT_JUMPS {
+                for (s, c) in segments.iter_mut().zip(&self.curves) {
+                    *s = c.curve.segment_at(end.1[c.state]);
+                }
+                if round + 1 == SEGMENT_JUMPS {
+                    (segments, at) = start();
+                }
+                continue;
+            }
+            for (a, c) in at.iter_mut().zip(&self.curves) {
+                *a += f * (end.1[c.state] - *a);
+            }
+            at[q] = edge;
+            segments[q] = next;
+        }
+        Err(Error::NoConvergence { iterations: limit })
+    }
+
+    /// [`Self::step`] with the non-linear elements on the lines of the given `segments` of their
+    /// characteristics (one per entry of [`Engine::curves`]), also beyond the ends of the segments.
+    #[allow(clippy::too_many_arguments)]
+    fn step_on(
+        &self,
+        sys: &mut MnaSystem,
+        lu_cache: &mut StepLuCache,
+        t1: f64,
+        ht: f64,
+        hist: &[History],
+        on: &[bool],
+        stiff: &[bool],
+        method: StepMethod,
+        sources: bool,
+        segments: &[usize],
+    ) -> Result<(Sol, Vec<f64>, Vec<f64>)> {
         let method_of = |j: usize| {
             if stiff[j] {
                 StepMethod::BackwardEuler
@@ -2947,7 +3176,10 @@ impl Engine<'_> {
         // Time at which the sources are evaluated (the side of a source jump at `t1`).
         let ts = t1 + self.source_shift.get();
         let bits = ht.to_bits();
-        if !lu_cache.lookup(|(b, m, o)| *b == bits && *m == method && o.as_slice() == on) {
+        let is_key = |(b, m, o, s): &(u64, StepMethod, Vec<bool>, Vec<usize>)| {
+            *b == bits && *m == method && o.as_slice() == on && s.as_slice() == segments
+        };
+        if !lu_cache.lookup(is_key) {
             sys.a.clear_values();
             for (j, e) in self.c.elements.iter().enumerate() {
                 e.stamp_transient(sys, self.map[j], ht, method_of(j));
@@ -2955,10 +3187,15 @@ impl Engine<'_> {
                     e.stamp_switched(sys, br, on[j]);
                 }
             }
+            for (c, &s) in self.curves.iter().zip(segments) {
+                let j = c.element;
+                let a = alpha(method_of(j), c.curve.slope(s), ht);
+                self.c.elements[j].stamp_companion(sys, self.map[j], a);
+            }
             self.mag.stamp_matrix_rows(sys, &self.map, ht, method_of);
             let lu = self.factor(&mut sys.a)?;
             self.nnz_lu.set(self.nnz_lu.get().max(lu.nnz()));
-            lu_cache.insert((bits, method, on.to_vec()), lu);
+            lu_cache.insert((bits, method, on.to_vec(), segments.to_vec()), lu);
         }
         sys.b.iter_mut().for_each(|v| *v = 0.0);
         let none = History::default();
@@ -2981,6 +3218,20 @@ impl Engine<'_> {
                     sys.b[k] += v_f0;
                 }
             }
+        }
+        // β of a non-linear element in its segment: that of a linear one whose history has the flux
+        // or charge of the step start on the line of the segment.
+        let beta_on = |c: &Curve, s: usize| {
+            let h = &hist[c.state];
+            let on_line = History {
+                x: c.curve.history_on(s, h.x),
+                ..*h
+            };
+            beta(method_of(c.element), c.curve.slope(s), ht, &on_line)
+        };
+        for (c, &s) in self.curves.iter().zip(segments) {
+            let j = c.element;
+            self.c.elements[j].stamp_companion_rhs(sys, self.map[j], beta_on(c, s));
         }
         self.mag
             .stamp_rhs_rows(sys, &self.map, ht, method_of, |j| match self.state_of[j] {
@@ -3009,7 +3260,18 @@ impl Engine<'_> {
                     y1[k] = alpha(method, *c, ht) * v - beta(method, *c, ht, &hist[k]);
                     y1[k]
                 }
-                (ElementKind::Inductor { .. }, Some(br)) => {
+                (ElementKind::NonlinearCapacitor { .. }, _) => {
+                    let q = self.curves.iter().position(|c| c.element == j);
+                    let q = q.expect("non-linear element");
+                    let (c, s) = (&self.curves[q], segments[q]);
+                    x1[c.state] = v;
+                    y1[c.state] = alpha(method_of(j), c.curve.slope(s), ht) * v - beta_on(c, s);
+                    y1[c.state]
+                }
+                (
+                    ElementKind::Inductor { .. } | ElementKind::SaturableInductor { .. },
+                    Some(br),
+                ) => {
                     let k = self.state_of[j].expect("state");
                     x1[k] = xs[sys.branch_row(br)];
                     y1[k] = v;
@@ -3049,7 +3311,7 @@ impl Engine<'_> {
         hist: &[History],
         on: &[bool],
         stiff: &[bool],
-    ) -> Result<SdirkStep> {
+    ) -> Result<StepEnd> {
         let ns = hist.len();
         let hg = SDIRK_GAMMA * ht;
         // h·X′_j per stage and state.
