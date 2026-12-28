@@ -4,6 +4,17 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.11.0] - 2026-12-28
+
+### Added
+
+- Estimate of the radiated emission from 30 MHz to 300 MHz (module `emc::radiated`,
+  jouleon/jouleon#453): field strength of a cable with common-mode current and of a small loop at 1 m on a bench
+  with a ground plane and at 3 m and 10 m on a test site. Every element has its complete field, near-field
+  terms included, so the same calculation holds at every distance. What is not known about the cable is
+  calculated in all cases and gives a band; `Transfer::allowed_current` gives the current at which the
+  field reaches a limit.
+
 ## [3.10.0] - 2026-12-28
 
 ### Added

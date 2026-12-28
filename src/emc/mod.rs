@@ -14,6 +14,7 @@
 //! - [`design_filter`]: start values of a filter from the missing attenuation.
 //! - [`conducted_emission`]: the calculation for a [`crate::circuit::Circuit`], with ideal or
 //!   with real switching edges.
+//! - [`radiated`]: estimate of the field strength of cables and loops, 30 MHz to 300 MHz.
 //!
 //! **What the line spectrum stands for.** A measuring receiver has a bandwidth of 9 kHz between
 //! 150 kHz and 30 MHz (CISPR 16-1-1, band B). A converter with a constant switching frequency
@@ -39,6 +40,7 @@ mod filter;
 mod linear;
 mod long;
 mod network;
+pub mod radiated;
 mod receiver;
 mod run;
 mod spectrum;

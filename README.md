@@ -1,6 +1,6 @@
 # jouleon-core
 
-Physics core of Jouleon: the nodal (MNA) network solver with transient and periodic steady-state analysis, loss models for MOSFETs, IGBTs, diodes and magnetics, Foster/Cauer thermal models, electro-thermal coupling, mission profiles, the analytic converter topologies, inductances and capacitances computed from model parameters (`passives`), and the conducted emission of a converter at artificial networks (`emc`).
+Physics core of Jouleon: the nodal (MNA) network solver with transient and periodic steady-state analysis, loss models for MOSFETs, IGBTs, diodes and magnetics, Foster/Cauer thermal models, electro-thermal coupling, mission profiles, the analytic converter topologies, inductances and capacitances computed from model parameters (`passives`), the conducted emission of a converter at artificial networks and an estimate of the radiated emission of its cables (`emc`).
 
 No I/O, no threads, no global state; builds for `aarch64-linux-android` and `wasm32-unknown-unknown`. Every model is verified against an independent closed form, literature value or reference solver.
 
