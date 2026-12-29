@@ -53,7 +53,8 @@
 //!   is its limit for k → ∞, the fast states have settled in it, and the slow ones go only as far as in
 //!   k periods. Where an eigenvalue of M is above 1 (a saturating inductor far from the solution) the sum
 //!   grows with k instead; a step far larger than the Newton step is not tried. Then ½·Δx and ¼·Δx follow,
-//!   for a fast state whose step crosses a change of the switching sequence. If that fails too,
+//!   for a fast state whose step crosses a change of the switching sequence; they come first after an
+//!   iteration that hardly led closer. If that fails too,
 //!   `fallback_periods` brute-force periods are integrated and Newton restarts from there.
 //! - **Range of solutions:** where a diode does not conduct, e.g. in a resonant converter without load,
 //!   the voltage of a capacitor behind it can have any value in a range. The residual has no slope at
@@ -67,14 +68,16 @@
 //! [`Error::NoConvergence`] with the number of Newton iterations (shooting) or periods (brute
 //! force). Shooting also asks that the Newton step left at x₀ is at most 10·`ss_tol` in the same
 //! scaling: the residual underestimates the error by the factor 1/(1 − ρ) above. The step is that with
-//! the matrix at x₀ itself. If it is larger, it is taken, and up to 20 more; if the residual exceeds
-//! its tolerance again but the step left has become smaller, Newton's method goes on. Where that leads
-//! no closer (a range of solutions, noise of the integration), or there is no matrix, the residual and
-//! the losses alone decide. The second of the two periods, which is the result, starts from x₀ and this
-//! last step, which costs nothing more and is closer to the solution than the end of the first period
-//! (brute force: from that end). The integration may then locate an event in another way and end a
-//! little further away, within its own tolerance `rel_tol`; if only that is in the way, the period from
-//! x₀ itself is repeated.
+//! the matrix at x₀ itself (with finite differences: of the last Newton iteration). If it is larger, it
+//! is taken, up to 20 times in all; if the residual exceeds its tolerance again but the step left has
+//! become smaller, Newton's method goes on. Where that leads no closer (a range of solutions, noise of
+//! the integration, rarely a step across a change of the switching sequence), or there is no matrix,
+//! the residual and the losses alone decide. The second of the two periods, which is the result, starts
+//! from x₀ and this last step, which costs nothing more and is closer to the solution than the end of
+//! the first period (brute force: from that end). The integration may then locate an event in another
+//! way and end a little further away, within its own tolerance `rel_tol`; if only that is in the way,
+//! the period from x₀ itself is repeated. If the last step changes the losses by more than `loss_tol`,
+//! the period that follows the first one is compared instead.
 //!
 //! [`PowerBalance::p_dissipated`]: super::losses::PowerBalance::p_dissipated
 
@@ -93,8 +96,9 @@ use crate::{Error, Result};
 /// of the switching sequence.
 pub const MAX_FD_REFINEMENTS: usize = 4;
 
-/// Maximum number of step halvings of one Newton step, up to version 3.13. Shorter transients have
-/// taken their place (module docs, "Damping"), and this number has no effect.
+/// Maximum number of step halvings of one Newton step, up to version 3.13. Transients of
+/// fewer periods and the fixed `SHORT_STEPS` have taken their place (module docs, "Damping"), and this
+/// number has no effect.
 pub const MAX_LINE_SEARCH: usize = 4;
 
 /// Largest Newton step that may be left in the periodic state, relative to `ss_tol` (module docs,
@@ -223,7 +227,8 @@ pub struct PeriodicSolution {
     /// Relative change of the dissipated power between the period of `waveforms` and the
     /// next one (dimensionless).
     pub loss_change: f64,
-    /// Newton iterations (Jacobian evaluations); 0 for brute force.
+    /// Newton iterations up to the tolerance of the residual; 0 for brute force. The steps that follow
+    /// for a small Newton step count only in `period_integrations`.
     pub newton_iterations: usize,
     /// Number of one-period integrations used in total (Newton, finite-difference,
     /// fallback and check periods).
@@ -330,8 +335,13 @@ impl Integrator<'_, '_> {
         }
         match self.integrate(x0, true, None) {
             Ok(run) => Ok(Some(run)),
-            Err(Error::Cancelled) => Err(Error::Cancelled),
-            Err(_) => Ok(None),
+            Err(
+                Error::SingularMatrix
+                | Error::NoConvergence { .. }
+                | Error::NonFinite(_)
+                | Error::StepTooSmall { .. },
+            ) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -625,6 +635,8 @@ fn shooting(
     let mut best = r;
     // Size of the last Newton step.
     let mut last: Option<f64> = None;
+    // Whether the last step hardly led closer; the next one then tries the short steps first.
+    let mut stalled = false;
     let mut corrections = 0;
     let mut failures = 0;
     loop {
@@ -651,7 +663,7 @@ fn shooting(
                     let after = exact_step(int.c, &xn, &next, &mut matrices)
                         .map(|dx| scaled_residual(&xn, &moved(&xn, &dx)));
                     // Closer, although the residual has grown again: go on with Newton's method there.
-                    let closer = after < left.map(|l| MAX_CONTRACTION * l);
+                    let closer = after < left;
                     if rn <= opts.ss_tol || (after.is_some() && closer) {
                         (x, run, r) = (xn, next, rn);
                         (best, last) = (r, None);
@@ -672,6 +684,12 @@ fn shooting(
                 let dp = chk.dp;
                 chk = int.check(&run, x, 0.0)?;
                 chk.dp = dp;
+            }
+            if settled && !chk.passed(opts) && opts.loss_tol < chk.dp {
+                // The step that is left moves the losses by more than their tolerance: compare with the
+                // period that follows the first one instead.
+                let end = run.waveforms.final_state.clone();
+                chk = int.check(&run, end, int.period())?;
             }
             if chk.passed(opts) {
                 return Ok(solution(int, chk, newton));
@@ -742,11 +760,14 @@ fn shooting(
             .then(|| dx.iter().map(|d| d / (1.0 - q)).collect());
         last = Some(distance);
         let mut accepted = None;
+        let short = || SHORT_STEPS.map(|s| dx.iter().map(|d| s * d).collect());
+        let short_first = stalled.then(short);
         for dx in whole
             .into_iter()
             .chain([dx.clone()])
+            .chain(short_first.into_iter().flatten())
             .chain(std::iter::once_with(damped).flatten())
-            .chain(SHORT_STEPS.map(|s| dx.iter().map(|d| s * d).collect()))
+            .chain((!stalled).then(short).into_iter().flatten())
         {
             let xn = moved(&x, &dx);
             // (Not a number is no step either.)
@@ -756,7 +777,9 @@ fn shooting(
             };
             let phi = &next.waveforms.final_state;
             let rn = scaled_residual(&xn, phi);
-            if rn < best || left(&xn, phi) < MAX_CONTRACTION * distance {
+            let closer = left(&xn, phi) < MAX_CONTRACTION * distance;
+            if rn < best || closer {
+                stalled = !closer && rn > MAX_CONTRACTION * best;
                 accepted = Some((xn, next, rn));
                 break;
             }
@@ -948,33 +971,52 @@ mod tests {
         let options = PeriodicOptions::new(PeriodicMode::Shooting, T / 200.0);
         let s = periodic_steady_state(&c, T, None, &options).unwrap();
         let want = (d * v - (1.0 - d) * v_f) / (1.0 + (d * r_s + (1.0 - d) * r_d + r_l) / r);
-        // The drop at the resistances bends the flux: 0.03 V of 30 V and more.
+        // The formula takes the drop at the resistances as constant; the ripple of some 11 A at 30 to
+        // 40 mΩ bends the flux a little (1e-5 of V_o in a solution of the differential equation).
         assert!((s.x0[1] / want - 1.0).abs() < 1e-3, "{} {want}", s.x0[1]);
     }
 
-    /// Boost converter in discontinuous conduction with a small load and a large capacitor. The state of
-    /// the capacitor decays over 4·10⁶ periods, and how slowly depends on the voltage itself, so a small residual says
-    /// nothing, and neither does the Newton step with the matrix of another voltage. Energy per period
-    /// from the inductor, ½·L·(V·D·T/L)², with the share of the source during the discharge:
+    /// Boost converters in discontinuous conduction with a small load and a large capacitor. The state of
+    /// the capacitor decays over 10⁶ to 10⁸ periods, and how slowly depends on the voltage itself, so a
+    /// small residual says nothing, and neither does the Newton step with the matrix of another voltage.
+    /// Charge balance of the capacitor: the diode carries the triangle of the peak current V·D·T/L while
+    /// the inductor discharges into V_o + V_F − V,
     /// V_o/R = V²·D²·T/(2·L·(V_o + V_F − V)) (Erickson & Maksimović, *Fundamentals of Power Electronics*,
     /// 3rd ed., ch. 5, with the drop of the diode).
     #[test]
     fn a_light_load_with_a_large_capacitor() {
-        let (v, d, l, r, v_f) = (50.0, 0.3496, 427.1e-6, 8646.0, 0.8);
-        let mut c = Circuit::new();
-        let [p, sw, o] = ["p", "sw", "o"].map(|n| c.add_node(n));
-        c.voltage_source("V", p, NodeId::GROUND, Waveform::Dc { value: v })
-            .inductor("L", p, sw, l, 0.0)
-            .switch("S", sw, NodeId::GROUND, 10e-3, 1e9, Pwm::new(1.0 / T, d))
-            .diode("D", sw, o, 20e-3, 1e9, v_f)
-            .capacitor("C", o, NodeId::GROUND, 4.558e-3, 0.0)
-            .resistor("R", o, NodeId::GROUND, r);
-        let mut options = PeriodicOptions::new(PeriodicMode::Shooting, T / 200.0);
-        options.ss_tol = 1e-6;
-        let s = periodic_steady_state(&c, T, None, &options).unwrap();
-        let (half, k) = (0.5 * (v - v_f), (v * d).powi(2) * T * r / (2.0 * l));
-        let want = half + (half * half + k).sqrt();
-        assert!((s.x0[1] / want - 1.0).abs() < 1e-3, "{} {want}", s.x0[1]);
+        // D, L (H), C (F), R (Ω), r_off (Ω). In this order: a small residual far away; a transient of many
+        // periods that hardly moves, while half the Newton step leads on; a first correction that brings
+        // little; losses that follow the last step more than `loss_tol` allows.
+        for (d, l, cap, r, r_off) in [
+            (0.3496, 427.1e-6, 4.558e-3, 8646.0, 1e9),
+            (0.06232, 39.323e-6, 2.0835e-3, 3235.9, 1e9),
+            (0.078, 272.0e-6, 2.6693e-3, 17636.0, 1e7),
+            (0.35, 200e-6, 20e-3, 20e3, 1e9),
+        ] {
+            let (v, v_f) = (50.0, 0.8);
+            let mut c = Circuit::new();
+            let [p, x, sw, o] = ["p", "x", "sw", "o"].map(|n| c.add_node(n));
+            c.voltage_source("V", p, NodeId::GROUND, Waveform::Dc { value: v })
+                .resistor("Rl", p, x, 0.05)
+                .inductor("L", x, sw, l, 0.0)
+                .switch("S", sw, NodeId::GROUND, 10e-3, r_off, Pwm::new(1.0 / T, d))
+                .diode("D", sw, o, 20e-3, r_off, v_f)
+                .capacitor("C", o, NodeId::GROUND, cap, 0.0)
+                .resistor("R", o, NodeId::GROUND, r);
+            let mut options = PeriodicOptions::new(PeriodicMode::Shooting, T / 200.0);
+            options.ss_tol = 1e-6;
+            let s = periodic_steady_state(&c, T, None, &options).unwrap();
+            let (half, k) = (0.5 * (v - v_f), (v * d).powi(2) * T * r / (2.0 * l));
+            let want = half + (half * half + k).sqrt();
+            // The formula leaves out the resistances, 80 mΩ at a peak current of up to 0.9 A,
+            // and the leakage of the diode, at most 6 µA of 5.6 mA.
+            assert!(
+                (s.x0[1] / want - 1.0).abs() < 1e-3,
+                "{d}: {} {want}",
+                s.x0[1]
+            );
+        }
     }
 
     /// Clamping circuit: a sine Â·sin(ωt) in series with a capacitor, and a diode to ground. The
