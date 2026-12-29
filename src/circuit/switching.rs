@@ -302,14 +302,17 @@
 //! clock to the rounding of τ, and each period of a periodic run sees the same rounding (the
 //! two-period check of shooting reproduces Φ to ~1e-14; with the global clock t + h, the
 //! rounding grew with t and moved the second period by ~2e-12). The LTE divided differences
-//! take the node distances from the step lengths (`dd3`). The LU factors of the
-//! last [`LU_CACHE_ENTRIES`] (step length, switch states) pairs (within
-//! [`LU_CACHE_MAX_NNZ`] stored entries) are kept, so smooth sections, the step-doubling half
+//! take the node distances from the step lengths (`SegmentPoints`). The LU factors of the most
+//! recently used (step length, switch states) pairs are kept (`step_map`: at most 64 pairs and
+//! 2²¹ stored values), so smooth sections, the step-doubling half
 //! steps and the ladder steps that recur in each switch state of a converter reuse them
 //! (`benchmarks/xsim`, rel_tol 1e-6: `rc-ladder-1000` 17 factorisations for 1463 steps, before
 //! 506 for 1364; `sync-buck` 29 for 20 421 steps, before 3237). The consistent solutions at
 //! events keep their assembled system and the factors per (switch states, relaxed loops) the
-//! same way. Counters: [`SwitchingResult::factorizations`] and
+//! same way. In a circuit of linear elements a system that keeps coming back is solved for all its
+//! unit inputs once; from then on a step is one product of that matrix with the states, their
+//! derivatives and the sources (`step_map`). The runs of one steady-state search share all of this
+//! (`RunCache`), so its later periods factorise next to nothing. Counters: [`SwitchingResult::factorizations`] and
 //! [`SwitchingResult::linear_solves`]. Keeping h while the proposed change is small, to save
 //! LU decompositions, is the step-size strategy of implicit integrators such as RADAU5 (Hairer
 //! & Wanner, *Solving ODEs II*, §IV.8).
@@ -325,7 +328,7 @@
 //! differences); Hairer, Nørsett & Wanner, *Solving ODEs I*, §II.4 (step-size factor).
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -600,6 +603,80 @@ impl Pwm {
     }
 }
 
+/// The waveforms a run keeps ([`Circuit::switching_transient_recorded`]): of a large circuit or a
+/// long run usually only a few are needed, and storing the others costs time and memory. The
+/// integration does not depend on it.
+///
+/// ```
+/// use jouleon_core::circuit::{Circuit, Control, NodeId, Recording, SwitchingOptions, Waveform};
+///
+/// let mut c = Circuit::new();
+/// let [a, b] = ["a", "b"].map(|n| c.add_node(n));
+/// c.voltage_source("V", a, NodeId::GROUND, Waveform::Dc { value: 1.0 })
+///     .resistor("R", a, b, 1e3)
+///     .capacitor("C", b, NodeId::GROUND, 1e-6, 0.0);
+/// let only_v_c = Recording::none().voltage(b);
+/// let o = SwitchingOptions::new(1e-3, 1e-5);
+/// let r = c.switching_transient_recorded(&o, None, &only_v_c, &mut |_| Control::Continue)?;
+/// assert_eq!(r.voltage(b).len(), r.times.len());
+/// assert!(r.current(&c, "R").is_none());
+/// # Ok::<(), jouleon_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Recording {
+    /// Nodes other than ground (index k = `NodeId(k + 1)`), ascending.
+    nodes: BTreeSet<usize>,
+    /// Element indices, ascending.
+    elements: BTreeSet<usize>,
+}
+
+impl Recording {
+    /// No waveforms: only the time points, the events, the final state and the counters.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Adds the voltage of node `n` (ground needs no recording).
+    #[must_use]
+    pub fn voltage(mut self, n: NodeId) -> Self {
+        self.nodes.extend(n.0.checked_sub(1));
+        self
+    }
+
+    /// Adds the current of element `j` (index into [`Circuit::elements`]) and, of a switch, diode or
+    /// IGBT, its state.
+    #[must_use]
+    pub fn current(mut self, j: usize) -> Self {
+        self.elements.insert(j);
+        self
+    }
+
+    /// Every waveform of `c`, as the other runs keep them.
+    fn all(c: &Circuit) -> Self {
+        Self {
+            nodes: (0..c.node_count()).collect(),
+            elements: (0..c.elements.len()).collect(),
+        }
+    }
+
+    /// Errors: [`Error::InvalidParameter`] for a node or an element that `c` does not have.
+    fn validate(&self, c: &Circuit) -> Result<()> {
+        let (n, ne) = (c.node_count(), c.elements.len());
+        if let Some(k) = self.nodes.last().filter(|&&k| k >= n) {
+            return Err(Error::InvalidParameter(format!(
+                "recording: no node {} ({n} nodes)",
+                k + 1
+            )));
+        }
+        if let Some(j) = self.elements.last().filter(|&&j| j >= ne) {
+            return Err(Error::InvalidParameter(format!(
+                "recording: no element with index {j} ({ne} elements)"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Settings of [`Circuit::switching_transient`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SwitchingOptions {
@@ -698,12 +775,15 @@ pub struct SwitchingResult {
     /// Time points in s, non-decreasing. An event time appears twice: left limit, then right
     /// limit.
     pub times: Vec<f64>,
-    /// `node_voltages[j][k]`: voltage (V) of `NodeId(j + 1)` at `times[k]`.
+    /// `node_voltages[j][k]`: voltage (V) of `NodeId(j + 1)` at `times[k]`; empty when a
+    /// [`Recording`] leaves it out.
     pub node_voltages: Vec<Vec<f64>>,
-    /// `element_currents[j][k]`: current (A) of element j (a → b) at `times[k]`.
+    /// `element_currents[j][k]`: current (A) of element j (a → b) at `times[k]`; empty when a
+    /// [`Recording`] leaves it out.
     pub element_currents: Vec<Vec<f64>>,
     /// `on_states[j][k]`: state of switch/diode j on the segment (`times[k−1]`, `times[k]`]
-    /// (for k = 0 the start state); empty for other elements.
+    /// (for k = 0 the start state); empty for other elements and when a [`Recording`] leaves the
+    /// current of j out.
     pub on_states: Vec<Vec<bool>>,
     /// State changes in time order.
     pub events: Vec<SwitchingEvent>,
@@ -761,7 +841,30 @@ pub struct SwitchingResult {
 }
 
 impl SwitchingResult {
-    /// Voltage waveform (V) of node `n` against ground.
+    /// Every waveform of `c` was recorded.
+    ///
+    /// Errors: [`Error::InvalidParameter`] naming `what` needs them, for a result of another circuit
+    /// or of a run with a [`Recording`] that leaves some out.
+    pub(crate) fn require_all(&self, c: &Circuit, what: &str) -> Result<()> {
+        let complete = |w: &[Vec<f64>], n| w.len() == n && w.iter().all(|w| self.has(w));
+        if complete(&self.node_voltages, c.node_count())
+            && complete(&self.element_currents, c.elements.len())
+        {
+            return Ok(());
+        }
+        Err(Error::InvalidParameter(format!(
+            "{what}: the result does not belong to this circuit or not all of its waveforms were \
+             recorded"
+        )))
+    }
+
+    /// `w` has a value for every time point.
+    fn has(&self, w: &[f64]) -> bool {
+        w.len() == self.times.len()
+    }
+
+    /// Voltage waveform (V) of node `n` against ground; empty when it was not recorded
+    /// ([`Recording`]).
     pub fn voltage(&self, n: NodeId) -> Vec<f64> {
         match n.0.checked_sub(1) {
             Some(k) => self.node_voltages[k].clone(),
@@ -769,16 +872,18 @@ impl SwitchingResult {
         }
     }
 
-    /// Voltage waveform v_a − v_b (V) of element `j` of `c`.
+    /// Voltage waveform v_a − v_b (V) of element `j` of `c`; empty when one of the two node voltages
+    /// was not recorded ([`Recording`]).
     pub fn element_voltage(&self, c: &Circuit, j: usize) -> Vec<f64> {
         let (a, b) = (self.voltage(c.elements[j].a), self.voltage(c.elements[j].b));
         a.iter().zip(&b).map(|(x, y)| x - y).collect()
     }
 
-    /// Current waveform (A) of the element called `name` in `c`.
+    /// Current waveform (A) of the element called `name` in `c`; `None` when there is no such element
+    /// or its current was not recorded ([`Recording`]).
     pub fn current<'a>(&'a self, c: &Circuit, name: &str) -> Option<&'a [f64]> {
         let j = c.elements.iter().position(|e| e.name == name)?;
-        Some(&self.element_currents[j])
+        Some(self.element_currents[j].as_slice()).filter(|w| self.has(w))
     }
 
     /// ∫ u·w dt over [t_a, t_b] (s) for waveforms `u`, `w` on [`Self::times`], both linear
@@ -799,8 +904,8 @@ impl SwitchingResult {
     /// the span, so that a zero or negative span is an error instead of an inf/NaN.
     ///
     /// Errors: [`Error::InvalidParameter`] for an element index outside `c.elements` or the
-    /// recorded waveforms, for non-finite times or t_b ≤ t_a; [`Error::NonFinite`] for an
-    /// overflow of the integral.
+    /// recorded waveforms or one whose voltage or current was not recorded ([`Recording`]), for
+    /// non-finite times or t_b ≤ t_a; [`Error::NonFinite`] for an overflow of the integral.
     pub fn average_power(&self, c: &Circuit, element: usize, t_a: f64, t_b: f64) -> Result<f64> {
         if element >= c.elements.len() || element >= self.element_currents.len() {
             return Err(Error::InvalidParameter(format!(
@@ -813,8 +918,17 @@ impl SwitchingResult {
                 "average power window [{t_a}, {t_b}] s needs finite t_b > t_a"
             )));
         }
-        let v = self.element_voltage(c, element);
-        let p = self.integrate(&v, Some(&self.element_currents[element]), t_a, t_b) / (t_b - t_a);
+        let (v, i) = (
+            self.element_voltage(c, element),
+            &self.element_currents[element],
+        );
+        if !(self.has(&v) && self.has(i)) {
+            return Err(Error::InvalidParameter(format!(
+                "average power of element {}: its voltage or current was not recorded",
+                c.elements[element].name
+            )));
+        }
+        let p = self.integrate(&v, Some(i), t_a, t_b) / (t_b - t_a);
         if p.is_finite() {
             Ok(p)
         } else {
@@ -1251,6 +1365,8 @@ pub(super) struct RunSetup<'a, 'c> {
     pub on_state: Option<OnStateUpdate<'a>>,
     /// Factors of earlier runs of the same circuit with the same `h_max`, without `on_state`.
     pub cache: Option<&'a mut RunCache>,
+    /// The waveforms to keep; `None` for all.
+    pub recording: Option<&'a Recording>,
     /// The end of the run that this one continues: the state changes at its start are events then.
     pub after: Option<&'a RunEnd>,
 }
@@ -2701,6 +2817,30 @@ impl Circuit {
         Ok(run.waveforms)
     }
 
+    /// [`Circuit::switching_transient_observed`] that keeps only the waveforms of `recording`; the
+    /// others are empty in the result. The steps, the events and the final state are the same. The
+    /// limit [`MAX_RECORDED_VALUES`] counts the kept waveforms only, so a run can be longer.
+    ///
+    /// Calculations that need every waveform ([`super::losses`], [`super::transformer_losses`],
+    /// [`super::detailed::DetailWindow`]) return an error for such a result.
+    ///
+    /// Errors: those of [`Circuit::switching_transient_observed`]; [`Error::InvalidParameter`] for a
+    /// node or an element that the circuit does not have.
+    pub fn switching_transient_recorded(
+        &self,
+        opts: &SwitchingOptions,
+        x0: Option<&[f64]>,
+        recording: &Recording,
+        observer: &mut dyn FnMut(Progress) -> Control,
+    ) -> Result<SwitchingResult> {
+        let setup = RunSetup {
+            recording: Some(recording),
+            ..RunSetup::default()
+        };
+        let run = self.run_switching(opts, x0, setup, observer, MAX_RECORDED_VALUES)?;
+        Ok(run.waveforms)
+    }
+
     /// [`Circuit::switching_transient_observed`] in closed loop: `controller` reads the inputs
     /// of `control` at its sampling instants and sets the duty cycles of its gates (see
     /// [`super::control`] for sampling, delay and PWM). The other gates follow their [`Pwm`]
@@ -2738,6 +2878,7 @@ impl Circuit {
         &self,
         opts: &SwitchingOptions,
         control: Option<&ControlLoop>,
+        recording: &Recording,
         max_values: usize,
     ) -> Result<usize> {
         let span = opts.t_stop - opts.t_start;
@@ -2748,7 +2889,7 @@ impl Circuit {
                 span / opts.h_max
             )));
         }
-        let max_points = max_values / (1 + self.node_count() + self.elements.len());
+        let max_points = max_values / (1 + recording.nodes.len() + recording.elements.len());
         let recorded = opts.t_stop - opts.t_start.max(opts.record_from);
         let samples = control.map_or(0.0, |c| {
             span / c.t_sample * (1 + c.inputs.len() + c.outputs.len()) as f64
@@ -2772,12 +2913,16 @@ impl Circuit {
             control,
             mut on_state,
             mut cache,
+            recording,
             after,
         } = setup;
         self.validate()?;
         opts.validate()?;
         let ne = self.elements.len();
-        let max_points = self.recording_limit(opts, control.as_ref().map(|c| c.0), max_values)?;
+        let recording = recording.map_or_else(|| Recording::all(self), Recording::clone);
+        recording.validate(self)?;
+        let max_points =
+            self.recording_limit(opts, control.as_ref().map(|c| c.0), &recording, max_values)?;
         let (mut eng, state_elements) = Engine::new(self, opts.abs_tol, false);
         eng.tau_stiff = STIFF_TIME_CONSTANT_FRACTION * opts.h_max;
         let mut known_steps = None;
@@ -2866,11 +3011,13 @@ impl Circuit {
         if min_points >= 1.0 {
             let n = (min_points.ceil() as usize).min(max_points) + 1;
             res.times.reserve(n);
-            res.node_voltages.iter_mut().for_each(|w| w.reserve(n));
-            res.element_currents.iter_mut().for_each(|w| w.reserve(n));
-            for (j, w) in res.on_states.iter_mut().enumerate() {
+            for &k in &recording.nodes {
+                res.node_voltages[k].reserve(n);
+            }
+            for &j in &recording.elements {
+                res.element_currents[j].reserve(n);
                 if self.elements[j].is_switched() {
-                    w.reserve(n);
+                    res.on_states[j].reserve(n);
                 }
             }
         }
@@ -2879,11 +3026,12 @@ impl Circuit {
                 return;
             }
             res.times.push(t);
-            for (w, v) in res.node_voltages.iter_mut().zip(sol.v()) {
-                w.push(*v);
+            let (v, i) = (sol.v(), sol.i());
+            for &k in &recording.nodes {
+                res.node_voltages[k].push(v[k]);
             }
-            for (j, (w, i)) in res.element_currents.iter_mut().zip(sol.i()).enumerate() {
-                w.push(*i);
+            for &j in &recording.elements {
+                res.element_currents[j].push(i[j]);
                 if self.elements[j].is_switched() {
                     res.on_states[j].push(on[j]);
                 }
@@ -3964,6 +4112,192 @@ mod tests {
             c.dc_operating_point(),
             Err(Error::InvalidParameter(_))
         ));
+    }
+
+    /// Buck converter with a diode at 100 kHz: V = 40 V, D = 0.3, L = 50 µH, C = 10 µF, R = 4 Ω.
+    fn buck() -> Circuit {
+        let mut c = Circuit::new();
+        let [p, sw, out] = ["p", "sw", "out"].map(|n| c.add_node(n));
+        let gate = Pwm {
+            t_dead: 1e-7,
+            ..Pwm::new(1e5, 0.3)
+        };
+        c.voltage_source("V", p, NodeId::GROUND, Waveform::Dc { value: 40.0 })
+            .switch("S", p, sw, 20e-3, 1e8, gate)
+            .diode("D", NodeId::GROUND, sw, 10e-3, 1e8, 0.7)
+            .inductor("L", sw, out, 50e-6, 1.0)
+            .capacitor("C", out, NodeId::GROUND, 10e-6, 11.0)
+            .resistor("R", out, NodeId::GROUND, 4.0);
+        c
+    }
+
+    /// A run that keeps two waveforms: they, the steps, the events and the final state are those of the
+    /// run that keeps all; the others are absent, and what needs them says so.
+    #[test]
+    fn recording_keeps_the_run_and_only_the_chosen_waveforms() {
+        let c = buck();
+        let o = SwitchingOptions::new(60e-6, 5e-7);
+        let all = c.switching_transient(&o, None).unwrap();
+        let run = |rec: &Recording| {
+            c.switching_transient_recorded(&o, None, rec, &mut |_| Control::Continue)
+        };
+        let out = NodeId(3);
+        let some = run(&Recording::none()
+            .voltage(out)
+            .voltage(NodeId::GROUND)
+            .current(2))
+        .unwrap();
+        assert_eq!(some.times, all.times);
+        assert_eq!(some.events, all.events);
+        assert!(!all.events.is_empty());
+        assert_eq!(some.final_state, all.final_state);
+        assert_eq!(some.linear_solves, all.linear_solves);
+        assert_eq!(some.voltage(out), all.voltage(out));
+        assert_eq!(some.voltage(NodeId::GROUND), all.voltage(NodeId::GROUND));
+        assert_eq!(some.current(&c, "D"), all.current(&c, "D"));
+        assert_eq!(some.on_states[2], all.on_states[2]);
+        assert!(some.voltage(NodeId(1)).is_empty() && some.element_voltage(&c, 1).is_empty());
+        assert!(some.current(&c, "L").is_none() && all.current(&c, "L").is_some());
+        assert!(some.on_states[1].is_empty());
+        // R lies between a recorded node and ground, but its current was not recorded.
+        for j in 0..c.elements.len() {
+            assert!(some.average_power(&c, j, 0.0, 60e-6).is_err(), "{j}");
+        }
+        let with_r = run(&Recording::none().voltage(out).current(5)).unwrap();
+        assert_eq!(
+            with_r.average_power(&c, 5, 0.0, 60e-6).unwrap(),
+            all.average_power(&c, 5, 0.0, 60e-6).unwrap()
+        );
+        let losses = |r| super::super::losses::circuit_losses(&c, r, (0.0, 60e-6), &[], &[]);
+        assert!(losses(&all).is_ok());
+        assert!(matches!(losses(&some), Err(Error::InvalidParameter(_))));
+        let none = run(&Recording::none()).unwrap();
+        assert_eq!((none.times, none.final_state), (all.times, all.final_state));
+        // A node or an element of another circuit.
+        assert!(run(&Recording::none().voltage(NodeId(4))).is_err());
+        assert!(run(&Recording::none().current(6)).is_err());
+    }
+
+    /// The limit of the stored values counts the kept waveforms: with one of nine (3 nodes and 6
+    /// elements) and the time, a fifth of the values.
+    #[test]
+    fn recording_limit_counts_the_kept_waveforms() {
+        let c = buck();
+        let o = SwitchingOptions::new(60e-6, 5e-7);
+        let points = c.switching_transient(&o, None).unwrap().times.len();
+        let run = |recording: Option<&Recording>, max_values: usize| {
+            let setup = RunSetup {
+                recording,
+                ..RunSetup::default()
+            };
+            c.run_switching(&o, None, setup, &mut |_| Control::Continue, max_values)
+        };
+        let one = Recording::none().voltage(NodeId(3));
+        let limit = 3 * points;
+        assert!(run(Some(&one), limit).is_ok());
+        assert!(run(None, limit).is_err());
+        assert!(run(Some(&one), points).is_err());
+    }
+
+    /// Two sources of different frequency, a current source J·sin(ω₁t) at the node of R₁ ∥ C and a voltage
+    /// source V·sin(ω₂t) behind R₂, beside a chopper that keeps the trapezoidal rule and the maps of
+    /// recurring steps ([`super::super::step_map`]) in use. Closed form by superposition, with
+    /// G = 1/R₁ + 1/R₂: v = Im[J·e^{jω₁t}/(G + jω₁C) + V/R₂·e^{jω₂t}/(G + jω₂C)] − v_p(0)·e^{−Gt/C}. The
+    /// currents of the sources are not states: they follow the time of each point.
+    #[test]
+    fn mapped_steps_follow_two_sources_in_closed_form() {
+        let (j, v, r1, r2, cap) = (0.5, 20.0, 10.0, 30.0, 2e-6);
+        let (w1, w2) = [3e3, 7e3].map(|f| std::f64::consts::TAU * f).into();
+        let sine = |amplitude, w: f64| Waveform::Sine {
+            offset: 0.0,
+            amplitude,
+            f: w / std::f64::consts::TAU,
+            phase: 0.0,
+        };
+        let mut c = Circuit::new();
+        let [a, b, p, q] = ["a", "b", "p", "q"].map(|n| c.add_node(n));
+        c.current_source("J", NodeId::GROUND, a, sine(j, w1))
+            .resistor("R1", a, NodeId::GROUND, r1)
+            .capacitor("C", a, NodeId::GROUND, cap, 0.0)
+            .voltage_source("V", b, NodeId::GROUND, sine(v, w2))
+            .resistor("R2", b, a, r2)
+            .voltage_source("Vdc", p, NodeId::GROUND, Waveform::Dc { value: 5.0 })
+            .switch("S", p, q, 0.1, 1e6, Pwm::new(5e4, 0.5))
+            .resistor("RS", q, NodeId::GROUND, 10.0);
+        let mut o = SwitchingOptions::new(1e-3, 2e-7);
+        o.rel_tol = 1e-8;
+        let r = c.switching_transient(&o, None).unwrap();
+        // Few systems for many solutions: nearly all steps are solved with a map.
+        assert!(r.factorizations * 20 < r.linear_solves, "{r:?}");
+        let g = 1.0 / r1 + 1.0 / r2;
+        // Im[A·e^{jωt}/(G + jωC)] = A·(G·sin ωt − ωC·cos ωt)/(G² + (ωC)²).
+        let part = |a: f64, w: f64, t: f64| {
+            let b = w * cap;
+            a * (g * (w * t).sin() - b * (w * t).cos()) / (g * g + b * b)
+        };
+        let forced = |t: f64| part(j, w1, t) + part(v / r2, w2, t);
+        let (va, i_r2) = (r.voltage(a), r.current(&c, "R2").unwrap());
+        for (k, &t) in r.times.iter().enumerate() {
+            let want = forced(t) - forced(0.0) * (-g * t / cap).exp();
+            assert!((va[k] - want).abs() < 2e-5, "t = {t}: {} {want}", va[k]);
+            let i_j = r.current(&c, "J").unwrap()[k];
+            assert!((i_j - j * (w1 * t).sin()).abs() < 1e-12, "t = {t}: {i_j}");
+            let i2 = (v * (w2 * t).sin() - va[k]) / r2;
+            assert!((i_r2[k] - i2).abs() < 1e-9, "t = {t}: {} {i2}", i_r2[k]);
+        }
+    }
+
+    /// A run of two periods equals two runs of one period, the second continued from the end of the
+    /// first with its factors: the same points, waveforms and events, also those of the gate edge at
+    /// the period boundary.
+    #[test]
+    fn continued_run_equals_the_uninterrupted_one() {
+        let mut c = buck();
+        if let ElementKind::Switch { gate, .. } = &mut c.elements[1].kind {
+            gate.t_dead = 0.0; // turn-on exactly at the period boundary
+        }
+        let t = 1e-5;
+        let options = |t_start: f64, t_stop: f64| SwitchingOptions {
+            t_start,
+            t_break: t,
+            ..SwitchingOptions::new(t_stop, t / 40.0)
+        };
+        let whole = c.switching_transient(&options(0.0, 2.0 * t), None).unwrap();
+        let mut cache = RunCache::default();
+        let mut run = |o: &SwitchingOptions, x0: Option<&[f64]>, after: Option<&RunEnd>| {
+            let setup = RunSetup {
+                cache: Some(&mut cache),
+                after,
+                ..RunSetup::default()
+            };
+            let go = &mut |_: Progress| Control::Continue;
+            c.run_switching(o, x0, setup, go, MAX_RECORDED_VALUES)
+                .unwrap()
+        };
+        let first = run(&options(0.0, t), None, None);
+        let x = first.waveforms.final_state.clone();
+        let second = run(&options(t, 2.0 * t), Some(&x), Some(&first.end)).waveforms;
+        assert!(second.factorizations < first.waveforms.factorizations);
+        let from = whole.times.iter().position(|&s| s == t).unwrap();
+        assert_eq!(second.times, whole.times[from..]);
+        assert_eq!(second.on_states[1], whole.on_states[1][from..]);
+        for j in 0..c.elements.len() {
+            let (x, y) = (
+                &second.element_currents[j],
+                &whole.element_currents[j][from..],
+            );
+            for (x, y) in x.iter().zip(y) {
+                assert!((x - y).abs() < 1e-10, "element {j}: {x} {y}");
+            }
+        }
+        let late: Vec<_> = whole.events.iter().filter(|e| e.t >= t).collect();
+        assert_eq!(second.events.len(), late.len());
+        assert_eq!((late[0].t, late[0].element, late[0].on), (t, 1, true));
+        for (x, y) in second.events.iter().zip(late) {
+            assert_eq!((x.element, x.on), (y.element, y.on));
+            assert!((x.t - y.t).abs() < 1e-15);
+            assert!((x.current - y.current).abs() < 1e-9 && (x.voltage - y.voltage).abs() < 1e-7);
+        }
     }
 
     /// Full-bridge rectifier of a sine source into an R–L load: the diodes of a pair are in

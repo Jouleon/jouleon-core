@@ -539,11 +539,7 @@ pub fn transformer_losses(
             "window [{t_a}, {t_b}] s must lie in the recorded range [{first}, {last}] s"
         )));
     }
-    if res.element_currents.len() != c.elements.len() {
-        return Err(Error::InvalidParameter(
-            "switching result does not belong to this circuit".into(),
-        ));
-    }
+    res.require_all(c, "transformer losses")?;
     let period = t_b - t_a;
     let mag = Magnetics::new(c, &[]);
     let mut out = Vec::with_capacity(mag.groups.len());

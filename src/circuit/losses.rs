@@ -283,6 +283,7 @@ pub(super) fn prepare(
         (Some(f), Some(l)) => (*f, *l),
         _ => return Err(Error::InvalidParameter("empty switching result".into())),
     };
+    res.require_all(c, "circuit losses")?;
     if !(t_a.is_finite() && t_b.is_finite() && first <= t_a && t_a < t_b && t_b <= last) {
         return Err(Error::InvalidParameter(format!(
             "window [{t_a}, {t_b}] s must lie in the recorded range [{first}, {last}] s"
