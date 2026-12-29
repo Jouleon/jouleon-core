@@ -44,7 +44,7 @@ use super::losses::{
     device_elements, hard_event, power_balance, zvs_oss_energies, CircuitLosses, DeviceLosses,
     DeviceSpec, ElementLosses,
 };
-use super::switching::{OnStateUpdate, MAX_SWITCHING_STEPS};
+use super::switching::{OnStateUpdate, Run, RunSetup, MAX_SWITCHING_STEPS};
 use super::{
     Circuit, Control, ControlLoop, ControlTrace, Controller, Progress, SwitchingOptions,
     SwitchingResult, MAX_RECORDED_VALUES,
@@ -761,14 +761,16 @@ pub fn switching_transient_thermal(
         interval: run.update_interval,
         update: &mut interval,
     };
-    let (waveforms, control) = circuit.run_switching(
-        opts,
-        x0,
-        control,
-        Some(update),
-        observer,
-        MAX_RECORDED_VALUES,
-    )?;
+    let setup = RunSetup {
+        control: control.map(|(l, c)| (l, c as &mut dyn Controller)),
+        on_state: Some(update),
+        ..RunSetup::default()
+    };
+    let Run {
+        waveforms,
+        trace: control,
+        ..
+    } = circuit.run_switching(opts, x0, setup, observer, MAX_RECORDED_VALUES)?;
     interval(&waveforms)?;
     let (t_a, t_b) = (run.average_from, waveforms.times[waveforms.times.len() - 1]);
     let (device_losses, element_losses) = th.mean_losses(t_b - t_a);

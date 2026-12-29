@@ -92,6 +92,7 @@ mod shooting;
 pub mod signal_expr;
 pub(crate) mod sparse;
 mod stamp;
+mod step_map;
 pub mod step_response;
 mod switching;
 pub mod templates;

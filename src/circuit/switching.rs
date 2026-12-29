@@ -334,6 +334,7 @@ use super::cutset::{dependent_currents, find_cut_laws, is_inductive, CutLaw};
 use super::lu::Lu;
 use super::sparse::SparseMatrix;
 use super::stamp::{alpha, beta, History, MnaSystem, StepMethod};
+use super::step_map::{FactorCache, LinearMap, LU_CACHE_ENTRIES, MAX_MAP_VALUES};
 use super::transformer::{find, union, Magnetics};
 use super::{Circuit, ElementKind, NodeId, ReactiveCurve};
 use crate::{Error, Result};
@@ -1004,14 +1005,129 @@ impl SwitchingResult {
 /// Node voltages (V) and element currents (A) at one instant.
 #[derive(Debug, Clone)]
 struct Sol {
-    v: Vec<f64>,
-    i: Vec<f64>,
+    /// The voltages of the nodes 1, 2, …, then the currents of the elements.
+    values: Vec<f64>,
+    n_nodes: usize,
 }
 
 impl Sol {
-    fn volt(&self, n: NodeId) -> f64 {
-        n.0.checked_sub(1).map_or(0.0, |k| self.v[k])
+    fn new(n_nodes: usize, elements: usize) -> Self {
+        Self {
+            values: vec![0.0; n_nodes + elements],
+            n_nodes,
+        }
     }
+
+    /// Node voltages (V).
+    fn v(&self) -> &[f64] {
+        &self.values[..self.n_nodes]
+    }
+
+    /// Element currents (A).
+    fn i(&self) -> &[f64] {
+        &self.values[self.n_nodes..]
+    }
+
+    fn volt(&self, n: NodeId) -> f64 {
+        n.0.checked_sub(1).map_or(0.0, |k| self.values[k])
+    }
+}
+
+/// Solution at the end of a step, and the states x and y = k·dx/dt there. The step loop writes every
+/// step into the same few of them.
+#[derive(Debug, Clone)]
+struct StepEnd {
+    sol: Sol,
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+impl StepEnd {
+    fn new(eng: &Engine) -> Self {
+        Self {
+            sol: Sol::new(eng.n_nodes, eng.c.elements.len()),
+            x: vec![0.0; eng.states.len()],
+            y: vec![0.0; eng.states.len()],
+        }
+    }
+}
+
+/// What a step does, apart from its length and history ([`Engine::step`]).
+#[derive(Clone, Copy)]
+struct StepRule<'a> {
+    /// Switch states.
+    on: &'a [bool],
+    /// Elements with backward Euler: the stiff off-state loops of `on` (module docs).
+    stiff: &'a [bool],
+    /// Rule of the other elements: trapezoidal, or backward Euler for an SDIRK stage.
+    method: StepMethod,
+    drive: Drive,
+}
+
+impl StepRule<'_> {
+    fn method_of(&self, j: usize) -> StepMethod {
+        if self.stiff[j] {
+            StepMethod::BackwardEuler
+        } else {
+            self.method
+        }
+    }
+}
+
+/// The independent sources and forward drops that a solution contains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drive {
+    All,
+    /// None of them: the homogeneous solution.
+    None,
+    /// The DC sources and the forward drops.
+    Constant,
+    /// 1 V or 1 A from this source only.
+    Unit(usize),
+}
+
+impl Drive {
+    fn has_drops(self) -> bool {
+        matches!(self, Drive::All | Drive::Constant)
+    }
+}
+
+/// Assembly and factors of the step systems ([`Engine::step`]) with buffers.
+struct StepSystem {
+    sys: MnaSystem,
+    lu: StepFactors,
+    /// Inputs of a [`LinearMap`].
+    inputs: Vec<f64>,
+    /// Buffer of the substitution, and its result.
+    work: Vec<f64>,
+    x: Vec<f64>,
+    /// h·X′_j per stage and state, and the history of a stage ([`Engine::sdirk_step`]).
+    stages: Vec<f64>,
+    stage_hist: Vec<History>,
+}
+
+impl StepSystem {
+    fn new(eng: &Engine) -> Self {
+        Self {
+            sys: MnaSystem::new(eng.n_nodes, eng.nb),
+            lu: StepFactors::default(),
+            inputs: Vec::new(),
+            work: Vec::new(),
+            x: Vec::new(),
+            stages: Vec::new(),
+            stage_hist: Vec::new(),
+        }
+    }
+}
+
+/// Factors and maps that the runs of one circuit with the same [`SwitchingOptions::h_max`] share: the
+/// periods of a steady state meet the same systems again.
+#[derive(Default)]
+pub(super) struct RunCache {
+    step: Option<StepSystem>,
+    consistent: ConsistentCache,
+    laws: OnceCell<Laws>,
+    stiff: Vec<(Vec<bool>, Vec<bool>)>,
 }
 
 /// Result of [`Circuit::state_equations`].
@@ -1077,6 +1193,80 @@ struct Engine<'c> {
     /// On-state parameters (r_on in Ω, v_f0 or v_ce0 in V) that replace those of the elements: set
     /// during a run with junction temperatures ([`OnStateUpdate`]), else `None` for every element.
     on_state: RefCell<Vec<Option<(f64, f64)>>>,
+    /// Forward drop (V) per element ([`Self::forward_drop`]).
+    drops: Vec<Cell<Option<f64>>>,
+    states: Vec<StateElement>,
+    /// Independent sources that are not constant.
+    varying: Vec<usize>,
+    /// Results of [`Self::stiff_elements`].
+    stiff_cache: RefCell<Vec<(Vec<bool>, Vec<bool>)>>,
+    /// Longest period (s) of the fixed gate signals, and their next edge (s) as last calculated.
+    longest_gate: f64,
+    next_edge: Cell<f64>,
+    /// Per element with a fixed gate signal: its state from the first to the second instant (s).
+    gate_states: Vec<Cell<(f64, f64, bool)>>,
+}
+
+/// The element of a state.
+struct StateElement {
+    /// Index of the element, and its terminals.
+    element: usize,
+    a: NodeId,
+    b: NodeId,
+    /// Capacitor (x = v_a − v_b, y = i); else inductor or winding (x = i, y = v_a − v_b − r·i).
+    capacitor: bool,
+    /// Winding resistance in Ω (0 for an inductor).
+    r: f64,
+}
+
+impl StateElement {
+    fn new(c: &Circuit, element: usize) -> Self {
+        let e = &c.elements[element];
+        Self {
+            element,
+            a: e.a,
+            b: e.b,
+            capacitor: e.kind.is_capacitor(),
+            r: e.winding_r_i0().map_or(0.0, |(r, _)| r),
+        }
+    }
+
+    /// x and y = k·dx/dt in the solution `sol`.
+    fn x_y(&self, sol: &Sol) -> (f64, f64) {
+        let v = sol.volt(self.a) - sol.volt(self.b);
+        let i = sol.i()[self.element];
+        if self.capacitor {
+            (v, i)
+        } else {
+            (i, v - self.r * i)
+        }
+    }
+}
+
+/// What a run needs besides its options, start state and observer ([`Circuit::run_switching`]).
+#[derive(Default)]
+pub(super) struct RunSetup<'a, 'c> {
+    pub control: Option<(&'c ControlLoop, &'c mut (dyn Controller + 'c))>,
+    /// Changes of the on-state parameters during the run.
+    pub on_state: Option<OnStateUpdate<'a>>,
+    /// Factors of earlier runs of the same circuit with the same `h_max`, without `on_state`.
+    pub cache: Option<&'a mut RunCache>,
+    /// The end of the run that this one continues: the state changes at its start are events then.
+    pub after: Option<&'a RunEnd>,
+}
+
+/// Solution and switch states at the end of a run, before the events of that instant.
+pub(super) struct RunEnd {
+    sol: Sol,
+    on: Vec<bool>,
+}
+
+/// Result of [`Circuit::run_switching`].
+pub(super) struct Run {
+    pub waveforms: SwitchingResult,
+    /// Empty without a controller.
+    pub trace: ControlTrace,
+    pub end: RunEnd,
 }
 
 /// On-state parameters that change during a run ([`super::thermal_run`]).
@@ -1144,6 +1334,17 @@ impl<'c> Engine<'c> {
     /// operating-point solve. Also returns the state elements (capacitors and inductors in
     /// element order).
     fn new(c: &'c Circuit, abs_tol: f64, dc: bool) -> (Self, Vec<usize>) {
+        let varies = |e: &super::Element| match &e.kind {
+            ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) => {
+                !matches!(w, super::Waveform::Dc { .. })
+            }
+            _ => false,
+        };
+        let drop = |e: &super::Element| match e.kind {
+            ElementKind::Diode { v_f0, .. } => Some(v_f0),
+            ElementKind::Igbt { v_ce0, .. } => Some(v_ce0),
+            _ => None,
+        };
         let (map, nb) = layout(c, false);
         let (map_c, nb_c) = layout(c, true);
         let mut state_elements = Vec::new();
@@ -1202,6 +1403,22 @@ impl<'c> Engine<'c> {
             curves,
             fixed_segments: None,
             on_state: RefCell::new(vec![None; c.elements.len()]),
+            drops: c.elements.iter().map(|e| Cell::new(drop(e))).collect(),
+            states: state_elements
+                .iter()
+                .map(|&j| StateElement::new(c, j))
+                .collect(),
+            varying: (0..c.elements.len())
+                .filter(|&j| varies(&c.elements[j]))
+                .collect(),
+            stiff_cache: RefCell::default(),
+            longest_gate: c
+                .elements
+                .iter()
+                .filter_map(|e| e.gate().map(Pwm::period))
+                .fold(0.0, f64::max),
+            next_edge: Cell::new(f64::NEG_INFINITY),
+            gate_states: vec![Cell::new((0.0, 0.0, false)); c.elements.len()],
         };
         (eng, state_elements)
     }
@@ -1216,6 +1433,63 @@ impl Engine<'_> {
 
     fn count_solve(&self) {
         self.solves.set(self.solves.get() + 1);
+    }
+
+    /// Takes over the factors of earlier runs of the same circuit; `h_max` (s) must be theirs.
+    fn use_cache(&mut self, cache: &mut RunCache) {
+        self.consistent_cache = RefCell::new(std::mem::take(&mut cache.consistent));
+        self.stiff_cache = RefCell::new(std::mem::take(&mut cache.stiff));
+        self.laws = std::mem::take(&mut cache.laws);
+    }
+
+    /// Counterpart of [`Self::use_cache`] at the end of a run.
+    fn fill_cache(&mut self, cache: &mut RunCache) {
+        cache.consistent = self.consistent_cache.take();
+        cache.stiff = self.stiff_cache.take();
+        cache.laws = std::mem::take(&mut self.laws);
+    }
+
+    /// Value (V or A) of the independent source `j` at `t` (s) in `drive`; 0 for other elements.
+    fn drive(&self, j: usize, t: f64, drive: Drive) -> f64 {
+        let (ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w)) =
+            &self.c.elements[j].kind
+        else {
+            return 0.0;
+        };
+        match (drive, w) {
+            (Drive::All, w) => w.value(t),
+            (Drive::Constant, super::Waveform::Dc { value }) => *value,
+            (Drive::Unit(k), _) if k == j => 1.0,
+            _ => 0.0,
+        }
+    }
+
+    /// Inputs of a [`LinearMap`] (count) with `states` values of the states: these, one for the constant
+    /// sources and drops, and one per varying source.
+    fn map_inputs(&self, states: usize) -> usize {
+        states + 1 + self.varying.len()
+    }
+
+    /// The drive of the input `k` of a map after `states` values of the states.
+    fn drive_of_input(&self, k: usize, states: usize) -> Drive {
+        match k.checked_sub(states) {
+            None => Drive::None,
+            Some(0) => Drive::Constant,
+            Some(q) => Drive::Unit(self.varying[q - 1]),
+        }
+    }
+
+    /// Appends the inputs of a map after the states: those of the sources at `t` (s).
+    fn push_drive(&self, inputs: &mut Vec<f64>, t: f64, drive: Drive) {
+        inputs.push(f64::from(u8::from(drive.has_drops())));
+        inputs.extend(self.varying.iter().map(|&j| self.drive(j, t, drive)));
+    }
+
+    /// True if a system with `states` state inputs that was solved `uses` times gets its map (module
+    /// `step_map`).
+    fn wants_map(&self, states: usize, uses: usize) -> bool {
+        let inputs = self.map_inputs(states);
+        uses >= inputs && inputs * (self.n_nodes + self.c.elements.len()) <= MAX_MAP_VALUES
     }
 
     /// Inductance (H) or capacitance (F) of the inductor or capacitor `j` at its state `x` (A or V):
@@ -1252,6 +1526,169 @@ impl Engine<'_> {
     fn consistent(&self, t: f64, x: &[f64], on: &[bool], relax: Option<&[bool]>) -> Result<Sol> {
         // Time at which the sources are evaluated (the side of a source jump at `t`).
         let ts = t + self.source_shift.get();
+        let laws = self.laws.get().filter(|_| !self.dc);
+        self.loop_residual
+            .set(laws.map_or(0.0, |l| self.law_residual(l, ts, x)));
+        // The laws contain the incremental values of non-linear elements.
+        let segments: Vec<usize> = match (laws, &self.fixed_segments) {
+            (None, _) => Vec::new(),
+            (_, Some(s)) => s.clone(),
+            _ => self
+                .curves
+                .iter()
+                .map(|c| c.curve.segment_at(x[c.state]))
+                .collect(),
+        };
+        // The solution is linear in the states and sources; a law also has the derivatives of the
+        // varying sources.
+        let linear =
+            !self.dc && self.curves.is_empty() && (laws.is_none() || self.varying.is_empty());
+        let mut cache = self.consistent_cache.borrow_mut();
+        let ConsistentCache { systems, lu } = &mut *cache;
+        let known =
+            lu.lookup(|(o, r, s)| o.as_slice() == on && r.as_deref() == relax && *s == segments);
+        let mut sol = Sol::new(self.n_nodes, self.c.elements.len());
+        if let Some(map) = lu.current().filter(|_| known).and_then(|e| e.map.as_ref()) {
+            let mut inputs = Vec::with_capacity(self.map_inputs(x.len()));
+            inputs.extend_from_slice(x);
+            self.push_drive(&mut inputs, ts, Drive::All);
+            self.apply_map(map, &inputs, &mut sol)?;
+            return Ok(sol);
+        }
+
+        let mut n_extra = 0;
+        if let Some(r) = relax {
+            for g in &self.mag.groups {
+                if g.elements.iter().any(|&e| r[e]) {
+                    n_extra += g.elements.iter().filter(|&&e| !r[e]).count();
+                }
+            }
+        }
+        let k = match systems.iter().position(|(n, _)| *n == n_extra) {
+            Some(k) => k,
+            None => {
+                let sys = MnaSystem::new(self.n_nodes, self.nb_c + n_extra);
+                systems.push((n_extra, sys));
+                systems.len() - 1
+            }
+        };
+        let sys = &mut systems[k].1;
+        self.stamp_consistent(sys, ts, x, on, relax, Drive::All);
+        if !known {
+            let factors = match self.factor(&mut sys.a) {
+                // Laws that are not known yet: find them and solve again.
+                Err(Error::SingularMatrix) if !self.dc && self.laws.get().is_none() => {
+                    let laws = self.find_laws();
+                    if laws.elements.is_empty() {
+                        return Err(Error::SingularMatrix);
+                    }
+                    let _ = self.laws.set(laws);
+                    // Factors without the rows of the laws.
+                    *lu = FactorCache::default();
+                    drop(cache);
+                    return self.consistent(t, x, on, relax);
+                }
+                other => other?,
+            };
+            lu.insert(
+                (on.to_vec(), relax.map(<[bool]>::to_vec), segments),
+                factors,
+            );
+        }
+        let entry = lu.current().expect("factorised");
+        let (mut work, mut y) = (Vec::new(), Vec::new());
+        entry.lu.solve_into(&sys.b, &mut work, &mut y)?;
+        self.count_solve();
+        entry.uses += 1;
+        self.read_consistent(&y, ts, Drive::All, &mut sol);
+        if linear && self.wants_map(x.len(), entry.uses) {
+            let mut unit = vec![0.0; x.len()];
+            let mut column = Sol::new(self.n_nodes, self.c.elements.len());
+            let map = LinearMap::build(sol.values.len(), self.map_inputs(x.len()), |k, out| {
+                let drive = self.drive_of_input(k, x.len());
+                if let Some(v) = unit.get_mut(k) {
+                    *v = 1.0;
+                }
+                self.stamp_consistent(sys, ts, &unit, on, relax, drive);
+                if let Some(v) = unit.get_mut(k) {
+                    *v = 0.0;
+                }
+                entry.lu.solve_into(&sys.b, &mut work, &mut y)?;
+                self.count_solve();
+                self.read_consistent(&y, ts, drive, &mut column);
+                out.copy_from_slice(&column.values);
+                Ok(())
+            })?;
+            lu.set_map(map);
+        }
+        Ok(sol)
+    }
+
+    /// Solution `sol` of a system from its map; counts as a linear solve.
+    fn apply_map(&self, map: &LinearMap, inputs: &[f64], sol: &mut Sol) -> Result<()> {
+        map.apply(inputs, &mut sol.values);
+        #[cfg(test)]
+        super::lu::roundoff::apply(&mut sol.values);
+        self.count_solve();
+        if sol.values.iter().all(|v| v.is_finite()) {
+            Ok(())
+        } else {
+            Err(Error::NonFinite("MNA solution".into()))
+        }
+    }
+
+    /// The solution of the consistent system from its unknowns `y`.
+    fn read_consistent(&self, y: &[f64], ts: f64, drive: Drive, sol: &mut Sol) {
+        sol.values[..self.n_nodes].copy_from_slice(&y[..self.n_nodes]);
+        for (j, e) in self.c.elements.iter().enumerate() {
+            sol.values[self.n_nodes + j] = match (&e.kind, self.map_c[j]) {
+                (ElementKind::Resistor { r }, _) => self.ev(sol, j) / r,
+                (ElementKind::CurrentSource(_), _) => self.drive(j, ts, drive),
+                (ElementKind::Vccs { gm, control }, _) => {
+                    gm * (sol.volt(control[0]) - sol.volt(control[1]))
+                }
+                (_, Some(br)) => y[self.n_nodes + br],
+                _ => 0.0,
+            };
+        }
+    }
+
+    /// Largest violation of the `laws` by the states `x` with the sources at `ts` (s), relative to the
+    /// magnitude of the terms (dimensionless).
+    fn law_residual(&self, laws: &Laws, ts: f64, x: &[f64]) -> f64 {
+        let state = |j: usize| self.state_of[j].map_or(0.0, |k| x[k]);
+        let relative = |terms: &mut dyn Iterator<Item = f64>| {
+            let (rho, scale) = terms.fold((0.0, 0.0), |(r, m): (f64, f64), v| (r + v, m + v.abs()));
+            if scale > 0.0 {
+                rho.abs() / scale
+            } else {
+                0.0
+            }
+        };
+        let mut residual: f64 = 0.0;
+        for l in &laws.loops {
+            let caps = l.caps.iter().map(|&(j, y)| y * state(j));
+            let sources = l.sources.iter().map(|&(j, y)| y * self.source(j, ts).0);
+            residual = residual.max(relative(&mut caps.chain(sources)));
+        }
+        for l in &laws.cuts {
+            let coils = l.terms.iter().map(|&(j, s)| s * state(j));
+            let sources = l.sources.iter().map(|&(j, s)| s * self.source(j, ts).0);
+            residual = residual.max(relative(&mut coils.chain(sources)));
+        }
+        residual
+    }
+
+    /// Assembles the system of [`Self::consistent`] with the sources and drops of `drive` at `ts` (s).
+    fn stamp_consistent(
+        &self,
+        sys: &mut MnaSystem,
+        ts: f64,
+        x: &[f64],
+        on: &[bool],
+        relax: Option<&[bool]>,
+        drive: Drive,
+    ) {
         let is_relaxed = |j: usize| relax.is_some_and(|r| r[j]);
         // Extra unknown di_l/dt per non-stiff winding of a transformer with a stiff winding.
         let mut extra: Vec<Option<usize>> = vec![None; self.c.elements.len()];
@@ -1266,19 +1703,9 @@ impl Engine<'_> {
                 }
             }
         }
-        let mut cache = self.consistent_cache.borrow_mut();
-        let ConsistentCache { systems, lu } = &mut *cache;
-        let k = match systems.iter().position(|(n, _)| *n == n_extra) {
-            Some(k) => k,
-            None => {
-                let sys = MnaSystem::new(self.n_nodes, self.nb_c + n_extra);
-                systems.push((n_extra, sys));
-                systems.len() - 1
-            }
-        };
-        let sys = &mut systems[k].1;
         sys.a.clear_values();
         sys.b.iter_mut().for_each(|v| *v = 0.0);
+        let on_state = self.on_state.borrow();
         for (j, e) in self.c.elements.iter().enumerate() {
             if self.dc {
                 e.stamp_dc_switched(sys, self.map_c[j], ts, on[j]);
@@ -1286,9 +1713,19 @@ impl Engine<'_> {
                 // Free current, v_a − v_b − R·i − (coupling below) = 0.
                 let r = e.winding_r_i0().map_or(0.0, |(r, _)| r);
                 sys.resistive_branch(br, e.a, e.b, r);
+            } else if matches!(
+                e.kind,
+                ElementKind::VoltageSource(_) | ElementKind::CurrentSource(_)
+            ) {
+                sys.source(self.map_c[j], e.a, e.b, self.drive(j, ts, drive));
             } else {
                 let s = self.state_of[j].map_or(0.0, |k| x[k]);
-                e.stamp_consistent(sys, self.map_c[j], ts, s, on[j], self.on_state.borrow()[j]);
+                e.stamp_consistent(sys, self.map_c[j], ts, s, on[j], on_state[j]);
+                if let Some(br) = self.map_c[j].filter(|_| e.is_switched() && !drive.has_drops()) {
+                    // The right-hand side of a switched element is its forward drop.
+                    let k = sys.branch_row(br);
+                    sys.b[k] = 0.0;
+                }
             }
         }
         for g in &self.mag.groups {
@@ -1314,26 +1751,13 @@ impl Engine<'_> {
             }
         }
         self.mag.stamp_refs(sys);
+        let Some(laws) = self.laws.get().filter(|_| !self.dc) else {
+            return;
+        };
         // Capacitor loops: the derivative of the loop law replaces the row of one capacitor.
-        let mut residual: f64 = 0.0;
-        let laws = self.laws.get().filter(|_| !self.dc);
-        for l in laws.iter().flat_map(|l| &l.loops) {
-            let (mut rho, mut scale, mut dv) = (0.0, 0.0, 0.0);
-            for &(j, y) in &l.caps {
-                let term = y * self.state_of[j].map_or(0.0, |k| x[k]);
-                rho += term;
-                scale += term.abs();
-            }
-            for &(j, y) in &l.sources {
-                if let ElementKind::VoltageSource(w) = &self.c.elements[j].kind {
-                    rho += y * w.value(ts);
-                    scale += (y * w.value(ts)).abs();
-                    dv += y * w.derivative(ts);
-                }
-            }
-            if scale > 0.0 {
-                residual = residual.max(rho.abs() / scale);
-            }
+        for l in &laws.loops {
+            let sources = l.sources.iter();
+            let dv: f64 = sources.map(|&(j, y)| y * self.source(j, ts).1).sum();
             let e = &self.c.elements[l.pivot];
             let br = self.map_c[l.pivot].expect("capacitor branch");
             let currents = l.caps.iter().map(|&(j, y)| {
@@ -1343,92 +1767,28 @@ impl Engine<'_> {
             sys.replace_voltage_row(br, e.a, e.b, currents, -dv);
         }
         // Inductor cut sets: the derivative of the cut law replaces the held current of one element.
-        if let Some(laws) = laws {
-            for l in &laws.cuts {
-                let states = l
-                    .terms
-                    .iter()
-                    .map(|&(j, s)| s * self.state_of[j].map_or(0.0, |k| x[k]));
-                let sources = l.sources.iter().map(|&(j, s)| s * self.source(j, ts).0);
-                let (rho, scale) = states
-                    .chain(sources)
-                    .fold((0.0, 0.0), |(r, m): (f64, f64), v| (r + v, m + v.abs()));
-                if scale > 0.0 {
-                    residual = residual.max(rho.abs() / scale);
+        for (q, pivot) in dependent_currents(&laws.cuts, |j| !is_relaxed(j)) {
+            let l = &laws.cuts[q];
+            let (mut volts, mut amps) = (Vec::new(), Vec::new());
+            for &(j, s) in l.terms.iter().filter(|t| !is_relaxed(t.0)) {
+                if let Some(d) = extra[j] {
+                    amps.push((d, s));
+                } else {
+                    self.add_didt(j, s, x, &mut volts, &mut amps);
                 }
             }
-            for (q, pivot) in dependent_currents(&laws.cuts, |j| !is_relaxed(j)) {
-                let l = &laws.cuts[q];
-                let (mut volts, mut amps) = (Vec::new(), Vec::new());
-                for &(j, s) in l.terms.iter().filter(|t| !is_relaxed(t.0)) {
-                    if let Some(d) = extra[j] {
-                        amps.push((d, s));
-                    } else {
-                        self.add_didt(j, s, x, &mut volts, &mut amps);
-                    }
-                }
-                let mut rhs = 0.0;
-                for &(j, s) in &l.sources {
-                    rhs -= s * self.source(j, ts).1;
-                }
-                // In the size of the other rows: volts instead of A/s.
-                let largest = volts.iter().map(|v| v.2.abs()).fold(0.0, f64::max);
-                let k = if largest > 0.0 { 1.0 / largest } else { 1.0 };
-                volts.iter_mut().for_each(|v| v.2 *= k);
-                amps.iter_mut().for_each(|a| a.1 *= k);
-                let br = self.map_c[pivot].expect("inductive branch");
-                sys.replace_current_row(br, &volts, &amps, k * rhs);
+            let mut rhs = 0.0;
+            for &(j, s) in &l.sources {
+                rhs -= s * self.source(j, ts).1;
             }
+            // In the size of the other rows: volts instead of A/s.
+            let largest = volts.iter().map(|v| v.2.abs()).fold(0.0, f64::max);
+            let k = if largest > 0.0 { 1.0 / largest } else { 1.0 };
+            volts.iter_mut().for_each(|v| v.2 *= k);
+            amps.iter_mut().for_each(|a| a.1 *= k);
+            let br = self.map_c[pivot].expect("inductive branch");
+            sys.replace_current_row(br, &volts, &amps, k * rhs);
         }
-        self.loop_residual.set(residual);
-        // The laws contain the incremental values of non-linear elements.
-        let segments: Vec<usize> = match (laws, &self.fixed_segments) {
-            (None, _) => Vec::new(),
-            (_, Some(s)) => s.clone(),
-            _ => self
-                .curves
-                .iter()
-                .map(|c| c.curve.segment_at(x[c.state]))
-                .collect(),
-        };
-        if !lu.lookup(|(o, r, s)| o.as_slice() == on && r.as_deref() == relax && *s == segments) {
-            let factors = match self.factor(&mut sys.a) {
-                // Laws that are not known yet: find them and solve again.
-                Err(Error::SingularMatrix) if !self.dc && self.laws.get().is_none() => {
-                    let laws = self.find_laws();
-                    if laws.elements.is_empty() {
-                        return Err(Error::SingularMatrix);
-                    }
-                    let _ = self.laws.set(laws);
-                    drop(cache);
-                    return self.consistent(t, x, on, relax);
-                }
-                other => other?,
-            };
-            lu.insert(
-                (on.to_vec(), relax.map(<[bool]>::to_vec), segments),
-                factors,
-            );
-        }
-        let x_sol = lu.front().expect("factorised").solve(&sys.b)?;
-        self.count_solve();
-        let v = x_sol[..self.n_nodes].to_vec();
-        let mut sol = Sol {
-            v,
-            i: vec![0.0; self.c.elements.len()],
-        };
-        for (j, e) in self.c.elements.iter().enumerate() {
-            sol.i[j] = match (&e.kind, self.map_c[j]) {
-                (ElementKind::Resistor { r }, _) => self.ev(&sol, j) / r,
-                (ElementKind::CurrentSource(w), _) => w.value(ts),
-                (ElementKind::Vccs { gm, control }, _) => {
-                    gm * (sol.volt(control[0]) - sol.volt(control[1]))
-                }
-                (_, Some(br)) => x_sol[sys.branch_row(br)],
-                _ => 0.0,
-            };
-        }
-        Ok(sol)
     }
 
     /// Value and time derivative of the independent source `j` at `t` (s); 0 for other elements.
@@ -1534,20 +1894,17 @@ impl Engine<'_> {
             })
             .collect();
         let stiff = self.stiff_elements(on);
-        let mut sys = MnaSystem::new(self.n_nodes, self.nb);
+        let rule = StepRule {
+            on,
+            stiff: &stiff,
+            method: StepMethod::BackwardEuler,
+            drive: Drive::All,
+        };
+        let mut system = StepSystem::new(self);
         let mut after = |h: f64| -> Result<Vec<f64>> {
-            let (_, x1, _) = self.step(
-                &mut sys,
-                &mut StepLuCache::default(),
-                t,
-                h,
-                &hist,
-                on,
-                &stiff,
-                StepMethod::BackwardEuler,
-                true,
-            )?;
-            Ok(x1)
+            let mut end = StepEnd::new(self);
+            self.step(&mut system, &mut end, t, h, &hist, &rule)?;
+            Ok(end.x)
         };
         let h = JUMP_STEP_FRACTION * h_max;
         let (full, half) = (after(h)?, after(0.5 * h)?);
@@ -1676,12 +2033,13 @@ impl Engine<'_> {
         let (mut on_j, mut on_v) = (None, 0.0);
         // Round-off of the currents of the consistent solve (A): KCL sums them, each rounded
         // to ε relative, so the off-state current of a diode is known to ε·max|i| at best.
-        let i_res =
-            OFF_CURRENT_ROUNDOFF * f64::EPSILON * sol.i.iter().fold(0.0_f64, |m, i| m.max(i.abs()));
+        let i_res = OFF_CURRENT_ROUNDOFF
+            * f64::EPSILON
+            * sol.i().iter().fold(0.0_f64, |m, i| m.max(i.abs()));
         for &j in diodes {
             let v_f0 = self.forward_drop(j).unwrap_or(0.0);
-            if on[j] && sol.i[j] < off_i {
-                (off_j, off_i) = (Some(j), sol.i[j]);
+            if on[j] && sol.i()[j] < off_i {
+                (off_j, off_i) = (Some(j), sol.i()[j]);
             }
             let over = self.ev(sol, j) - v_f0;
             // The forward voltage of an off element is i·r_off: below r_off·i_res it is the
@@ -1721,7 +2079,7 @@ impl Engine<'_> {
             let sol = self.consistent(t, &x, on, Some(&stiff))?;
             for (j, s) in self.state_of.iter().enumerate() {
                 if let (true, Some(k)) = (stiff[j], s) {
-                    x[*k] = sol.i[j];
+                    x[*k] = sol.i()[j];
                 }
             }
             match self.violating(t, &sol, on, diodes) {
@@ -1737,11 +2095,25 @@ impl Engine<'_> {
     /// The inductors and transformer windings that are stiff off-state loops in the switch
     /// states `on` (true per element; module docs, "Stiff off-state loops").
     fn stiff_elements(&self, on: &[bool]) -> Vec<bool> {
+        if self.tau_stiff <= 0.0 {
+            return vec![false; self.c.elements.len()];
+        }
+        let mut known = self.stiff_cache.borrow_mut();
+        if let Some((_, stiff)) = known.iter().find(|(o, _)| o.as_slice() == on) {
+            return stiff.clone();
+        }
+        let stiff = self.find_stiff_elements(on);
+        if known.len() >= LU_CACHE_ENTRIES {
+            known.clear();
+        }
+        known.push((on.to_vec(), stiff.clone()));
+        stiff
+    }
+
+    /// [`Self::stiff_elements`] from the graph of the circuit.
+    fn find_stiff_elements(&self, on: &[bool]) -> Vec<bool> {
         let c = self.c;
         let mut stiff = vec![false; c.elements.len()];
-        if self.tau_stiff <= 0.0 {
-            return stiff;
-        }
         // Components of the conducting non-inductive elements.
         let mut comp: Vec<usize> = (0..=self.n_nodes).collect();
         for (j, e) in c.elements.iter().enumerate() {
@@ -1837,12 +2209,7 @@ impl Engine<'_> {
     /// Forward drop (V) of a sign-switched element: `v_f0` of a diode, `v_ce0` of an IGBT;
     /// `None` for other kinds.
     fn forward_drop(&self, j: usize) -> Option<f64> {
-        let v = match self.c.elements[j].kind {
-            ElementKind::Diode { v_f0, .. } => v_f0,
-            ElementKind::Igbt { v_ce0, .. } => v_ce0,
-            _ => return None,
-        };
-        Some(self.on_state.borrow()[j].map_or(v, |(_, v)| v))
+        self.drops[j].get()
     }
 
     /// Takes over new on-state parameters (element, r_on in Ω, v_f0 or v_ce0 in V). True if one changed:
@@ -1853,11 +2220,14 @@ impl Engine<'_> {
         for &(j, r_on, v) in new {
             if on_state[j] != Some((r_on, v)) {
                 on_state[j] = Some((r_on, v));
+                if self.drops[j].get().is_some() {
+                    self.drops[j].set(Some(v));
+                }
                 changed = true;
             }
         }
         if changed {
-            self.consistent_cache.borrow_mut().lu = LuCache::default();
+            self.consistent_cache.borrow_mut().lu = FactorCache::default();
         }
         changed
     }
@@ -1869,7 +2239,22 @@ impl Engine<'_> {
         control
             .as_ref()
             .and_then(|c| c.is_on(t, j))
-            .unwrap_or_else(|| gate.is_on(t + 1e-7 * gate.period()))
+            .unwrap_or_else(|| self.fixed_gate_on(t + 1e-7 * gate.period(), j, gate))
+    }
+
+    /// [`Pwm::is_on`] of the gate signal `gate` of element `j`, which is evaluated once between two
+    /// edges.
+    fn fixed_gate_on(&self, t: f64, j: usize, gate: &Pwm) -> bool {
+        let (from, to, state) = self.gate_states[j].get();
+        if from <= t && t < to {
+            return state;
+        }
+        let state = gate.is_on(t);
+        // Without the instants near the edges, whose times are rounded.
+        let near = 1e-8 * gate.period();
+        let edge = gate.next_edge(t - near);
+        self.gate_states[j].set((t, edge - near, state));
+        state
     }
 
     /// False for an IGBT whose gate is low on the step starting at `t` (s).
@@ -1889,7 +2274,7 @@ impl Engine<'_> {
             return None;
         }
         Some(if on {
-            sol.i[j] + self.abs_tol
+            sol.i()[j] + self.abs_tol
         } else {
             v_f0 + self.abs_tol - self.ev(sol, j)
         })
@@ -2008,19 +2393,24 @@ impl Engine<'_> {
 
     fn next_gate_edge(&self, t: f64) -> f64 {
         let control = self.control.borrow();
-        let controlled = |j: usize| control.as_ref().is_some_and(|c| c.controls(j));
-        self.c
-            .elements
-            .iter()
-            .enumerate()
-            .filter(|&(j, _)| !controlled(j))
-            .filter_map(|(_, e)| e.gate().map(|g| g.next_edge(t)))
-            .fold(f64::INFINITY, f64::min)
-            .min(
-                control
-                    .as_ref()
-                    .map_or(f64::INFINITY, |c| c.next_gate_edge(t)),
-            )
+        // The edge found before stays the next one until `t` comes within the resolution of
+        // `Pwm::next_edge` of it.
+        if t + 1e-9 * self.longest_gate >= self.next_edge.get() {
+            let controlled = |j: usize| control.as_ref().is_some_and(|c| c.controls(j));
+            let edge = self
+                .c
+                .elements
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| !controlled(j))
+                .filter_map(|(_, e)| e.gate().map(|g| g.next_edge(t)))
+                .fold(f64::INFINITY, f64::min);
+            self.next_edge.set(edge);
+        }
+        let controlled = control
+            .as_ref()
+            .map_or(f64::INFINITY, |c| c.next_gate_edge(t));
+        self.next_edge.get().min(controlled)
     }
 
     /// Next sampling instant of the control loop (s); +∞ without one.
@@ -2043,7 +2433,7 @@ impl Engine<'_> {
         match (self.control.borrow_mut().as_mut(), controller) {
             (Some(state), Some(ctl)) => state.process(t, first, &mut **ctl, &|i| match i {
                 Input::Voltage(a, b) => sol.volt(a) - sol.volt(b),
-                Input::Current(j) => sol.i[j],
+                Input::Current(j) => sol.i()[j],
             }),
             _ => Ok(false),
         }
@@ -2053,8 +2443,8 @@ impl Engine<'_> {
     /// an inductor, L⁻¹·y of a transformer winding (y = v − R·i of all its windings).
     fn derivative(&self, sol: &Sol, j: usize) -> f64 {
         match &self.c.elements[j].kind {
-            k if k.is_capacitor() => sol.i[j] / self.reactance(j, self.ev(sol, j)),
-            k if k.is_inductor() => self.ev(sol, j) / self.reactance(j, sol.i[j]),
+            k if k.is_capacitor() => sol.i()[j] / self.reactance(j, self.ev(sol, j)),
+            k if k.is_inductor() => self.ev(sol, j) / self.reactance(j, sol.i()[j]),
             _ => self.mag.didt(j, |e| self.y_of(sol, e)).unwrap_or(0.0),
         }
     }
@@ -2066,86 +2456,16 @@ impl Engine<'_> {
         match &e.kind {
             k if k.is_inductor() => self.ev(sol, j),
             _ => match e.winding_r_i0() {
-                Some((r, _)) => self.ev(sol, j) - r * sol.i[j],
-                None => sol.i[j],
+                Some((r, _)) => self.ev(sol, j) - r * sol.i()[j],
+                None => sol.i()[j],
             },
         }
     }
 }
 
-/// Most LU factorisations kept per cache of [`Circuit::switching_transient`] (count; one cache
-/// for the step system, one for the consistent solutions; module docs, "Factor reuse"). After
-/// each event of a converter the steps climb the step ladder again in each switch state, so
-/// a few dozen (step, state) pairs recur every switching period.
-pub const LU_CACHE_ENTRIES: usize = 64;
-
-/// Most stored factor entries per cache (count, summed over its factorisations, L and U):
-/// about 32 MiB of values and indices per cache, about 64 MiB for both caches of a run (kept
-/// moderate for mobile devices). Large circuits keep fewer than [`LU_CACHE_ENTRIES`]
-/// factorisations (at least one).
-pub const LU_CACHE_MAX_NNZ: usize = 1 << 21;
-
-/// The most recently used LU factors of a system (at most [`LU_CACHE_ENTRIES`] and
-/// [`LU_CACHE_MAX_NNZ`] stored entries), most recent first, under a key that determines the
-/// matrix. Step system: step length (bits), the rule of the non-stiff rows (trapezoidal, or
-/// backward Euler for an SDIRK stage) and the switch states (the stiff off-state loops, backward
-/// Euler, are a function of the switch states). Consistent system: switch states and relaxed
-/// elements.
-struct LuCache<K> {
-    entries: Vec<(K, Lu)>,
-    /// Stored factor entries of `entries` (count).
-    nnz: usize,
-}
-
-impl<K> Default for LuCache<K> {
-    fn default() -> Self {
-        Self {
-            entries: Vec::new(),
-            nnz: 0,
-        }
-    }
-}
-
-impl<K> LuCache<K> {
-    /// Moves the factors whose key satisfies `is_key` to the front; false if none is cached.
-    fn lookup(&mut self, is_key: impl Fn(&K) -> bool) -> bool {
-        match self.entries.iter().position(|(k, _)| is_key(k)) {
-            Some(k) => {
-                self.entries[..=k].rotate_right(1);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Stores the factors of `key` in front, dropping the least recently used entries beyond
-    /// [`LU_CACHE_ENTRIES`] and [`LU_CACHE_MAX_NNZ`].
-    fn insert(&mut self, key: K, lu: Lu) {
-        let add = lu.nnz();
-        while self.entries.len() >= LU_CACHE_ENTRIES
-            || (!self.entries.is_empty() && self.nnz + add > LU_CACHE_MAX_NNZ)
-        {
-            if let Some((_, old)) = self.entries.pop() {
-                self.nnz -= old.nnz();
-            }
-        }
-        self.nnz += add;
-        self.entries.insert(0, (key, lu));
-    }
-
-    /// The factors moved to the front by the last [`Self::lookup`] or [`Self::insert`].
-    fn front(&self) -> Option<&Lu> {
-        self.entries.first().map(|(_, lu)| lu)
-    }
-}
-
-/// Result of a step with its error estimate ([`Engine::sdirk_step`]): solution at the step end, states x, y = k·dx/dt and the
-/// error estimate per state (V or A).
-type StepEnd = (Sol, Vec<f64>, Vec<f64>, Vec<f64>);
-
-/// Step-system factors: key (step length bits, rule of the non-stiff rows, switch states, segments
-/// of the non-linear elements).
-type StepLuCache = LuCache<(u64, StepMethod, Vec<bool>, Vec<usize>)>;
+/// Factors of the step systems: key (step length bits, rule of the non-stiff rows, switch states,
+/// segments of the non-linear elements).
+type StepFactors = FactorCache<(u64, StepMethod, Vec<bool>, Vec<usize>)>;
 
 /// Relative violation of a capacitor-loop law above which the start state counts as
 /// inconsistent and the charges are redistributed (dimensionless; rounding of a consistent
@@ -2172,7 +2492,7 @@ type ConsistentKey = (Vec<bool>, Option<Vec<bool>>, Vec<usize>);
 #[derive(Default)]
 struct ConsistentCache {
     systems: Vec<(usize, MnaSystem)>,
-    lu: LuCache<ConsistentKey>,
+    lu: FactorCache<ConsistentKey>,
 }
 
 /// Step k of the ladder h_max·2^(−k/2) in s (k ≥ 0). Even and odd k are computed from h_max
@@ -2303,7 +2623,7 @@ impl Circuit {
                 if self.elements[j].kind.is_capacitor() {
                     eng.ev(&sol, j)
                 } else {
-                    sol.i[j]
+                    sol.i()[j]
                 }
             })
             .collect();
@@ -2376,8 +2696,9 @@ impl Circuit {
         x0: Option<&[f64]>,
         observer: &mut dyn FnMut(Progress) -> Control,
     ) -> Result<SwitchingResult> {
-        self.run_switching(opts, x0, None, None, observer, MAX_RECORDED_VALUES)
-            .map(|r| r.0)
+        let run =
+            self.run_switching(opts, x0, RunSetup::default(), observer, MAX_RECORDED_VALUES)?;
+        Ok(run.waveforms)
     }
 
     /// [`Circuit::switching_transient_observed`] in closed loop: `controller` reads the inputs
@@ -2398,15 +2719,15 @@ impl Circuit {
         controller: &mut dyn Controller,
         observer: &mut dyn FnMut(Progress) -> Control,
     ) -> Result<ControlledResult> {
-        let (waveforms, trace) = self.run_switching(
-            opts,
-            x0,
-            Some((control, controller)),
-            None,
-            observer,
-            MAX_RECORDED_VALUES,
-        )?;
-        Ok(ControlledResult { waveforms, trace })
+        let setup = RunSetup {
+            control: Some((control, controller)),
+            ..RunSetup::default()
+        };
+        let run = self.run_switching(opts, x0, setup, observer, MAX_RECORDED_VALUES)?;
+        Ok(ControlledResult {
+            waveforms: run.waveforms,
+            trace: run.trace,
+        })
     }
 
     /// Most time points a run that keeps at most `max_values` waveform values may record.
@@ -2438,23 +2759,32 @@ impl Circuit {
         Ok(max_points)
     }
 
-    /// The step loop of all runs, which keeps at most `max_values` waveform values; the trace is
-    /// empty without a controller. `on_state` changes the on-state parameters during the run.
+    /// The step loop of all runs, which keeps at most `max_values` waveform values.
     pub(super) fn run_switching(
         &self,
         opts: &SwitchingOptions,
         x0: Option<&[f64]>,
-        control: Option<(&ControlLoop, &mut dyn Controller)>,
-        mut on_state: Option<OnStateUpdate<'_>>,
+        setup: RunSetup<'_, '_>,
         observer: &mut dyn FnMut(Progress) -> Control,
         max_values: usize,
-    ) -> Result<(SwitchingResult, ControlTrace)> {
+    ) -> Result<Run> {
+        let RunSetup {
+            control,
+            mut on_state,
+            mut cache,
+            after,
+        } = setup;
         self.validate()?;
         opts.validate()?;
         let ne = self.elements.len();
         let max_points = self.recording_limit(opts, control.as_ref().map(|c| c.0), max_values)?;
         let (mut eng, state_elements) = Engine::new(self, opts.abs_tol, false);
         eng.tau_stiff = STIFF_TIME_CONSTANT_FRACTION * opts.h_max;
+        let mut known_steps = None;
+        if let Some(cache) = cache.as_deref_mut() {
+            eng.use_cache(cache);
+            known_steps = cache.step.take();
+        }
         let mut controller = None;
         if let Some((spec, ctl)) = control {
             eng.control = RefCell::new(Some(LoopState::new(spec, self, opts.t_start)?));
@@ -2490,7 +2820,8 @@ impl Circuit {
         // The last source jump of a capacitor loop that was taken (s): not a breakpoint again.
         let mut last_jump = f64::NEG_INFINITY;
         let jump0 = eng.next_loop_source_jump(t - snap(t));
-        if jump0 <= t + snap(t) {
+        let start_jump = jump0 <= t + snap(t);
+        if start_jump {
             // A jump at the start: the run starts from the right limit of the sources.
             let shift = Engine::jump_side(t, opts.h_max).max(2.0 * (jump0 - t).abs());
             eng.source_shift.set(shift);
@@ -2548,50 +2879,49 @@ impl Circuit {
                 return;
             }
             res.times.push(t);
-            for (w, v) in res.node_voltages.iter_mut().zip(&sol.v) {
+            for (w, v) in res.node_voltages.iter_mut().zip(sol.v()) {
                 w.push(*v);
             }
-            for (j, (w, i)) in res.element_currents.iter_mut().zip(&sol.i).enumerate() {
+            for (j, (w, i)) in res.element_currents.iter_mut().zip(sol.i()).enumerate() {
                 w.push(*i);
                 if self.elements[j].is_switched() {
                     res.on_states[j].push(on[j]);
                 }
             }
         };
-        record(&mut res, t, &sol, &on);
+        // The changes from the end of the run that this one continues, as at a period start within a run.
+        let mut changed = true;
+        if let Some(end) = after {
+            record(&mut res, t, &end.sol, &end.on);
+            push_events(&mut res, &eng, t, &end.sol, &end.on, &sol, &on, opts);
+            changed = on != end.on || start_jump || start_redistributed;
+        }
+        if changed {
+            record(&mut res, t, &sol, &on);
+        }
 
-        // Integration history and LTE data of the current segment (since the last event); a
-        // segment point is (length of the step to it in s, state), see `dd3`.
+        // Integration history and LTE data of the current segment (since the last event).
         let mut hist: Vec<History> = Vec::new();
-        let mut seg: Vec<Vec<(f64, f64)>> = Vec::new();
-        let mut d0: Vec<f64> = Vec::new();
+        let mut seg = SegmentPoints::default();
         // What the step integrates: the flux or charge of a non-linear element, else the state.
         let integrated = |k: usize, x: f64| eng.curve_of_state(k).map_or(x, |c| c.value(x));
-        let restart = |sol: &Sol,
-                       x: &[f64],
-                       hist: &mut Vec<History>,
-                       seg: &mut Vec<Vec<(f64, f64)>>,
-                       d0: &mut Vec<f64>| {
-            *hist = state_elements
-                .iter()
-                .enumerate()
-                .map(|(k, &j)| History {
-                    x: x[k],
-                    x_prev: x[k],
-                    y: eng.y_of(sol, j),
-                })
-                .collect();
-            *seg = (0..ns).map(|k| vec![(0.0, integrated(k, x[k]))]).collect();
-            *d0 = state_elements
-                .iter()
-                .enumerate()
-                .map(|(k, &j)| match eng.curve_of_state(k) {
-                    Some(_) => eng.y_of(sol, j),
-                    None => eng.derivative(sol, j),
-                })
-                .collect();
+        let restart = |sol: &Sol, x: &[f64], hist: &mut Vec<History>, seg: &mut SegmentPoints| {
+            hist.clear();
+            hist.extend(state_elements.iter().zip(x).map(|(&j, &x)| History {
+                x,
+                x_prev: x,
+                y: eng.y_of(sol, j),
+            }));
+            let d0 = |(k, &j): (usize, &usize)| match eng.curve_of_state(k) {
+                Some(_) => eng.y_of(sol, j),
+                None => eng.derivative(sol, j),
+            };
+            seg.start(
+                x.iter().enumerate().map(|(k, &x)| integrated(k, x)),
+                state_elements.iter().enumerate().map(d0),
+            );
         };
-        restart(&sol, &x, &mut hist, &mut seg, &mut d0);
+        restart(&sol, &x, &mut hist, &mut seg);
         let mut scale: Vec<f64> = x.iter().map(|v| v.abs()).collect();
         // Transformer windings: (group, |n_k|) per state, for the error scale of coupled
         // currents (module docs, "Step control").
@@ -2605,7 +2935,12 @@ impl Circuit {
 
         // Factors of the recent step lengths and switch states, also the step-doubling half
         // steps (module docs, "Factor reuse").
-        let mut lu_cache = StepLuCache::default();
+        let mut system = known_steps.unwrap_or_else(|| StepSystem::new(&eng));
+        // The step under way, its two half steps, and its error estimate per state (V or A); the
+        // memory is used again for every step.
+        let mut new = StepEnd::new(&eng);
+        let (mut mid, mut half) = (new.clone(), new.clone());
+        let mut lte: Vec<f64> = Vec::new();
         // Step length in use (s), on the ladder h_max·2^(−k/2); steps cut at a breakpoint are
         // shorter.
         let mut h = opts.h_max;
@@ -2621,7 +2956,6 @@ impl Circuit {
         let mut zero_flips = 0;
         // Diodes/IGBTs flipped at the step start since the last accepted step.
         let mut flipped_at_t: Vec<usize> = Vec::new();
-        let mut sys = MnaSystem::new(eng.n_nodes, eng.nb);
         // Stiff off-state loops of the switch states `stiff_on` (recomputed when they change).
         let (mut stiff_on, mut stiff) = (on.clone(), eng.stiff_elements(&on));
         // Accepted SDIRK4 steps of length h_max still to take before the trapezoidal rule is
@@ -2673,7 +3007,7 @@ impl Circuit {
             if let Some((te, _)) = pending {
                 bp = bp.min(te);
             }
-            let first = seg.first().is_none_or(|s| s.len() == 1);
+            let first = seg.n == 1;
             let h_step = h.min(opts.h_max);
             // A step has the length h exactly; its end time is counted on the local clock τ
             // since the last breakpoint, t = t_seg0 + τ (module docs, "Factor reuse"). Only a
@@ -2710,72 +3044,56 @@ impl Circuit {
             // SDIRK4 where the error control sets it; the trapezoidal rule throughout in a
             // switched circuit.
             let use_sdirk = smooth && ns > 0 && (h_step < opts.h_max || tr_retry > 0);
+            let rule = StepRule {
+                on: &on,
+                stiff: &stiff,
+                method: StepMethod::Trapezoidal,
+                drive: Drive::All,
+            };
             let attempt = if use_sdirk {
                 res.steps_sdirk += 1;
-                let (new, x1, y1, err) =
-                    eng.sdirk_step(&mut sys, &mut lu_cache, t, t1, ht, &hist, &on, &stiff)?;
-                // The estimate is the error of the embedded third-order solution: ∝ h⁴.
-                Ok(((new, x1, y1, err), 3.0))
+                eng.sdirk_step(
+                    &mut system,
+                    &mut new,
+                    &mut half,
+                    &mut lte,
+                    t,
+                    t1,
+                    ht,
+                    &hist,
+                    &rule,
+                )
             } else {
-                let mut trapezoidal = || -> Result<(StepEnd, f64)> {
-                    let (new, x1, y1) = eng.step(
-                        &mut sys,
-                        &mut lu_cache,
-                        t1,
-                        ht,
-                        &hist,
-                        &on,
-                        &stiff,
-                        StepMethod::Trapezoidal,
-                        true,
-                    )?;
-                    // First step after an event: no x‴ estimate from the segment yet; estimate the
-                    // LTE by step doubling (two half steps, Richardson: LTE ≈ 4/3·|x_h/2 − x_h| for
-                    // a second-order method).
-                    let x_half = if first && ns > 0 {
-                        // Both half steps use the same length hh (one factorisation for the pair).
+                let mut trapezoidal = || -> Result<()> {
+                    eng.step(&mut system, &mut new, t1, ht, &hist, &rule)?;
+                    lte.clear();
+                    if first && ns > 0 {
+                        // First step after an event: no x‴ estimate from the segment yet; estimate
+                        // the LTE by step doubling (two half steps, Richardson: LTE ≈
+                        // 4/3·|x_h/2 − x_h| for a second-order method). Both half steps use the
+                        // same length hh (one factorisation for the pair).
                         let hh = 0.5 * ht;
-                        let tm = t + hh;
-                        let tr = StepMethod::Trapezoidal;
-                        let (_, xm, ym) = eng.step(
-                            &mut sys,
-                            &mut lu_cache,
-                            tm,
-                            hh,
-                            &hist,
-                            &on,
-                            &stiff,
-                            tr,
-                            true,
-                        )?;
-                        let hm: Vec<History> = xm
-                            .iter()
-                            .zip(&ym)
-                            .zip(&hist)
+                        eng.step(&mut system, &mut mid, t + hh, hh, &hist, &rule)?;
+                        let from = mid.x.iter().zip(&mid.y).zip(&hist);
+                        let hm: Vec<History> = from
                             .map(|((&x, &y), h0)| History { x, x_prev: h0.x, y })
                             .collect();
-                        Some(
-                            eng.step(&mut sys, &mut lu_cache, t1, hh, &hm, &on, &stiff, tr, true)?
-                                .1,
-                        )
-                    } else {
-                        None
-                    };
-                    let lte = (0..ns)
-                        .map(|k| match &x_half {
-                            Some(xh) => (xh[k] - x1[k]).abs() * 4.0 / 3.0,
-                            None => {
-                                let p = (ht, integrated(k, x1[k]));
-                                let lte = ht.powi(3) / 12.0 * (6.0 * dd3(&seg[k], p, d0[k])).abs();
-                                lte / eng.curve_of_state(k).map_or(1.0, |c| c.incremental(x1[k]))
-                            }
-                        })
-                        .collect();
-                    Ok(((new, x1, y1, lte), 2.0))
+                        eng.step(&mut system, &mut half, t1, hh, &hm, &rule)?;
+                        let ends = half.x.iter().zip(&new.x);
+                        lte.extend(ends.map(|(xh, x1)| (xh - x1).abs() * 4.0 / 3.0));
+                    } else if ns > 0 {
+                        // LTE = h³/12·|x‴|, x‴ ≈ 6·f[t₀,…,t₃].
+                        let (w, h3) = (seg.weights(ht), ht.powi(3) / 12.0);
+                        lte.extend(new.x.iter().enumerate().map(|(k, &x1)| {
+                            let lte = h3 * (6.0 * seg.dd3(k, integrated(k, x1), &w)).abs();
+                            lte / eng.curve_of_state(k).map_or(1.0, |c| c.incremental(x1))
+                        }));
+                    }
+                    Ok(())
                 };
                 trapezoidal()
             };
-            let ((new, x1, y1, lte), p) = match attempt {
+            match attempt {
                 // The segments of the non-linear elements at the step end were not found: they
                 // are for a short enough step, whose end lies next to its start.
                 Err(Error::NoConvergence { .. }) if !eng.curves.is_empty() => {
@@ -2787,7 +3105,8 @@ impl Circuit {
                     continue;
                 }
                 other => other?,
-            };
+            }
+            let x1 = &new.x;
 
             // Error ratio against the limit abs_tol + rel_tol·max|x|; a winding current is
             // scaled with the largest current of its transformer, referred to its turns.
@@ -2817,10 +3136,16 @@ impl Circuit {
                     r = r.max((bend / limit).powf(1.5));
                 }
             }
-            let fac = if r > 0.0 {
-                (0.9 * r.powf(-1.0 / (p + 1.0))).clamp(0.2, 2.0)
-            } else {
-                2.0
+            // The estimate of the trapezoidal rule is ∝ h³, that of SDIRK4 the error of the embedded
+            // third-order solution, ∝ h⁴.
+            let order = if use_sdirk { 4.0 } else { 3.0 };
+            let fac = || {
+                // Below this ratio the factor has its limit 2 with either order.
+                if r > 0.04 {
+                    (0.9 * r.powf(-1.0 / order)).clamp(0.2, 2.0)
+                } else {
+                    2.0
+                }
             };
             if r > 1.0 {
                 res.steps_rejected += 1;
@@ -2829,7 +3154,7 @@ impl Circuit {
                     // SDIRK4 for the next steps, also at h_max.
                     tr_retry = TRAPEZOIDAL_RETRY_STEPS;
                 }
-                let h_new = ht * fac;
+                let h_new = ht * fac();
                 if h_new < opts.h_min {
                     return Err(Error::StepTooSmall { t, h: h_new });
                 }
@@ -2845,19 +3170,14 @@ impl Circuit {
             // (SDIRK stage) or with the alternation of the trapezoidal rule. The consistent
             // solution at the step end has it from the derivative of the loop law. The same holds for
             // the voltages of the inductors of a cut set.
-            let (new, y1) = match eng.laws.get() {
-                Some(laws) if !stiff.iter().any(|&s| s) => {
-                    let sol = eng.consistent(t1, &x1, &on, None)?;
-                    let mut y1 = y1;
-                    for &j in &laws.elements {
-                        if let Some(k) = eng.state_of[j] {
-                            y1[k] = eng.y_of(&sol, j);
-                        }
+            if let Some(laws) = eng.laws.get().filter(|_| !stiff.iter().any(|&s| s)) {
+                new.sol = eng.consistent(t1, &new.x, &on, None)?;
+                for &j in &laws.elements {
+                    if let Some(k) = eng.state_of[j] {
+                        new.y[k] = eng.y_of(&new.sol, j);
                     }
-                    (sol, y1)
                 }
-                _ => (new, y1),
-            };
+            }
 
             // Diode sign change inside the step: retake the step up to the crossing.
             let refinements = pending.map_or(0, |(_, n)| n);
@@ -2867,7 +3187,7 @@ impl Circuit {
             // A crossing within the resolution of the step start, changed at the end of this
             // step (not a late event).
             let mut resolved_in_step = false;
-            if let Some((frac, j)) = eng.crossing(t, &sol, &new, &on) {
+            if let Some((frac, j)) = eng.crossing(t, &sol, &new.sol, &on) {
                 // A crossing closer to the step start than 1e-9 of the step or than h_min (or
                 // than the resolution of t: t + frac·h rounds to t) is at the step start; a
                 // step to it would be shorter than h_min (refinement steps shrink, so a
@@ -2877,7 +3197,7 @@ impl Circuit {
                 // limit of the current (`Engine::current_resolution`).
                 let h_res = (1e-9 * ht)
                     .max(opts.h_min)
-                    .max(eng.current_resolution(t, &sol, &new, ht, &on, j));
+                    .max(eng.current_resolution(t, &sol, &new.sol, ht, &on, j));
                 let at_start = frac * ht <= h_res || t + frac * ht <= t;
                 // Length of the step that takes such a crossing (at least the resolution of t).
                 let dt_min = h_res.max(4.0 * f64::EPSILON * t.abs());
@@ -2912,7 +3232,7 @@ impl Circuit {
                     let before_on = on.clone();
                     // With the elements as close to their sign change (see `Engine::marginal`).
                     let mut group = vec![j];
-                    group.extend(eng.marginal(t, &new, &on, &[j]));
+                    group.extend(eng.marginal(t, &new.sol, &on, &[j]));
                     for &k in &group {
                         on[k] = !on[k];
                     }
@@ -2922,7 +3242,7 @@ impl Circuit {
                         x = x_new;
                         push_events(&mut res, &eng, t, &before, &before_on, &sol, &on, opts);
                         record(&mut res, t, &sol, &on);
-                        restart(&sol, &x, &mut hist, &mut seg, &mut d0);
+                        restart(&sol, &x, &mut hist, &mut seg);
                         continue;
                     }
                     // The consistent solution at `t` keeps the state (the indicator is still
@@ -2965,7 +3285,7 @@ impl Circuit {
             } else if at_pending {
                 // Reached the located instant without a sign change: the indicator is within
                 // the interpolation error of 0, change the state here.
-                let d = eng.diode_nearest_zero(t, &new, &on);
+                let d = eng.diode_nearest_zero(t, &new.sol, &on);
                 flips.extend(d);
             }
             if !flips.is_empty()
@@ -2980,7 +3300,7 @@ impl Circuit {
                 // same event: two blocking diodes in series share the voltage and cross zero
                 // together up to rounding. Turning on only the first one leaves the second
                 // at zero voltage, so the first carries no current and turns off again.
-                let extra = eng.marginal(t, &new, &on, &flips);
+                let extra = eng.marginal(t, &new.sol, &on, &flips);
                 flips.extend(extra);
             }
             min_step_event = false;
@@ -2991,23 +3311,21 @@ impl Circuit {
             if use_sdirk && h_step >= opts.h_max {
                 tr_retry = tr_retry.saturating_sub(1);
             }
-            for k in 0..ns {
-                let s = &mut seg[k];
-                s.push((ht, integrated(k, x1[k])));
-                if s.len() > 4 {
-                    s.remove(1);
-                }
-                scale[k] = scale[k].max(x1[k].abs());
+            seg.push(ht, new.x.iter().enumerate().map(|(k, &x)| integrated(k, x)));
+            for (k, (&x, &y)) in new.x.iter().zip(&new.y).enumerate() {
+                scale[k] = scale[k].max(x.abs());
                 hist[k] = History {
-                    x: x1[k],
+                    x,
                     x_prev: hist[k].x,
-                    y: y1[k],
+                    y,
                 };
             }
             // Hysteresis on the ladder: an accepted step never shrinks h (also a step cut at
             // a breakpoint keeps it); h grows to the largest ladder step within the proposed
             // ht·fac (by √2 for fac ≥ √2, i.e. r ≤ 0.258; by 2 for fac = 2).
-            h = h.max(ladder_floor(ht * fac, opts.h_max));
+            if h < opts.h_max {
+                h = h.max(ladder_floor(ht * fac(), opts.h_max));
+            }
             zero_flips = 0;
             flipped_at_t.clear();
             if t1 == bp {
@@ -3016,8 +3334,8 @@ impl Circuit {
                 tau = tau1;
             }
             t = t1;
-            x = x1;
-            sol = new;
+            std::mem::swap(&mut x, &mut new.x);
+            std::mem::swap(&mut sol, &mut new.sol);
             record(&mut res, t, &sol, &on);
             let progress = Progress {
                 t,
@@ -3061,7 +3379,7 @@ impl Circuit {
             if let Some(u) = on_state.as_mut().filter(|_| t == update_bp) {
                 new_on_state = eng.set_on_state(&(u.update)(&res)?);
                 if new_on_state {
-                    lu_cache = StepLuCache::default();
+                    system.lu = StepFactors::default();
                 }
             }
             if gate_event || period_start || source_jump || new_on_state || !flips.is_empty() {
@@ -3080,18 +3398,18 @@ impl Circuit {
                     x = x_new;
                     push_events(&mut res, &eng, t, &before, &before_on, &sol, &on, opts);
                     record(&mut res, t, &sol, &on);
-                    restart(&sol, &x, &mut hist, &mut seg, &mut d0);
+                    restart(&sol, &x, &mut hist, &mut seg);
                 } else if source_jump || new_on_state {
                     // Same switch states, new capacitor voltages or on-state voltages: the right
                     // limit is a second point at this time, and integration restarts from it.
                     x = x_new;
                     record(&mut res, t, &sol, &on);
-                    restart(&sol, &x, &mut hist, &mut seg, &mut d0);
+                    restart(&sol, &x, &mut hist, &mut seg);
                 } else if period_start {
                     // Same states: nothing to record, but restart from the settled solution
                     // (and the relaxed stiff-loop currents) like the start of a run.
                     x = x_new;
-                    restart(&sol, &x, &mut hist, &mut seg, &mut d0);
+                    restart(&sol, &x, &mut hist, &mut seg);
                 } else {
                     sol = before;
                 }
@@ -3108,34 +3426,35 @@ impl Circuit {
         res.factorizations = eng.factorizations.get();
         res.linear_solves = eng.solves.get();
         res.nnz_lu = eng.nnz_lu.get();
+        if let Some(cache) = cache {
+            eng.fill_cache(cache);
+            cache.step = Some(system);
+        }
         let trace = eng.control.into_inner().map(|c| c.trace);
-        Ok((res, trace.unwrap_or_default()))
+        Ok(Run {
+            waveforms: res,
+            trace: trace.unwrap_or_default(),
+            end: RunEnd { sol, on },
+        })
     }
 }
 
 impl Engine<'_> {
-    /// One step to `t1` (s) of length `ht` (s) from the histories `hist` with switch states
-    /// `on`: rule `method` (trapezoidal, or backward Euler for an SDIRK stage), backward Euler
-    /// for the elements marked in `stiff` (stiff off-state loops of `on`, module docs). Returns
-    /// the solution and the new states x and y = k·dx/dt. The LU factors are cached per (step,
-    /// rule, states); `stiff` is a function of `on`. Without `sources` the independent sources
-    /// and the forward drops are left out (the homogeneous step of the error filter in
-    /// [`Self::sdirk_step`]).
-    #[allow(clippy::too_many_arguments)]
+    /// One step to `t1` (s) of length `ht` (s) from the histories `hist` by `rule`: `end` gets the
+    /// solution and the new states x and y = k·dx/dt. The LU factors are cached in `system` per (step,
+    /// rule, switch states). With [`Drive::None`] it is the homogeneous step of the error filter in
+    /// [`Self::sdirk_step`].
     fn step(
         &self,
-        sys: &mut MnaSystem,
-        lu_cache: &mut StepLuCache,
+        system: &mut StepSystem,
+        end: &mut StepEnd,
         t1: f64,
         ht: f64,
         hist: &[History],
-        on: &[bool],
-        stiff: &[bool],
-        method: StepMethod,
-        sources: bool,
-    ) -> Result<(Sol, Vec<f64>, Vec<f64>)> {
+        rule: &StepRule,
+    ) -> Result<()> {
         if self.curves.is_empty() {
-            return self.step_on(sys, lu_cache, t1, ht, hist, on, stiff, method, sources, &[]);
+            return self.step_on(system, end, t1, ht, hist, rule, &[]);
         }
         // Segments of the characteristics that contain the end of the step (module docs,
         // "Non-linear inductors and capacitors").
@@ -3152,15 +3471,13 @@ impl Engine<'_> {
                 .map(|c| c.curve.segments())
                 .sum::<usize>();
         for round in 0..limit {
-            let end = self.step_on(
-                sys, lu_cache, t1, ht, hist, on, stiff, method, sources, &segments,
-            )?;
+            self.step_on(system, end, t1, ht, hist, rule, &segments)?;
             // The first characteristic that leaves its segment on the way from `at` to the end:
             // (fraction of the way, index, boundary, next segment).
             let mut leaves: Option<(f64, usize, f64, usize)> = None;
             for (q, (c, &s)) in self.curves.iter().zip(&segments).enumerate() {
                 let (lo, hi) = c.curve.range(s);
-                let x = end.1[c.state];
+                let x = end.x[c.state];
                 if !x.is_finite() {
                     return Err(Error::NonFinite("state of a non-linear element".into()));
                 }
@@ -3186,11 +3503,11 @@ impl Engine<'_> {
                 }
             }
             let Some((f, q, edge, next)) = leaves else {
-                return Ok(end);
+                return Ok(());
             };
             if round < SEGMENT_JUMPS {
                 for (s, c) in segments.iter_mut().zip(&self.curves) {
-                    *s = c.curve.segment_at(end.1[c.state]);
+                    *s = c.curve.segment_at(end.x[c.state]);
                 }
                 if round + 1 == SEGMENT_JUMPS {
                     (segments, at) = start();
@@ -3198,7 +3515,7 @@ impl Engine<'_> {
                 continue;
             }
             for (a, c) in at.iter_mut().zip(&self.curves) {
-                *a += f * (end.1[c.state] - *a);
+                *a += f * (end.x[c.state] - *a);
             }
             at[q] = edge;
             segments[q] = next;
@@ -3211,237 +3528,268 @@ impl Engine<'_> {
     #[allow(clippy::too_many_arguments)]
     fn step_on(
         &self,
-        sys: &mut MnaSystem,
-        lu_cache: &mut StepLuCache,
+        system: &mut StepSystem,
+        end: &mut StepEnd,
         t1: f64,
         ht: f64,
         hist: &[History],
-        on: &[bool],
-        stiff: &[bool],
-        method: StepMethod,
-        sources: bool,
+        rule: &StepRule,
         segments: &[usize],
-    ) -> Result<(Sol, Vec<f64>, Vec<f64>)> {
-        let method_of = |j: usize| {
-            if stiff[j] {
-                StepMethod::BackwardEuler
-            } else {
-                method
-            }
-        };
-        let (ne, ns) = (self.c.elements.len(), hist.len());
+    ) -> Result<()> {
+        let StepSystem {
+            sys,
+            lu,
+            inputs,
+            work,
+            x: xs,
+            ..
+        } = system;
         // Time at which the sources are evaluated (the side of a source jump at `t1`).
         let ts = t1 + self.source_shift.get();
+        let (on, method) = (rule.on, rule.method);
         let bits = ht.to_bits();
-        let is_key = |(b, m, o, s): &(u64, StepMethod, Vec<bool>, Vec<usize>)| {
+        let known = lu.lookup(|(b, m, o, s)| {
             *b == bits && *m == method && o.as_slice() == on && s.as_slice() == segments
-        };
-        if !lu_cache.lookup(is_key) {
-            sys.a.clear_values();
-            for (j, e) in self.c.elements.iter().enumerate() {
-                e.stamp_transient(sys, self.map[j], ht, method_of(j));
-                if let Some(br) = self.map[j].filter(|_| e.is_switched()) {
-                    e.stamp_switched(sys, br, on[j], self.on_state.borrow()[j]);
-                }
-            }
-            for (c, &s) in self.curves.iter().zip(segments) {
-                let j = c.element;
-                let a = alpha(method_of(j), c.curve.slope(s), ht);
-                self.c.elements[j].stamp_companion(sys, self.map[j], a);
-            }
-            self.mag.stamp_matrix_rows(sys, &self.map, ht, method_of);
-            let lu = self.factor(&mut sys.a)?;
-            self.nnz_lu.set(self.nnz_lu.get().max(lu.nnz()));
-            lu_cache.insert((bits, method, on.to_vec(), segments.to_vec()), lu);
+        });
+        if !known {
+            self.stamp_step_matrix(sys, ht, rule, segments);
+            let factors = self.factor(&mut sys.a)?;
+            self.nnz_lu.set(self.nnz_lu.get().max(factors.nnz()));
+            lu.insert((bits, method, on.to_vec(), segments.to_vec()), factors);
         }
-        sys.b.iter_mut().for_each(|v| *v = 0.0);
-        let none = History::default();
+        let entry = lu.current().expect("factorised");
+        // Values of the states in the inputs of a map: backward Euler has no history y.
+        let ns = hist.len();
+        let states = match method {
+            StepMethod::Trapezoidal => 2 * ns,
+            _ => ns,
+        };
+        if let Some(map) = &entry.map {
+            inputs.clear();
+            inputs.extend(hist.iter().map(|h| h.x));
+            if states > ns {
+                inputs.extend(hist.iter().map(|h| h.y));
+            }
+            self.push_drive(inputs, ts, rule.drive);
+            self.apply_map(map, inputs, &mut end.sol)?;
+        } else {
+            self.stamp_step_rhs(sys, ts, ht, hist, rule, segments);
+            entry.lu.solve_into(&sys.b, work, xs)?;
+            self.count_solve();
+            entry.uses += 1;
+            self.read_step(xs, ts, ht, hist, rule, segments, &mut end.sol);
+            if self.curves.is_empty() && self.wants_map(states, entry.uses) {
+                let mut unit = vec![History::default(); ns];
+                let mut column = Sol::new(self.n_nodes, self.c.elements.len());
+                let rows = column.values.len();
+                let map = LinearMap::build(rows, self.map_inputs(states), |k, out| {
+                    unit.fill(History::default());
+                    if k < ns {
+                        unit[k].x = 1.0;
+                    } else if k < states {
+                        unit[k - ns].y = 1.0;
+                    }
+                    let drive = self.drive_of_input(k, states);
+                    let rule = StepRule { drive, ..*rule };
+                    self.stamp_step_rhs(sys, ts, ht, &unit, &rule, segments);
+                    entry.lu.solve_into(&sys.b, work, xs)?;
+                    self.count_solve();
+                    self.read_step(xs, ts, ht, &unit, &rule, segments, &mut column);
+                    out.copy_from_slice(&column.values);
+                    Ok(())
+                })?;
+                lu.set_map(map);
+            }
+        }
+        for (k, e) in self.states.iter().enumerate() {
+            (end.x[k], end.y[k]) = e.x_y(&end.sol);
+        }
+        Ok(())
+    }
+
+    /// The matrix of a step of length `ht` (s).
+    fn stamp_step_matrix(&self, sys: &mut MnaSystem, ht: f64, rule: &StepRule, segments: &[usize]) {
+        let method_of = |j: usize| rule.method_of(j);
+        sys.a.clear_values();
+        let on_state = self.on_state.borrow();
         for (j, e) in self.c.elements.iter().enumerate() {
-            let hs = self.state_of[j].map_or(&none, |k| &hist[k]);
-            if !sources
-                && matches!(
-                    e.kind,
-                    ElementKind::VoltageSource(_) | ElementKind::CurrentSource(_)
-                )
-            {
-                continue;
-            }
-            e.stamp_rhs(sys, self.map[j], ts, ht, method_of(j), hs);
-            // Right-hand side of an on-diode or IGBT: v_f0 / v_ce0 (stamp_switched, matrix
-            // done above).
-            if let (Some(br), Some(v_f0)) = (self.map[j], self.forward_drop(j)) {
-                if on[j] && sources {
-                    let k = sys.branch_row(br);
-                    sys.b[k] += v_f0;
-                }
+            e.stamp_transient(sys, self.map[j], ht, method_of(j));
+            if let Some(br) = self.map[j].filter(|_| e.is_switched()) {
+                e.stamp_switched(sys, br, rule.on[j], on_state[j]);
             }
         }
-        // β of a non-linear element in its segment: that of a linear one whose history has the flux
-        // or charge of the step start on the line of the segment.
-        let beta_on = |c: &Curve, s: usize| {
-            let h = &hist[c.state];
-            let on_line = History {
-                x: c.curve.history_on(s, h.x),
-                ..*h
-            };
-            beta(method_of(c.element), c.curve.slope(s), ht, &on_line)
-        };
         for (c, &s) in self.curves.iter().zip(segments) {
             let j = c.element;
-            self.c.elements[j].stamp_companion_rhs(sys, self.map[j], beta_on(c, s));
+            let a = alpha(method_of(j), c.curve.slope(s), ht);
+            self.c.elements[j].stamp_companion(sys, self.map[j], a);
         }
-        self.mag
-            .stamp_rhs_rows(sys, &self.map, ht, method_of, |j| match self.state_of[j] {
-                Some(k) => &hist[k],
-                None => &none,
-            });
-        let xs = lu_cache.front().expect("factorised").solve(&sys.b)?;
-        self.count_solve();
-        let mut new = Sol {
-            v: xs[..self.n_nodes].to_vec(),
-            i: vec![0.0; ne],
+        self.mag.stamp_matrix_rows(sys, &self.map, ht, method_of);
+    }
+
+    /// β of a non-linear element in its segment `s`: that of a linear one whose history has the flux
+    /// or charge of the step start on the line of the segment.
+    fn beta_on(&self, c: &Curve, s: usize, ht: f64, hist: &[History], rule: &StepRule) -> f64 {
+        let h = &hist[c.state];
+        let on_line = History {
+            x: c.curve.history_on(s, h.x),
+            ..*h
         };
-        let mut x1 = vec![0.0; ns];
-        let mut y1 = vec![0.0; ns];
+        beta(rule.method_of(c.element), c.curve.slope(s), ht, &on_line)
+    }
+
+    /// The right-hand side of a step of length `ht` (s) with the sources at `ts` (s).
+    fn stamp_step_rhs(
+        &self,
+        sys: &mut MnaSystem,
+        ts: f64,
+        ht: f64,
+        hist: &[History],
+        rule: &StepRule,
+        segments: &[usize],
+    ) {
+        sys.b.fill(0.0);
         for (j, e) in self.c.elements.iter().enumerate() {
-            let v = new.volt(e.a) - new.volt(e.b);
-            new.i[j] = match (&e.kind, self.map[j]) {
-                (ElementKind::Resistor { r }, _) => v / r,
-                (ElementKind::CurrentSource(w), _) => w.value(ts),
+            match (&e.kind, self.map[j]) {
+                (ElementKind::Capacitor { c: k, .. } | ElementKind::Inductor { l: k, .. }, br) => {
+                    let h = &hist[self.state_of[j].expect("state")];
+                    e.stamp_companion_rhs(sys, br, beta(rule.method_of(j), *k, ht, h));
+                }
+                (ElementKind::VoltageSource(_) | ElementKind::CurrentSource(_), br) => {
+                    sys.source_rhs(br, e.a, e.b, self.drive(j, ts, rule.drive));
+                }
+                // Right-hand side of an on-diode or IGBT: v_f0 / v_ce0 (stamp_switched).
+                (ElementKind::Diode { .. } | ElementKind::Igbt { .. }, Some(br))
+                    if rule.on[j] && rule.drive.has_drops() =>
+                {
+                    sys.branch_rhs(br, self.forward_drop(j).unwrap_or(0.0));
+                }
+                _ => {}
+            }
+        }
+        for (c, &s) in self.curves.iter().zip(segments) {
+            let j = c.element;
+            let b = self.beta_on(c, s, ht, hist, rule);
+            self.c.elements[j].stamp_companion_rhs(sys, self.map[j], b);
+        }
+        let none = History::default();
+        let hist_of = |j: usize| self.state_of[j].map_or(&none, |k| &hist[k]);
+        self.mag
+            .stamp_rhs_rows(sys, &self.map, ht, |j| rule.method_of(j), hist_of);
+    }
+
+    /// The solution of a step from its unknowns `xs`; arguments as [`Self::stamp_step_rhs`].
+    #[allow(clippy::too_many_arguments)]
+    fn read_step(
+        &self,
+        xs: &[f64],
+        ts: f64,
+        ht: f64,
+        hist: &[History],
+        rule: &StepRule,
+        segments: &[usize],
+        sol: &mut Sol,
+    ) {
+        sol.values[..self.n_nodes].copy_from_slice(&xs[..self.n_nodes]);
+        for (j, e) in self.c.elements.iter().enumerate() {
+            sol.values[self.n_nodes + j] = match (&e.kind, self.map[j]) {
+                (_, Some(br)) => xs[self.n_nodes + br],
+                (ElementKind::Resistor { r }, _) => self.ev(sol, j) / r,
+                (ElementKind::CurrentSource(_), _) => self.drive(j, ts, rule.drive),
                 (ElementKind::Vccs { gm, control }, _) => {
-                    gm * (new.volt(control[0]) - new.volt(control[1]))
+                    gm * (sol.volt(control[0]) - sol.volt(control[1]))
                 }
                 (ElementKind::Capacitor { c, .. }, _) => {
-                    let k = self.state_of[j].expect("state");
-                    x1[k] = v;
-                    y1[k] = alpha(method, *c, ht) * v - beta(method, *c, ht, &hist[k]);
-                    y1[k]
+                    let h = &hist[self.state_of[j].expect("state")];
+                    let m = rule.method_of(j);
+                    alpha(m, *c, ht) * self.ev(sol, j) - beta(m, *c, ht, h)
                 }
                 (ElementKind::NonlinearCapacitor { .. }, _) => {
                     let q = self.curves.iter().position(|c| c.element == j);
                     let q = q.expect("non-linear element");
                     let (c, s) = (&self.curves[q], segments[q]);
-                    x1[c.state] = v;
-                    y1[c.state] = alpha(method_of(j), c.curve.slope(s), ht) * v - beta_on(c, s);
-                    y1[c.state]
+                    let a = alpha(rule.method_of(j), c.curve.slope(s), ht);
+                    a * self.ev(sol, j) - self.beta_on(c, s, ht, hist, rule)
                 }
-                (
-                    ElementKind::Inductor { .. } | ElementKind::SaturableInductor { .. },
-                    Some(br),
-                ) => {
-                    let k = self.state_of[j].expect("state");
-                    x1[k] = xs[sys.branch_row(br)];
-                    y1[k] = v;
-                    x1[k]
-                }
-                (ElementKind::Transformer { r, .. } | ElementKind::Winding { r, .. }, Some(br)) => {
-                    let k = self.state_of[j].expect("state");
-                    x1[k] = xs[sys.branch_row(br)];
-                    y1[k] = v - r * x1[k];
-                    x1[k]
-                }
-                (_, Some(br)) => xs[sys.branch_row(br)],
                 _ => 0.0,
             };
         }
-
-        Ok((new, x1, y1))
     }
 
     /// One SDIRK4 step (module docs, "Step control") from `t0` to `t1` = t0 + `ht` (s) from the
-    /// histories `hist` with switch states `on`: five backward-Euler stages of length γ·`ht`
+    /// histories `hist` with the switch states of `rule`: five backward-Euler stages of length γ·`ht`
     /// that share one LU factorisation. Stage i solves X_i = x̂_i + γh·X′_i with
     /// x̂_i = x_n + h·Σ_(j<i) a_ij·X′_j at t0 + c_i·h, i.e. a backward-Euler companion of step γh
     /// from the history x̂_i; h·X′_j = (X_j − x̂_j)/γ. The method is stiffly accurate, so the
     /// solution at `t1` is the last stage (circuit equations satisfied at `t1`, y = k·X′_5 the
-    /// consistent derivative). Returns the solution, x, y and the error estimate per state (V or
-    /// A): the difference x_(n+1) − x̂_(n+1) to the embedded third-order solution
-    /// x̂_(n+1) = x_n + h·Σ b̂_j·X′_j, filtered by (I − γhJ)⁻¹ (one more solve, below).
+    /// consistent derivative). Writes the solution, x and y to `end` and the error estimate per state
+    /// (V or A) to `err`: the difference x_(n+1) − x̂_(n+1) to the embedded third-order solution
+    /// x̂_(n+1) = x_n + h·Σ b̂_j·X′_j, filtered by (I − γhJ)⁻¹ (one more solve into `scratch`, below).
     #[allow(clippy::too_many_arguments)]
     fn sdirk_step(
         &self,
-        sys: &mut MnaSystem,
-        lu_cache: &mut StepLuCache,
+        system: &mut StepSystem,
+        end: &mut StepEnd,
+        scratch: &mut StepEnd,
+        err: &mut Vec<f64>,
         t0: f64,
         t1: f64,
         ht: f64,
         hist: &[History],
-        on: &[bool],
-        stiff: &[bool],
-    ) -> Result<StepEnd> {
+        rule: &StepRule,
+    ) -> Result<()> {
         let ns = hist.len();
         let hg = SDIRK_GAMMA * ht;
+        let stage = StepRule {
+            method: StepMethod::BackwardEuler,
+            ..*rule
+        };
         // h·X′_j per stage and state.
-        let mut hdx: Vec<Vec<f64>> = Vec::with_capacity(SDIRK_STAGES);
-        let mut stage_hist = hist.to_vec();
-        let mut last = None;
+        let mut hdx = std::mem::take(&mut system.stages);
+        hdx.clear();
+        let mut stage_hist = std::mem::take(&mut system.stage_hist);
+        // x_n + Σ_(j<i) a_j·(h·X′_j) of the state k as a history.
+        let combine = |a: &[f64], hdx: &[f64], k: usize| {
+            let s = a.iter().enumerate().map(|(j, a)| a * hdx[j * ns + k]);
+            hist[k].x + s.sum::<f64>()
+        };
+        let at_rest = |x: f64| History {
+            x,
+            x_prev: x,
+            y: 0.0,
+        };
         for i in 0..SDIRK_STAGES {
-            for (k, s) in stage_hist.iter_mut().enumerate() {
-                let xh = hist[k].x + (0..i).map(|j| SDIRK_A[i][j] * hdx[j][k]).sum::<f64>();
-                *s = History {
-                    x: xh,
-                    x_prev: xh,
-                    y: 0.0,
-                };
-            }
+            stage_hist.clear();
+            stage_hist.extend((0..ns).map(|k| at_rest(combine(&SDIRK_A[i][..i], &hdx, k))));
             let ti = if i + 1 == SDIRK_STAGES {
                 t1
             } else {
                 t0 + SDIRK_C[i] * ht
             };
-            let (sol, xi, yi) = self.step(
-                sys,
-                lu_cache,
-                ti,
-                hg,
-                &stage_hist,
-                on,
-                stiff,
-                StepMethod::BackwardEuler,
-                true,
-            )?;
-            hdx.push(
-                xi.iter()
+            self.step(system, end, ti, hg, &stage_hist, &stage)?;
+            hdx.extend(
+                end.x
+                    .iter()
                     .zip(&stage_hist)
-                    .map(|(x, s)| (x - s.x) / SDIRK_GAMMA)
-                    .collect(),
+                    .map(|(x, s)| (x - s.x) / SDIRK_GAMMA),
             );
-            last = Some((sol, xi, yi));
         }
-        let (sol, x1, y1) = last.expect("SDIRK has stages");
         // Filtered estimate (I − γhJ)⁻¹·(x_(n+1) − x̂_(n+1)): one homogeneous backward-Euler
         // stage from the raw difference with the stage factors. The raw difference of the
         // embedded solution, which is not stiffly accurate, is O(1) in the stiff modes (a
         // near-ideal transformer, τ = L_σ/R far below h) and would shrink the step to nothing;
         // the filter damps those modes by 1/(1 + γh/τ) and leaves the smooth ones (|γhλ| ≪ 1)
         // unchanged (Hairer & Wanner, *Solving ODEs II*, §IV.8, eq. (8.20); Shampine 1980).
-        let raw: Vec<History> = (0..ns)
-            .map(|k| {
-                let emb = hist[k].x
-                    + (0..SDIRK_STAGES)
-                        .map(|j| SDIRK_B_EMBEDDED[j] * hdx[j][k])
-                        .sum::<f64>();
-                let d = x1[k] - emb;
-                History {
-                    x: d,
-                    x_prev: d,
-                    y: 0.0,
-                }
-            })
-            .collect();
-        let (_, filtered, _) = self.step(
-            sys,
-            lu_cache,
-            t1,
-            hg,
-            &raw,
-            on,
-            stiff,
-            StepMethod::BackwardEuler,
-            false,
-        )?;
-        let err = filtered.iter().map(|e| e.abs()).collect();
-        Ok((sol, x1, y1, err))
+        stage_hist.clear();
+        stage_hist.extend((0..ns).map(|k| at_rest(end.x[k] - combine(&SDIRK_B_EMBEDDED, &hdx, k))));
+        let homogeneous = StepRule {
+            drive: Drive::None,
+            ..stage
+        };
+        self.step(system, scratch, t1, hg, &stage_hist, &homogeneous)?;
+        err.clear();
+        err.extend(scratch.x.iter().map(|e| e.abs()));
+        (system.stages, system.stage_hist) = (hdx, stage_hist);
+        Ok(())
     }
 
     /// The diode whose indicator is closest to zero (used when a located event instant is
@@ -3488,9 +3836,9 @@ fn push_events(
             continue;
         }
         let (current, voltage) = if on[j] {
-            (after.i[j], eng.ev(before, j))
+            (after.i()[j], eng.ev(before, j))
         } else {
-            (before.i[j], eng.ev(after, j))
+            (before.i()[j], eng.ev(after, j))
         };
         res.events.push(SwitchingEvent {
             t,
@@ -3502,47 +3850,80 @@ fn push_events(
     }
 }
 
-/// Third divided difference f[t₀,…,t₃] of the segment points `s` (oldest first, at most 4
-/// kept, the first one is the segment start) plus the candidate point `p`. With only three
-/// points (segment start, one step, candidate) the Hermite form f[t₀,t₀,t₁,t₂] uses the exact
-/// derivative `d0` at the segment start.
+/// The integrated quantities at the last points of the current segment, for the error estimate of the
+/// trapezoidal rule: the third divided difference f[t₀,…,t₃] of the last three points and the candidate
+/// point. With only three points (segment start, one step, candidate) the Hermite form f[t₀,t₀,t₁,t₂]
+/// uses the exact derivative at the segment start.
 ///
-/// A point is (h, x): the length h (s) of the step that ended at it (0 for the segment start)
-/// and the state x. The points used are consecutive steps (the segment keeps its start and the
-/// last three points), so the node distances are sums of the step lengths the integration
-/// took, not differences of the rounded time points (which differ from a ladder step by up to
-/// half an ulp of t; divided by h³ that rounding would be noise in the LTE estimate).
-fn dd3(s: &[(f64, f64)], p: (f64, f64), d0: f64) -> f64 {
-    let n = s.len() + 1;
-    let raw = |k: usize| if k + 1 == n { p } else { s[k] };
-    // The last min(n, 4) points with local times from 0 by the summed step lengths.
-    let first = n.saturating_sub(4);
-    let mut u = 0.0;
-    let pt = |k: usize, u: &mut f64| {
-        let (h, x) = raw(k);
-        if k > first {
-            *u += h;
-        }
-        (*u, x)
-    };
-    let mut q = [(0.0, 0.0); 4];
-    for (i, k) in (first..n).enumerate() {
-        q[i] = pt(k, &mut u);
+/// The points are consecutive steps, so the node distances are sums of the step lengths the
+/// integration took, not differences of the rounded time points (which differ from a ladder step by up
+/// to half an ulp of t; divided by h³ that rounding would be noise in the LTE estimate).
+#[derive(Default)]
+struct SegmentPoints {
+    /// Values per state at the last three points, oldest first.
+    x: [Vec<f64>; 3],
+    /// Lengths (s) of the steps from `x[0]` to `x[1]` and from `x[1]` to `x[2]`.
+    h: [f64; 2],
+    /// Points in the segment (count, at most 3: the last ones of `x`).
+    n: usize,
+    /// Derivative per state at the segment start.
+    d0: Vec<f64>,
+}
+
+impl SegmentPoints {
+    /// Starts a segment at the values `x` with the derivatives `d0`.
+    fn start(&mut self, x: impl Iterator<Item = f64>, d0: impl Iterator<Item = f64>) {
+        self.n = 1;
+        self.x[2].clear();
+        self.x[2].extend(x);
+        self.d0.clear();
+        self.d0.extend(d0);
     }
-    if n >= 4 {
-        let d1 = |a: (f64, f64), b: (f64, f64)| (b.1 - a.1) / (b.0 - a.0);
-        let (a, b, c) = (d1(q[0], q[1]), d1(q[1], q[2]), d1(q[2], q[3]));
-        let (ab, bc) = ((b - a) / (q[2].0 - q[0].0), (c - b) / (q[3].0 - q[1].0));
-        (bc - ab) / (q[3].0 - q[0].0)
-    } else {
-        // n == 3: nodes t0, t0, t1, t2.
-        let pts = [q[0], q[1], q[2]];
-        let (t0, t1, t2) = (pts[0].0, pts[1].0, pts[2].0);
-        let f01 = (pts[1].1 - pts[0].1) / (t1 - t0);
-        let f12 = (pts[2].1 - pts[1].1) / (t2 - t1);
-        let f001 = (f01 - d0) / (t1 - t0);
-        let f012 = (f12 - f01) / (t2 - t0);
-        (f012 - f001) / (t2 - t0)
+
+    /// Appends the point `x` at the end of a step of length `h` (s).
+    fn push(&mut self, h: f64, x: impl Iterator<Item = f64>) {
+        self.x.rotate_left(1);
+        self.x[2].clear();
+        self.x[2].extend(x);
+        self.h = [self.h[1], h];
+        self.n = (self.n + 1).min(3);
+    }
+
+    /// Weights of the third divided difference with a candidate point after a step of length `h` (s):
+    /// of the differences between consecutive points, the candidate last, and of the derivative at the
+    /// segment start. Needs two points.
+    fn weights(&self, h: f64) -> [f64; 4] {
+        let [h1, h2] = self.h;
+        if self.n >= 3 {
+            let (s12, s23, all) = (h1 + h2, h2 + h, h1 + h2 + h);
+            [
+                1.0 / (h1 * s12 * all),
+                -(1.0 / s12 + 1.0 / s23) / (h2 * all),
+                1.0 / (h * s23 * all),
+                0.0,
+            ]
+        } else {
+            // Nodes t0, t0, t1, t2.
+            let all = h2 + h;
+            [
+                0.0,
+                -(1.0 / h2 + 1.0 / all) / (h2 * all),
+                1.0 / (h * all * all),
+                1.0 / (h2 * all),
+            ]
+        }
+    }
+
+    /// Third divided difference of the state `k` with the candidate value `x` and the
+    /// [`Self::weights`] `w`.
+    fn dd3(&self, k: usize, x: f64, w: &[f64; 4]) -> f64 {
+        let (x1, x2) = (self.x[1][k], self.x[2][k]);
+        let first = if self.n >= 3 {
+            w[0] * (x1 - self.x[0][k])
+        } else {
+            w[3] * self.d0[k]
+        };
+        first + w[1] * (x2 - x1) + w[2] * (x - x2)
     }
 }
 
@@ -3837,26 +4218,6 @@ mod tests {
     }
 
     #[test]
-    fn lu_cache_keeps_the_most_recently_used_factors() {
-        let lu = |v: f64| Lu::factor_dense(vec![v], 1).unwrap();
-        let mut cache: LuCache<usize> = LuCache::default();
-        for k in 0..LU_CACHE_ENTRIES + 6 {
-            assert!(!cache.lookup(|&key| key == k));
-            cache.insert(k, lu(k as f64 + 1.0));
-            // Key 0 is used again on every insert, so it is never the least recently used.
-            assert!(cache.lookup(|&key| key == 0));
-        }
-        assert_eq!(cache.entries.len(), LU_CACHE_ENTRIES);
-        assert_eq!(cache.nnz, LU_CACHE_ENTRIES);
-        // The front entry solves with its own factors: 1·x = 1 for key 0.
-        assert_eq!(cache.front().unwrap().solve(&[1.0]).unwrap(), vec![1.0]);
-        // Keys 1 … 6 were evicted (least recently used), 7 and later are kept.
-        assert!((1..=6).all(|k| !cache.lookup(|&key| key == k)));
-        assert!(cache.lookup(|&key| key == 7));
-        assert_eq!(cache.front().unwrap().solve(&[8.0]).unwrap(), vec![1.0]);
-    }
-
-    #[test]
     fn step_ladder_is_exact_and_floors() {
         let h_max = 1e-6;
         for k in 0..60 {
@@ -3880,9 +4241,21 @@ mod tests {
         // x = t³: third divided difference 1 on any nodes; Hermite with x'(0) = 0 too. Points
         // are (step length, value): nodes 0, 0.5, 1.2 (and 2.0).
         let f = |t: f64| t * t * t;
+        let dd3 = |s: &[(f64, f64)], p: (f64, f64), d0: f64| {
+            let mut seg = SegmentPoints::default();
+            seg.start([s[0].1].into_iter(), [d0].into_iter());
+            for &(h, x) in &s[1..] {
+                seg.push(h, [x].into_iter());
+            }
+            seg.dd3(0, p.1, &seg.weights(p.0))
+        };
         let s = [(0.0, 0.0), (0.5, f(0.5)), (0.7, f(1.2))];
         assert!((dd3(&s, (0.8, f(2.0)), 0.0) - 1.0).abs() < 1e-12);
         assert!((dd3(&s[..2], (0.7, f(1.2)), 0.0) - 1.0).abs() < 1e-12);
+        // The derivative at the segment start counts: x = t³ + 2t from t = 0.
+        let g = |t: f64| f(t) + 2.0 * t;
+        let s = [(0.0, 0.0), (0.5, g(0.5))];
+        assert!((dd3(&s, (0.7, g(1.2)), 2.0) - 1.0).abs() < 1e-12);
         // Only the last four points count: a far segment start changes nothing.
         let far = [
             (0.0, f(-50.0)),
@@ -4110,8 +4483,12 @@ mod tests {
         // Values per point: time, 3 nodes, 5 elements.
         let values = 9 * full.times.len();
         assert!(full.times.len() > 20, "{}", full.times.len());
-        let run = |max| c.run_switching(&o, None, None, None, &mut |_| Control::Continue, max);
-        assert_eq!(run(values).unwrap().0, full);
+        let run = |max| {
+            let setup = RunSetup::default();
+            c.run_switching(&o, None, setup, &mut |_| Control::Continue, max)
+                .map(|r| r.waveforms)
+        };
+        assert_eq!(run(values).unwrap(), full);
         too_many(run(values / 2));
     }
 }

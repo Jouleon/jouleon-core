@@ -278,16 +278,21 @@ struct Crossing {
     ratio: f64,
 }
 
+/// State matrices \[A b; 0 0\] of the switching states and segments of the non-linear elements that have
+/// occurred, for further periods of the same circuit.
+#[derive(Default)]
+pub(super) struct StateMatrices {
+    known: Vec<(Piece, Matrix)>,
+    loops: Vec<Vec<f64>>,
+}
+
 /// Collects the switching states of a period, given as one or more runs that follow each other.
 struct MapBuilder<'a> {
     c: &'a Circuit,
     m: Option<Matrix>,
-    /// State matrices of the switching states and segments of the non-linear elements that have
-    /// occurred.
-    matrices: Vec<(Piece, Matrix)>,
+    matrices: StateMatrices,
     /// Last state of the runs so far.
     end: Vec<f64>,
-    loops: Vec<Vec<f64>>,
     segments: usize,
     max_segments: usize,
 }
@@ -297,9 +302,8 @@ impl<'a> MapBuilder<'a> {
         Self {
             c,
             m: None,
-            matrices: Vec::new(),
+            matrices: StateMatrices::default(),
             end: Vec::new(),
-            loops: Vec::new(),
             segments: 0,
             max_segments,
         }
@@ -382,11 +386,11 @@ impl<'a> MapBuilder<'a> {
         let mut m = self.m.take().unwrap_or_else(|| Matrix::identity(n + 1));
         self.end.clone_from(&run.final_state);
         for (piece, dt, crossing) in segments {
-            let k = match self.matrices.iter().position(|(o, _)| *o == piece) {
+            let k = match self.matrices.known.iter().position(|(o, _)| *o == piece) {
                 Some(k) => k,
                 None => {
                     let e = self.c.state_equations(&piece.0, &piece.1, run.abs_tol)?;
-                    self.loops = e.laws;
+                    self.matrices.loops = e.laws;
                     // d/dt [x; 1] = [A b; 0 0]·[x; 1].
                     let mut a = Vec::with_capacity((n + 1) * (n + 1));
                     for (row, b) in e.a.chunks_exact(n).zip(&e.b) {
@@ -394,11 +398,11 @@ impl<'a> MapBuilder<'a> {
                         a.push(*b);
                     }
                     a.resize((n + 1) * (n + 1), 0.0);
-                    self.matrices.push((piece, Matrix { n: n + 1, a }));
-                    self.matrices.len() - 1
+                    self.matrices.known.push((piece, Matrix { n: n + 1, a }));
+                    self.matrices.known.len() - 1
                 }
             };
-            m = self.matrices[k].1.exp(dt)?.times(&m);
+            m = self.matrices.known[k].1.exp(dt)?.times(&m);
             if let Some(c) = crossing {
                 // The flux or charge has no corner at this instant, so a small deviation of it goes
                 // on unchanged and the deviation of x changes with the slope:
@@ -413,12 +417,14 @@ impl<'a> MapBuilder<'a> {
         Ok(())
     }
 
-    fn finish(self) -> Result<PeriodMap> {
+    /// The map of the runs so far; the next run starts a new one.
+    fn finish(&mut self) -> Result<PeriodMap> {
         let m = self
             .m
+            .take()
             .ok_or_else(|| Error::InvalidParameter("a period without a run".into()))?;
         let mut laws = conserved(self.c, &self.end);
-        laws.extend(self.loops);
+        laws.extend(self.matrices.loops.iter().cloned());
         Ok(PeriodMap {
             n: m.n - 1,
             m,
@@ -487,11 +493,20 @@ fn square(l: &[f64]) -> f64 {
 }
 
 /// The matrix M − I of the shooting method with the monodromy matrix M for the switching sequence of
-/// `run`, a run of `c` over one period with all points recorded.
+/// `run`, a run of `c` over one period with all points recorded. `matrices` keeps the state matrices of
+/// `c` from one call to the next.
 ///
 /// Errors: those of [`period_map`].
-pub(super) fn newton_matrix(c: &Circuit, run: &SwitchingResult) -> Result<Vec<f64>> {
-    Ok(period_map(c, run)?.newton_matrix())
+pub(super) fn newton_matrix(
+    c: &Circuit,
+    run: &SwitchingResult,
+    matrices: &mut StateMatrices,
+) -> Result<Vec<f64>> {
+    let mut b = MapBuilder::new(c, MAX_SEGMENTS);
+    std::mem::swap(&mut b.matrices, matrices);
+    let map = b.add(run).and_then(|()| b.finish());
+    std::mem::swap(&mut b.matrices, matrices);
+    Ok(map?.newton_matrix())
 }
 
 /// The start state with x(T) = x(0) for the switching sequence of `run`: x₀ = (I − M)⁻¹·c. The

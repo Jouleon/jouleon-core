@@ -23,39 +23,45 @@
 //! Sangiovanni-Vincentelli, *Steady-State Methods for Simulating Analog and Microwave
 //! Circuits*, Kluwer 1990, ch. 5). Its convergence does not depend on τ.
 //!
-//! - **Monodromy matrix by finite differences** (choice): column j of M is
-//!   (Φ(x₀ + δ_j·e_j) − Φ(x₀))/δ_j with δ_j = √rel_tol·max(|x₀,j|, 1), one extra period
-//!   integration per state (two with the backward check below). The step size control may choose a different step sequence for
+//! - **Monodromy matrix from the state matrices:** within one switching sequence the
+//!   piecewise-linear circuit is affine in x₀, Φ(x₀) = M·x₀ + b with M the product of the transition
+//!   matrices of the segments (module `monodromy`). The recorded waveforms of the last period give M
+//!   without a further integration, for any number of states. With state-dependent events (diode
+//!   turn-off in DCM) the event instants move smoothly with x₀ and Newton converges quadratically near
+//!   the solution. The tolerance of the integration leaves a small difference between M and the
+//!   derivative of the integrated map; it only slows Newton down, it does not move the fixed point,
+//!   which is defined by Φ itself.
+//! - **Monodromy matrix by finite differences** (where the state matrices fail: too many segments, a
+//!   singular matrix, a second Newton step without success): column j of M is
+//!   (Φ(x₀ + δ_j·e_j) − Φ(x₀))/δ_j with δ_j = √rel_tol·max(|x₀,j|, 1), two extra period
+//!   integrations per state with the backward check below. The step size control may choose a
+//!   different step sequence for
 //!   the perturbed run, which adds noise of the order of the LTE tolerance, ε ≈ rel_tol·|x|, to
 //!   the difference; the quotient error ε/δ + |Φ″|·δ is smallest at δ ≈ √ε, hence √rel_tol
 //!   (1e-2 for the default 1e-4). For the affine map of one switching sequence Φ″ = 0, so the
-//!   large δ costs nothing; a Jacobian error only slows Newton down, it does not move the
-//!   fixed point, which is defined by Φ itself. Forward and backward differences are
+//!   large δ costs nothing. Forward and backward differences are
 //!   compared; where they disagree the perturbation changes the switching sequence (a kink
 //!   of the piecewise-smooth map, e.g. a buck near the CCM/DCM boundary, where a large δ in
 //!   the capacitor voltage moves the inductor valley below zero) and δ is reduced (see
 //!   `monodromy_column`); δ never falls below rel_tol·max(|x₀,j|, 1), where the
-//!   integration noise of the order of rel_tol·|x| would dominate the quotient. Within one switching sequence the piecewise-linear circuit is affine in x₀
-//!   (Φ(x₀) = M·x₀ + b with M the product of the segment transition matrices), so the
-//!   difference quotient is exact up to the integration noise and Newton converges in one step
-//!   in CCM. With state-dependent events (diode turn-off in DCM) the event instants move
-//!   smoothly with x₀ and Newton converges quadratically near the solution. The cost of `n` extra
-//!   integrations per Newton iteration is small for converter templates (2 states for the buck, 3
-//!   for the B6).
-//! - **Monodromy matrix from the state matrices:** with more than [`MAX_FD_STATES`] states, e.g. a
-//!   circuit with an EMC filter and its parasitics, the matrix is the product of the segment
-//!   transition matrices of the last run (module `monodromy`), which costs one integration for any
-//!   number of states. Finite differences take over if a Newton step with it fails.
-//! - **Damping:** if a full step does not reduce the scaled residual, λ is halved (up to
-//!   [`MAX_LINE_SEARCH`] times). If that fails too, `fallback_periods` brute-force periods are
-//!   integrated and Newton restarts from there.
+//!   integration noise of the order of rel_tol·|x| would dominate the quotient.
+//! - **Damping:** a step is accepted if it reduces the scaled residual, or the Newton step that is left
+//!   with the same matrix (the natural monotonicity test; P. Deuflhard, *Newton Methods for Nonlinear
+//!   Problems*, Springer 2004, section 3.3). The second one matters where a state decays slowly: far
+//!   from the solution its residual is small, and grows on the way. If the full step fails, the
+//!   transient of k periods takes its place, Σ_(j<k) M^j·F(x₀) for k = 4096, 256 and 16: the Newton step
+//!   is its limit for k → ∞, the fast states have settled in it, and the slow ones go only as far as in
+//!   k periods. (A step λ·Δx with λ < 1 would shorten all of them alike.) If that fails too,
+//!   `fallback_periods` brute-force periods are integrated and Newton restarts from there.
 //!
 //! **Convergence** (both modes): the scaled residual
 //! r = max_j |Φ_j(x₀) − x₀,j| / max(|x₀,j|, 1) (1 V or 1 A floor) is ≤ `ss_tol`, and the
 //! dissipated power (resistors, switches, diodes; [`PowerBalance::p_dissipated`]) of two
 //! consecutive periods changes by at most `loss_tol` relative. Otherwise
 //! [`Error::NoConvergence`] with the number of Newton iterations (shooting) or periods (brute
-//! force).
+//! force). Shooting also asks that the Newton step left at x₀ is at most 10·`ss_tol` in the same scaling:
+//! the residual underestimates the error by the factor 1/(1 − ρ) above. If it is larger, up to two such
+//! steps follow, with the matrix at hand.
 //!
 //! [`PowerBalance::p_dissipated`]: super::losses::PowerBalance::p_dissipated
 
@@ -63,10 +69,10 @@ use serde::{Deserialize, Serialize};
 
 use super::losses::circuit_losses;
 use super::lu::Lu;
-use super::monodromy::newton_matrix;
+use super::monodromy::{newton_matrix, StateMatrices};
+use super::switching::{Run, RunCache, RunEnd, RunSetup};
 use super::{
-    Circuit, Control, ElementKind, NodeId, Progress, SwitchingEvent, SwitchingOptions,
-    SwitchingResult,
+    Circuit, Control, ElementKind, Progress, SwitchingOptions, SwitchingResult, MAX_RECORDED_VALUES,
 };
 use crate::{Error, Result};
 
@@ -74,10 +80,32 @@ use crate::{Error, Result};
 /// of the switching sequence.
 pub const MAX_FD_REFINEMENTS: usize = 4;
 
-/// Maximum number of step halvings of one Newton step.
+/// Maximum number of step halvings of one Newton step, up to version 3.13. Shorter transients have
+/// taken their place (module docs, "Damping"), and this number has no effect.
 pub const MAX_LINE_SEARCH: usize = 4;
 
-/// Most states (count) for which the monodromy matrix always comes from finite differences.
+/// Largest Newton step that may be left in the periodic state, relative to `ss_tol` (module docs,
+/// "Convergence").
+const CORRECTION_TOL: f64 = 10.0;
+
+/// Numbers of periods (count, powers of two) whose transient replaces a Newton step that fails (module
+/// docs, "Damping").
+const DAMPED_PERIODS: [usize; 3] = [4096, 256, 16];
+
+/// Largest ratio of the Newton steps left after and before a step that is accepted although the residual
+/// grew.
+const MAX_CONTRACTION: f64 = 0.9;
+
+/// Largest scaled residual of the start values with which Newton's method starts from them, not from the
+/// end of their period.
+const MAX_START_RESIDUAL: f64 = 1.0;
+
+/// Most further Newton steps after the residual has reached its tolerance (count).
+const MAX_CORRECTIONS: usize = 2;
+
+/// Most states (count) for which the monodromy matrix always came from finite differences, up to
+/// version 3.13. Now it comes from the state matrices for any number of states (module docs), and
+/// this number has no effect.
 pub const MAX_FD_STATES: usize = 8;
 
 /// How [`periodic_steady_state`] finds the periodic steady state.
@@ -111,7 +139,7 @@ pub struct PeriodicOptions {
     pub max_periods: usize,
     /// Shooting: maximum number of Newton iterations (Jacobian evaluations, ≥ 1).
     pub max_newton: usize,
-    /// Shooting: brute-force periods integrated when a damped Newton step fails.
+    /// Shooting: brute-force periods integrated when a Newton step and its damped steps fail.
     pub fallback_periods: usize,
 }
 
@@ -162,7 +190,8 @@ pub struct PeriodicSolution {
     /// Periodic state at t = 0 per `waveforms.state_elements`: capacitor voltages (V) and
     /// inductor currents (A).
     pub x0: Vec<f64>,
-    /// Waveforms of one period [0, T] from `x0`.
+    /// Waveforms of one period [0, T] from `x0`. The counts of the steps, factorisations and linear
+    /// solves are those of the whole search, all `period_integrations` together.
     pub waveforms: SwitchingResult,
     /// Scaled residual max_j |x_j(T) − x₀,j| / max(|x₀,j|, 1) of `waveforms` (dimensionless).
     pub residual: f64,
@@ -190,10 +219,15 @@ struct Integrator<'c, 'o> {
     count: usize,
     /// Newton iterations so far (reported in [`Progress::shooting_iteration`]).
     newton: usize,
+    /// Factors that the periods share.
+    cache: RunCache,
+    /// Steps and solver work of all periods (counts): accepted, rejected and SDIRK4 steps,
+    /// factorisations, linear solves.
+    work: [usize; 5],
     observer: &'o mut dyn FnMut(Progress) -> Control,
 }
 
-/// Result of a check run over two periods.
+/// Two consecutive periods.
 struct Check {
     /// Second period, times shifted to [0, T].
     waveforms: SwitchingResult,
@@ -209,102 +243,76 @@ impl Integrator<'_, '_> {
         self.opts.t_stop
     }
 
-    /// One switching run with `opts` from `x0` that counts as `periods` period integrations;
-    /// progress is reported with the totals of the whole call.
-    fn integrate(
-        &mut self,
-        opts: &SwitchingOptions,
-        x0: &[f64],
-        periods: usize,
-    ) -> Result<SwitchingResult> {
-        let (c, period, newton, t_p) = (self.c, self.count, self.newton, self.period());
+    /// One period from `x0`, after the period that ended with `after` if given; progress is reported
+    /// with the totals of the whole call. Without `record` only the end state counts.
+    fn integrate(&mut self, x0: &[f64], record: bool, after: Option<&RunEnd>) -> Result<Run> {
+        let (period, newton, t_p) = (self.count, self.newton, self.period());
+        let mut opts = self.opts;
+        if !record {
+            opts.record_from = f64::INFINITY;
+        }
+        if after.is_some() {
+            (opts.t_start, opts.t_stop) = (t_p, 2.0 * t_p);
+        }
         let base = period as f64 * t_p;
         let obs = &mut *self.observer;
         let mut wrap = |p: Progress| {
             obs(Progress {
                 t_simulated: base + p.t_simulated,
-                period: period + ((p.t_simulated / t_p) as usize).min(periods - 1),
+                period,
                 shooting_iteration: newton,
                 ..p
             })
         };
-        let res = c.switching_transient_observed(opts, Some(x0), &mut wrap)?;
-        self.count += periods;
-        Ok(res)
+        let setup = RunSetup {
+            cache: Some(&mut self.cache),
+            after,
+            ..RunSetup::default()
+        };
+        let run = self
+            .c
+            .run_switching(&opts, Some(x0), setup, &mut wrap, MAX_RECORDED_VALUES)?;
+        self.count += 1;
+        let w = &run.waveforms;
+        let work = [
+            w.steps_accepted,
+            w.steps_rejected,
+            w.steps_sdirk,
+            w.factorizations,
+            w.linear_solves,
+        ];
+        self.work.iter_mut().zip(work).for_each(|(s, w)| *s += w);
+        Ok(run)
     }
 
     /// x(T; x0), nothing recorded.
-    fn run(&mut self, x0: &[f64]) -> Result<Vec<f64>> {
-        let opts = SwitchingOptions {
-            record_from: f64::INFINITY,
-            ..self.opts
-        };
-        Ok(self.integrate(&opts, x0, 1)?.final_state)
+    fn end_state(&mut self, x0: &[f64]) -> Result<Vec<f64>> {
+        Ok(self.integrate(x0, false, None)?.waveforms.final_state)
     }
 
-    /// Two recorded periods from `x0`. The waveforms of the second period are returned, so
-    /// that the switching events at its start (t = T, a gate edge of most converters) lie
-    /// inside the run and are recorded; a run never reports an event at its own start.
-    fn check(&mut self, x0: &[f64]) -> Result<Check> {
+    /// The period that follows the recorded period `first`. Its waveforms start with the solution at
+    /// the end of `first` and the switching events at that instant (a gate edge of most converters).
+    fn check(&mut self, first: &Run) -> Result<Check> {
         let t = self.period();
-        let opts = SwitchingOptions {
-            t_stop: 2.0 * t,
-            ..self.opts
-        };
-        let res = self.integrate(&opts, x0, 2)?;
-        let p = |w: (f64, f64)| -> Result<f64> {
-            Ok(circuit_losses(self.c, &res, w, &[], &[])?
+        let x1 = first.waveforms.final_state.clone();
+        let mut w = self.integrate(&x1, true, Some(&first.end))?.waveforms;
+        let p = |w: &SwitchingResult, from: f64| -> Result<f64> {
+            Ok(circuit_losses(self.c, w, (from, from + t), &[], &[])?
                 .power
                 .p_dissipated)
         };
-        let dp = relative_change(p((0.0, t))?, p((t, 2.0 * t))?);
-        let k0 = res.times.partition_point(|&s| s < t);
-        let x1: Vec<f64> = res
-            .state_elements
-            .iter()
-            .map(|&j| state_value(self.c, &res, j, k0))
-            .collect();
-        let x2 = res.final_state.clone();
-        let tail = |v: &Vec<Vec<f64>>| -> Vec<Vec<f64>> {
-            v.iter()
-                .map(|w| w.get(k0..).map_or_else(Vec::new, <[f64]>::to_vec))
-                .collect()
-        };
-        let waveforms = SwitchingResult {
-            times: res.times[k0..].iter().map(|s| s - t).collect(),
-            node_voltages: tail(&res.node_voltages),
-            element_currents: tail(&res.element_currents),
-            on_states: res
-                .on_states
-                .iter()
-                .map(|w| w.get(k0..).map_or_else(Vec::new, <[bool]>::to_vec))
-                .collect(),
-            events: res
-                .events
-                .iter()
-                .filter(|e| e.t >= t)
-                .map(|e| SwitchingEvent { t: e.t - t, ..*e })
-                .collect(),
-            final_state: x2.clone(),
-            ..res
-        };
+        let dp = relative_change(p(&first.waveforms, 0.0)?, p(&w, t)?);
+        w.times.iter_mut().for_each(|s| *s -= t);
+        w.events.iter_mut().for_each(|e| e.t -= t);
+        w.late_events += first.waveforms.late_events;
+        w.start_redistributed = first.waveforms.start_redistributed;
+        w.nnz_lu = w.nnz_lu.max(first.waveforms.nnz_lu);
         Ok(Check {
-            waveforms,
+            x2: w.final_state.clone(),
+            waveforms: w,
             x1,
-            x2,
             dp,
         })
-    }
-}
-
-/// Capacitor voltage (V) or inductor current (A) of state element `j` at point `k` of `res`.
-fn state_value(c: &Circuit, res: &SwitchingResult, j: usize, k: usize) -> f64 {
-    match &c.elements[j].kind {
-        kind if kind.is_capacitor() => {
-            let v = |n: NodeId| n.0.checked_sub(1).map_or(0.0, |i| res.node_voltages[i][k]);
-            v(c.elements[j].a) - v(c.elements[j].b)
-        }
-        _ => res.element_currents[j][k],
     }
 }
 
@@ -317,7 +325,15 @@ fn relative_change(p0: f64, p1: f64) -> f64 {
     }
 }
 
-fn solution(int: &Integrator, chk: Check, newton: usize) -> PeriodicSolution {
+fn solution(int: &Integrator, mut chk: Check, newton: usize) -> PeriodicSolution {
+    let w = &mut chk.waveforms;
+    [
+        w.steps_accepted,
+        w.steps_rejected,
+        w.steps_sdirk,
+        w.factorizations,
+        w.linear_solves,
+    ] = int.work;
     PeriodicSolution {
         period: int.period(),
         residual: scaled_residual(&chk.x1, &chk.x2),
@@ -379,6 +395,8 @@ pub fn periodic_steady_state_observed(
         opts: sw,
         count: 0,
         newton: 0,
+        cache: RunCache::default(),
+        work: [0; 5],
         observer,
     };
     let x_start: Vec<f64> = match x0 {
@@ -463,9 +481,10 @@ fn brute_force(
                 iterations: int.count,
             });
         }
-        let x1 = int.run(&x)?;
+        let x1 = int.end_state(&x)?;
         if scaled_residual(&x, &x1) <= opts.ss_tol {
-            let chk = int.check(&x1)?;
+            let first = int.integrate(&x1, true, None)?;
+            let chk = int.check(&first)?;
             if scaled_residual(&chk.x1, &chk.x2) <= opts.ss_tol && chk.dp <= opts.loss_tol {
                 return Ok(solution(int, chk, 0));
             }
@@ -476,30 +495,106 @@ fn brute_force(
     }
 }
 
+/// Newton step Δx = (M − I)⁻¹·(x − Φ(x)) with the factors of M − I.
+fn newton_step(lu: &Lu, x: &[f64], phi: &[f64]) -> Result<Vec<f64>> {
+    lu.solve(&difference(x, phi))
+}
+
+/// `a` − `b`.
+fn difference(a: &[f64], b: &[f64]) -> Vec<f64> {
+    a.iter().zip(b).map(|(a, b)| a - b).collect()
+}
+
+fn moved(x: &[f64], dx: &[f64]) -> Vec<f64> {
+    x.iter().zip(dx).map(|(a, b)| a + b).collect()
+}
+
+/// The change of the state x over k = [`DAMPED_PERIODS`] periods of the map with the matrix M (`a` = M − I,
+/// row-major) and the first change `f` = Φ(x) − x: Σ_(j<k) M^j·f, summed by doubling
+/// (S_2k = S_k + M^k·S_k).
+fn damped_steps(a: &[f64], f: &[f64]) -> [Vec<f64>; DAMPED_PERIODS.len()] {
+    let n = f.len();
+    let mut m = a.to_vec();
+    m.iter_mut().step_by(n + 1).for_each(|d| *d += 1.0);
+    let mut sum = f.to_vec();
+    let mut k = 1;
+    let mut steps = DAMPED_PERIODS.map(|_| Vec::new());
+    for (step, &periods) in steps.iter_mut().zip(&DAMPED_PERIODS).rev() {
+        while k < periods {
+            let more: Vec<f64> = m
+                .chunks_exact(n)
+                .map(|row| row.iter().zip(&sum).map(|(a, b)| a * b).sum())
+                .collect();
+            sum = moved(&sum, &more);
+            let mut square = vec![0.0; n * n];
+            for (out, row) in square.chunks_exact_mut(n).zip(m.chunks_exact(n)) {
+                for (x, r) in row.iter().zip(m.chunks_exact(n)) {
+                    out.iter_mut().zip(r).for_each(|(o, y)| *o += x * y);
+                }
+            }
+            m = square;
+            k *= 2;
+        }
+        step.clone_from(&sum);
+    }
+    steps
+}
+
 fn shooting(
     int: &mut Integrator,
     mut x: Vec<f64>,
     opts: &PeriodicOptions,
 ) -> Result<PeriodicSolution> {
     let n = x.len();
-    let mut phi = int.run(&x)?;
-    let mut newton = 0;
-    let mut from_matrices = n > MAX_FD_STATES;
-    if from_matrices {
-        // The start values may violate the law of a capacitor loop, the end of a period does not.
-        x = phi;
-        phi = int.run(&x)?;
+    let mut run = int.integrate(&x, true, None)?;
+    if run.waveforms.start_redistributed
+        || scaled_residual(&x, &run.waveforms.final_state) > MAX_START_RESIDUAL
+    {
+        // The start values violate the law of a capacitor loop, which the end of a period does not, or
+        // are so far off that the switching sequence says little about that of the solution.
+        x = run.waveforms.final_state;
+        run = int.integrate(&x, true, None)?;
     }
-    let mut r = scaled_residual(&x, &phi);
+    let mut newton = 0;
+    let mut from_matrices = n > 0;
+    let mut matrices = StateMatrices::default();
+    // Factors of the last M − I.
+    let mut factors: Option<Lu> = None;
+    let mut corrections = 0;
+    let mut failures = 0;
+    let mut r = scaled_residual(&x, &run.waveforms.final_state);
     loop {
         if r <= opts.ss_tol {
-            let chk = int.check(&x)?;
+            // The residual is (I − M) times the error, which is far larger than it where a state
+            // decays slowly: go on while the step that is left is large (module docs).
+            if factors.is_none() && from_matrices {
+                factors = newton_matrix(int.c, &run.waveforms, &mut matrices)
+                    .and_then(|m| Lu::factor_dense(m, n))
+                    .ok();
+            }
+            let step = factors
+                .as_ref()
+                .filter(|_| corrections < MAX_CORRECTIONS)
+                .and_then(|lu| newton_step(lu, &x, &run.waveforms.final_state).ok())
+                .map(|dx| moved(&x, &dx))
+                .filter(|xn| scaled_residual(&x, xn) > CORRECTION_TOL * opts.ss_tol);
+            if let Some(xn) = step {
+                corrections += 1;
+                let next = int.integrate(&xn, true, None)?;
+                let rn = scaled_residual(&xn, &next.waveforms.final_state);
+                if rn <= opts.ss_tol {
+                    (x, run, r) = (xn, next, rn);
+                    continue;
+                }
+                corrections = MAX_CORRECTIONS;
+            }
+            let chk = int.check(&run)?;
             if scaled_residual(&chk.x1, &chk.x2) <= opts.ss_tol && chk.dp <= opts.loss_tol {
                 return Ok(solution(int, chk, newton));
             }
             x = chk.x2;
-            phi = int.run(&x)?;
-            r = scaled_residual(&x, &phi);
+            run = int.integrate(&x, true, None)?;
+            r = scaled_residual(&x, &run.waveforms.final_state);
             if r <= opts.ss_tol {
                 // Residual converged but the losses still drift: take Newton steps anyway.
                 r = opts.ss_tol * (1.0 + f64::EPSILON);
@@ -513,18 +608,18 @@ fn shooting(
         int.newton = newton;
         // M − I (row-major) with the monodromy matrix M.
         let exact = if from_matrices {
-            let run = int.integrate(&int.opts.clone(), &x, 1)?;
-            newton_matrix(int.c, &run).ok()
+            newton_matrix(int.c, &run.waveforms, &mut matrices).ok()
         } else {
             None
         };
         from_matrices = exact.is_some();
+        let phi = &run.waveforms.final_state;
         let a = match exact {
             Some(m) => m,
             None => {
                 let mut m = vec![0.0; n * n];
                 for j in 0..n {
-                    let col = monodromy_column(int, &x, &phi, j, opts.rel_tol)?;
+                    let col = monodromy_column(int, &x, phi, j, opts.rel_tol)?;
                     for i in 0..n {
                         m[i * n + j] = col[i] - if i == j { 1.0 } else { 0.0 };
                     }
@@ -532,38 +627,51 @@ fn shooting(
                 m
             }
         };
-        let rhs: Vec<f64> = phi.iter().zip(&x).map(|(p, x)| x - p).collect();
-        let dx = match Lu::factor_dense(a, n).and_then(|lu| lu.solve(&rhs)) {
-            Ok(dx) if dx.iter().all(|v| v.is_finite()) => dx,
-            _ if from_matrices => {
+        let step =
+            Lu::factor_dense(a.clone(), n).and_then(|lu| Ok((newton_step(&lu, &x, phi)?, lu)));
+        let dx = match step {
+            Ok((dx, lu)) => {
+                factors = Some(lu);
+                dx
+            }
+            Err(_) if from_matrices => {
                 from_matrices = false;
                 continue;
             }
-            Ok(_) => return Err(Error::NonFinite("Newton shooting step".into())),
             Err(e) => return Err(e),
         };
-        let mut lambda = 1.0;
-        let mut accepted = false;
-        for _ in 0..=MAX_LINE_SEARCH {
-            let xn: Vec<f64> = x.iter().zip(&dx).map(|(a, b)| a + lambda * b).collect();
-            let pn = int.run(&xn)?;
-            let rn = scaled_residual(&xn, &pn);
-            if rn < r {
-                (x, phi, r) = (xn, pn, rn);
-                accepted = true;
+        let damped = || damped_steps(&a, &difference(phi, &x));
+        // Size of the Newton step that is left at a state and its Φ, with the present matrix.
+        let left = |at: &[f64], phi: &[f64]| {
+            let step = factors
+                .as_ref()
+                .and_then(|lu| newton_step(lu, at, phi).ok());
+            step.map_or(f64::INFINITY, |dx| scaled_residual(&x, &moved(&x, &dx)))
+        };
+        let distance = left(&x, phi);
+        let mut accepted = None;
+        for dx in std::iter::once(dx).chain(std::iter::once_with(damped).flatten()) {
+            let xn = moved(&x, &dx);
+            let next = int.integrate(&xn, true, None)?;
+            let phi = &next.waveforms.final_state;
+            let rn = scaled_residual(&xn, phi);
+            if rn < r || left(&xn, phi) < MAX_CONTRACTION * distance {
+                accepted = Some((xn, next, rn));
                 break;
             }
-            lambda *= 0.5;
         }
-        if !accepted && from_matrices {
-            from_matrices = false;
-        } else if !accepted {
-            for _ in 0..opts.fallback_periods {
-                x = phi;
-                phi = int.run(&x)?;
-            }
-            r = scaled_residual(&x, &phi);
+        if let Some(better) = accepted {
+            (x, run, r) = better;
+            continue;
         }
+        // The next failure takes the matrix from finite differences.
+        from_matrices &= failures == 0;
+        failures += 1;
+        for _ in 0..opts.fallback_periods {
+            x = run.waveforms.final_state;
+            run = int.integrate(&x, true, None)?;
+        }
+        r = scaled_residual(&x, &run.waveforms.final_state);
     }
 }
 
@@ -595,9 +703,9 @@ fn monodromy_column(
     for _ in 0..=MAX_FD_REFINEMENTS {
         let mut xp = x.to_vec();
         xp[j] += d;
-        let pf = int.run(&xp)?;
+        let pf = int.end_state(&xp)?;
         xp[j] = x[j] - d;
-        let pb = int.run(&xp)?;
+        let pb = int.end_state(&xp)?;
         fwd = pf.iter().zip(phi).map(|(a, b)| (a - b) / d).collect();
         let bwd: Vec<f64> = phi.iter().zip(&pb).map(|(a, b)| (a - b) / d).collect();
         let diff = fwd
