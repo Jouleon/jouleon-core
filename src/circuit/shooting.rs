@@ -65,8 +65,9 @@
 //! [`Error::NoConvergence`] with the number of Newton iterations (shooting) or periods (brute
 //! force). Shooting also asks that the Newton step left at x₀ is at most 10·`ss_tol` in the same scaling:
 //! the residual underestimates the error by the factor 1/(1 − ρ) above. If it is larger, up to two such
-//! steps follow, with the matrix at hand. The second of the two periods starts at the end of the first
-//! one. The integration may then locate an event in another way and end a little further away, within
+//! steps follow, with the matrix at hand. The second of the two periods, which is the result, starts from
+//! x₀ and this last step, which costs nothing more and is closer to the solution than the end of the first
+//! period (brute force: from that end). The integration may then locate an event in another way and end a little further away, within
 //! its own tolerance `rel_tol`; if only that is in the way, the period from x₀ itself is repeated.
 //!
 //! [`PowerBalance::p_dissipated`]: super::losses::PowerBalance::p_dissipated
@@ -606,7 +607,7 @@ fn shooting(
                 .map(|dx| moved(&x, &dx));
             let left = step.as_ref().map(|xn| scaled_residual(&x, xn));
             let settled = left.is_some_and(|l| l <= CORRECTION_TOL * opts.ss_tol);
-            if let Some(xn) = step.filter(|_| !settled && corrections < MAX_CORRECTIONS) {
+            if let Some(xn) = (step.clone()).filter(|_| !settled && corrections < MAX_CORRECTIONS) {
                 corrections += 1;
                 let next = int.integrate(&xn, true, None)?;
                 let rn = scaled_residual(&xn, &next.waveforms.final_state);
@@ -616,7 +617,11 @@ fn shooting(
                 }
                 corrections = MAX_CORRECTIONS;
             }
-            let mut chk = int.check(&run, run.waveforms.final_state.clone(), int.period())?;
+            // The second period starts at the solution as far as it is known: at the end of the first one,
+            // or closer, the small step that is left away from the first start.
+            let end = step.filter(|_| settled);
+            let end = end.unwrap_or_else(|| run.waveforms.final_state.clone());
+            let mut chk = int.check(&run, end, int.period())?;
             let noise = scaled_residual(&chk.x1, &chk.x2) <= opts.rel_tol;
             if settled && noise && chk.dp <= opts.loss_tol && !chk.passed(opts) {
                 // Between x and Φ(x) lies less than the tolerance, but the integration locates an event

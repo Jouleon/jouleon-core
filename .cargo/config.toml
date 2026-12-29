@@ -2,3 +2,19 @@
 # workspace rust-version (MSRV, checked in CI). Example: uuid 1.29 needs 1.89.
 [resolver]
 incompatible-rust-versions = "fallback"
+# BEGIN scripts/workspace.sh
+[patch."https://github.com/jouleon/jouleon-fem2d"]
+jouleon-fem2d = { path = "/home/user/jouleon-fem2d" }
+[patch."https://github.com/jouleon/jouleon-library"]
+jouleon-library = { path = "/home/user/jouleon-library" }
+[patch."https://github.com/jouleon/jouleon-io"]
+jouleon-io = { path = "/home/user/jouleon-io" }
+jouleon-surrogate = { path = "/home/user/jouleon-io/jouleon-surrogate" }
+[patch."https://github.com/jouleon/jouleon-vcs"]
+jouleon-vcs = { path = "/home/user/jouleon-vcs" }
+[patch."https://github.com/jouleon/jouleon-ai"]
+jouleon-ai = { path = "/home/user/jouleon-ai" }
+jouleon-llm = { path = "/home/user/jouleon-ai/jouleon-llm" }
+[patch."https://github.com/jouleon/jouleon-mcp"]
+jouleon-mcp = { path = "/home/user/jouleon-mcp" }
+# END scripts/workspace.sh
