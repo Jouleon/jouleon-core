@@ -7,7 +7,7 @@ use crate::circuit::losses::{CircuitLosses, ElementLosses, SwitchModel};
 use crate::circuit::SwitchingResult;
 use crate::circuit::{Circuit, NodeId, Pwm, TransformerWinding, Waveform};
 use crate::losses::leakage_turn_on_factor;
-use crate::topology::PushPullOperatingPoint;
+use crate::topology::{push_pull_loop_inductance, PushPullOperatingPoint};
 use crate::{Error, Result};
 
 /// Number of devices of the push-pull template: switches a, b, then rectifiers a, b.
@@ -17,8 +17,14 @@ pub const PUSH_PULL_DEVICES: usize = 4;
 /// primary half, relative to the output inductance referred to the primary, n²·L_out
 /// (dimensionless). The mode-1 model has no leakage; 1e-3 keeps its effects small at the
 /// registry default point (commutation of the rectifiers 3 ns, 0.03 % of T; clamp loss
-/// 0.1 W, about 2 % of the device losses).
+/// 0.1 W, about 2 % of the device losses). A small ripple means a large L_out:
+/// [`PUSH_PULL_LEAKAGE_LIMIT`] ends the growth.
 pub const PUSH_PULL_LEAKAGE_FACTOR: f64 = 1e-3;
+
+/// Upper limit of the assumed leakage relative to V_in·n/(I_out·f_sw), the inductance that takes a whole
+/// period to carry the load current at V_in (dimensionless). The commutation then takes at most
+/// 0.75·5·10⁻⁴ of the period, for every ripple.
+pub const PUSH_PULL_LEAKAGE_LIMIT: f64 = 5e-4;
 
 /// Magnetizing inductance of [`PushPullTemplate::from_operating_point`], referred to one
 /// primary half, relative to n²·L_out (dimensionless): L_m = 100·n²·L_out keeps the
@@ -102,7 +108,8 @@ pub const PUSH_PULL_V_RIPPLE: f64 = 0.01;
 /// neither a turn-on energy nor a recovery. Real parts have both, as the edge takes about as long as the
 /// commutation. The template adds them to the losses with the simulated output inductor current i_L at the
 /// turn-on, as mode 1 ([`crate::topology::push_pull`]) does: E_on at i_L/n and V_in times
-/// [`leakage_turn_on_factor`] of `l_lk`, and the recovery of the outgoing rectifier at i_L/2 and 2·V_in/n.
+/// [`leakage_turn_on_factor`] of the loop inductance
+/// ([`push_pull_loop_inductance`]), and the recovery of the outgoing rectifier at i_L/2 and 2·V_in/n.
 /// The turn-off of the switches is hard. The losses agree with mode 1 at the same leakage up to
 /// the magnetizing current and the commutation intervals.
 ///
@@ -250,7 +257,8 @@ impl PushPullTemplate {
                 };
                 let e_ref = model.switching_energy(true, i_ref, v_ref, t_j[k])?;
                 let (i, v) = (i_l / self.n, self.v_in);
-                let factor = leakage_turn_on_factor(e_ref, i_ref, v_ref, i, v, self.l_lk)?;
+                let l_loop = push_pull_loop_inductance(self.l_lk);
+                let factor = leakage_turn_on_factor(e_ref, i_ref, v_ref, i, v, l_loop)?;
                 let e = factor * model.switching_energy(true, i, v, t_j[k])?;
                 add(k, name, e, false)?;
             }

@@ -61,7 +61,10 @@ pub use half_bridge::{
     HalfBridgeThermalResult,
 };
 pub use inductor::InductorWaveform;
-pub use push_pull::{push_pull_losses, PushPullLosses, PushPullOperatingPoint, PushPullWaveforms};
+pub use push_pull::{
+    push_pull_loop_inductance, push_pull_losses, PushPullLosses, PushPullOperatingPoint,
+    PushPullWaveforms,
+};
 pub use resonant::zvs_transition;
 pub use resonant::{
     PowerDirection, ResonantFha, ResonantLosses, ResonantSharedHeatsinkResult, ResonantSwitch,

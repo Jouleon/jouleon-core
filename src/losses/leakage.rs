@@ -22,8 +22,9 @@
 //! assumption. Against a switching-edge simulation of a 100 V silicon MOSFET ([`crate::circuit::detailed`],
 //! 24 V, 6 A, 3 to 100 nH) it is within 0.12 of the ratio at a gate resistance that gives the datasheet
 //! energy (`tests/push_pull_leakage.rs`). With a quarter of that gate resistance the simulated edges keep
-//! less energy than the model (0.21 instead of 0.39 at 17 nH): the estimate is then too high. The stray inductance of the datasheet's test circuit is not
-//! subtracted.
+//! less energy than the model (0.21 instead of 0.39 at 17 nH), and at 48 V and the first gate resistance 0.60
+//! instead of 0.80: the estimate is then too high, by up to 0.3 of the hard energy. The stray inductance of the
+//! datasheet's test circuit is not subtracted. `l` is the inductance of the whole commutation loop.
 
 use crate::{Error, Result};
 

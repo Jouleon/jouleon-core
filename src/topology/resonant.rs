@@ -619,14 +619,24 @@ impl Tank {
 
     /// Error of an operating point whose receiving bridge never conducts.
     pub(crate) fn no_power(&self) -> Error {
-        let m = self.gain();
-        let g_max = self.transfer((self.l_1 / self.c_1).sqrt() * 1e9);
+        // Peak of the open rectifier voltage over the driving voltage, without resistance
+        // (tests/resonant_exact.rs): L_m/(L_d + L_m)/|cos θ|, θ = T/(4·√((L_d + L_m)·C_d)).
+        let n2 = self.n * self.n;
+        let driving = match self.direction {
+            PowerDirection::Forward => Some((self.l_1, self.c_1)),
+            PowerDirection::Reverse => self.tank_2.map(|(l, c)| (n2 * l, c / n2)),
+        };
+        let g_max = driving.map_or(1.0, |(l, c)| {
+            let theta = 0.25 / (self.f_sw * ((l + self.l_m) * c).sqrt());
+            self.l_m / (l + self.l_m) / theta.cos().abs()
+        });
         Error::InvalidParameter(format!(
-            "{}: no power is transferred at f_sw = {} Hz for the voltage gain M = {m} (the \
-             receiving bridge never conducts); {}",
+            "{}: no power is transferred at f_sw = {} Hz for the voltage gain M = {} (the \
+             receiving bridge never conducts); without load the tank reaches a gain of about {g_max:.3} \
+             at this frequency, change f_sw or the voltages",
             self.name,
             self.f_sw,
-            self.unreachable_hint(m, g_max.min(m))
+            self.gain(),
         ))
     }
 

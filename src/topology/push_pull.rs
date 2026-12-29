@@ -29,8 +29,9 @@
 //!   the same commutation voltage.
 //! - Leakage at the turn-on: the load current reaches the switch through the leakage, which takes part
 //!   of V_in during the rise. [`PushPullOperatingPoint::losses_with_leakage`] scales E_on with
-//!   [`leakage_turn_on_factor`]; [`PushPullOperatingPoint::losses`] is the hard limit without leakage.
-//!   [`PushPullOperatingPoint::assumed_leakage`] is the value of the circuit template.
+//!   [`leakage_turn_on_factor`] of the loop inductance ([`push_pull_loop_inductance`]); [`PushPullOperatingPoint::losses`] is the hard limit without leakage.
+//!   [`PushPullOperatingPoint::assumed_leakage`] is the value of the circuit template. The energy of the
+//!   leakage goes to the clamp at every turn-off ([`PushPullOperatingPoint::clamp_loss`]).
 //! - Rectifier a (and b): i_L during the on-time of switch a, i_L/2 during both freewheeling
 //!   intervals (both rectifiers conduct and share the current, the ideal transformer has
 //!   zero ampere-turns), 0 during the on-time of switch b: I_avg = I_out/2,
@@ -45,6 +46,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::losses::{leakage_turn_on_factor, DiodeParams, Losses, MosfetParams};
 use crate::{Error, Result};
+
+/// Inductance in H of the loop in which the switch current commutates, for the total leakage `l_lk` (H,
+/// referred to one primary half; half of it on each primary half, l_lk/(2·n²) on each secondary half).
+///
+/// While both rectifiers conduct, i_a − i_b = n·i_p (ampere-turns) with the primary current i_p. The loop
+/// through both secondary halves gives 2·v_s = (l_lk/(2·n²))·d(i_a − i_b)/dt, so the voltage of one half is
+/// v_s = l_lk/(4·n)·di_p/dt. With n·v_s in the primary loop: V = l_lk/2·di_p/dt + l_lk/4·di_p/dt =
+/// 0.75·l_lk·di_p/dt. The same inductance resets into the clamp at the turn-off.
+pub fn push_pull_loop_inductance(l_lk: f64) -> f64 {
+    0.75 * l_lk
+}
 
 /// Operating point of the push-pull converter (SI units).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -204,19 +216,50 @@ impl PushPullOperatingPoint {
 
     /// Total leakage inductance in H, referred to one primary half, that the circuit template assumes
     /// when it is not known: 10⁻³·n²·L_out
-    /// ([`PUSH_PULL_LEAKAGE_FACTOR`](crate::circuit::templates::PUSH_PULL_LEAKAGE_FACTOR)). 0 for ΔI = 0,
-    /// where there is no output inductance to refer to.
+    /// ([`PUSH_PULL_LEAKAGE_FACTOR`](crate::circuit::templates::PUSH_PULL_LEAKAGE_FACTOR)), at most
+    /// 5·10⁻⁴·V_in·n/(I_out·f_sw)
+    /// ([`PUSH_PULL_LEAKAGE_LIMIT`](crate::circuit::templates::PUSH_PULL_LEAKAGE_LIMIT)), which also holds for
+    /// ΔI = 0. A guess: a transformer can have several times more. 0 without current and ripple.
     ///
     /// # Errors
     ///
     /// Those of [`Self::validate`].
     pub fn assumed_leakage(&self) -> Result<f64> {
         self.validate()?;
+        use crate::circuit::templates::{PUSH_PULL_LEAKAGE_FACTOR, PUSH_PULL_LEAKAGE_LIMIT};
+        let limit = PUSH_PULL_LEAKAGE_LIMIT * self.v_in * self.n / (self.i_out * self.f_sw);
         if self.i_ripple == 0.0 {
-            return Ok(0.0);
+            return Ok(if limit.is_finite() { limit } else { 0.0 });
         }
-        let factor = crate::circuit::templates::PUSH_PULL_LEAKAGE_FACTOR;
-        Ok(factor * self.n * self.n * self.output_inductance()?)
+        let l = PUSH_PULL_LEAKAGE_FACTOR * self.n * self.n * self.output_inductance()?;
+        Ok(l.min(limit))
+    }
+
+    /// Loss of the drain clamps in W for the leakage `l_lk` (H, finite, ≥ 0, referred to one primary
+    /// half): at every turn-off the loop inductance L ([`push_pull_loop_inductance`]) with the current I_off
+    /// resets against V_cl − V_in into the clamp, P = 2·f_sw·½·L·I_off²·V_cl/(V_cl − V_in) with the clamp
+    /// voltage V_cl = 3·V_in of the circuit template
+    /// ([`PUSH_PULL_CLAMP_FACTOR`](crate::circuit::templates::PUSH_PULL_CLAMP_FACTOR)·2·V_in). Not part of
+    /// the semiconductor losses.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::waveforms`], [`Error::InvalidParameter`] for an invalid `l_lk`,
+    /// [`Error::NonFinite`] for an overflow.
+    pub fn clamp_loss(&self, l_lk: f64) -> Result<f64> {
+        if !(l_lk.is_finite() && l_lk >= 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "push-pull l_lk = {l_lk} H must be finite and >= 0"
+            )));
+        }
+        let i = self.waveforms()?.i_switch_off;
+        // V_cl/(V_cl − V_in) with V_cl = k·V_in.
+        let k = 2.0 * crate::circuit::templates::PUSH_PULL_CLAMP_FACTOR;
+        let p = self.f_sw * push_pull_loop_inductance(l_lk) * i * i * k / (k - 1.0);
+        if !p.is_finite() {
+            return Err(Error::NonFinite(format!("push-pull clamp loss: {p} W")));
+        }
+        Ok(p)
     }
 
     /// Ideal waveform quantities (closed forms of the module docs, Erickson & Maksimović,
@@ -286,7 +329,7 @@ impl PushPullOperatingPoint {
 
     /// [`Self::losses`] with the total leakage inductance `l_lk` (H, finite, ≥ 0, referred to one
     /// primary half), which lowers the turn-on energy of the switches (module docs). Conduction, turn-off
-    /// and recovery do not change; the clamp loss is not part of the semiconductor losses.
+    /// and recovery do not change; the clamp loss is separate ([`Self::clamp_loss`]).
     ///
     /// # Errors
     ///
@@ -306,7 +349,8 @@ impl PushPullOperatingPoint {
             // Turn-on from the freewheeling interval (drain at V_in), turn-off against the
             // blocking voltage 2·V_in (module docs).
             let (i, v) = (w.i_switch_on, self.v_in);
-            let k_on = leakage_turn_on_factor(m.e_on_ref, m.i_ref, m.v_ref, i, v, l_lk)?;
+            let l_loop = push_pull_loop_inductance(l_lk);
+            let k_on = leakage_turn_on_factor(m.e_on_ref, m.i_ref, m.v_ref, i, v, l_loop)?;
             let e = (k_on * m.e_on_ref * w.i_switch_on * self.v_in
                 + m.e_off_ref * w.i_switch_off * w.v_switch_off)
                 / (m.i_ref * m.v_ref);

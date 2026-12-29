@@ -13,13 +13,16 @@ All notable changes to `jouleon-core` are listed here. The format follows
   `exact_losses_coupled_shared_heatsink`). The first-harmonic approximation of `losses` misses the squares of the RMS
   currents by up to a factor of three away from the resonance; it stays as an estimate.
 - `losses::leakage_turn_on_factor`: part of the hard turn-on energy that is left when the current commutates through a
-  leakage inductance. `PushPullOperatingPoint::losses_with_leakage` and `assumed_leakage` use it in mode 1,
-  `PushPullTemplate::with_leakage` sets the leakage of the circuit template.
+  leakage inductance. An estimate: within 0.12 of simulated edges at 24 V, up to 0.3 too high at 48 V or with a fast
+  gate. `PushPullOperatingPoint::losses_with_leakage` and `assumed_leakage` use it in mode 1,
+  `PushPullTemplate::with_leakage` sets the leakage of the circuit template, `clamp_loss` is the loss of the drain
+  clamps.
 
 ### Changed
 
 - The simulated push-pull (mode 3) counts the turn-on energy of the switches, lowered by the leakage, and the recovery of
   the rectifiers. Both were zero, because ideal switches commutate through a leakage at zero current.
+- The leakage that the push-pull template assumes no longer grows without limit for a small ripple.
 
 ## [3.15.0] - 2026-12-29
 

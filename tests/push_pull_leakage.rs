@@ -109,20 +109,25 @@ fn factor_matches_simulated_edges() {
     }
 }
 
-/// A faster gate (5 Ω): the voltage collapses before the current is there, and the estimate is on the
-/// safe side (too high), by less than 0.25 of the full energy.
+/// A faster gate (5 Ω) or a higher voltage (48 V): the estimate is on the safe side (too high), by less
+/// than 0.3 of the full energy. With the fast gate the voltage collapses before the current is there.
 #[test]
-fn estimate_is_conservative_for_a_fast_gate() {
-    let e_ref = e_on(50.0, 50.0, 1e-9, 5.0);
-    let e_0 = e_on(24.0, 6.0, 1e-9, 5.0);
-    for l in [6e-9, 17e-9, 60e-9] {
-        let simulated = e_on(24.0, 6.0, l, 5.0) / e_0;
-        let k = leakage_turn_on_factor(e_ref, 50.0, 50.0, 6.0, 24.0, l).unwrap();
-        println!("{:5.0} nH: edges {simulated:.3}, model {k:.3}", l * 1e9);
-        assert!(
-            k > simulated && k - simulated < 0.25,
-            "{l} H: {k} vs {simulated}"
-        );
+fn estimate_is_conservative_for_a_fast_gate_or_a_higher_voltage() {
+    for (r_g, v) in [(5.0, 24.0), (20.0, 48.0), (5.0, 48.0)] {
+        let e_ref = e_on(50.0, 50.0, 1e-9, r_g);
+        let e_0 = e_on(v, 6.0, 1e-9, r_g);
+        for l in [6e-9, 17e-9, 60e-9] {
+            let simulated = e_on(v, 6.0, l, r_g) / e_0;
+            let k = leakage_turn_on_factor(e_ref, 50.0, 50.0, 6.0, v, l).unwrap();
+            println!(
+                "{r_g} Ω, {v} V, {:2.0} nH: edges {simulated:.3}, model {k:.3}",
+                l * 1e9
+            );
+            assert!(
+                k > simulated && k - simulated < 0.3,
+                "{r_g} Ω, {v} V, {l} H: {k} vs {simulated}"
+            );
+        }
     }
 }
 
@@ -189,9 +194,10 @@ fn mode3(l_lk: f64) -> PeriodicResult {
 }
 
 /// Hand numbers at 24 V, 6 A (I_v/n) and the assumed leakage 1e-3·n²·L_out = 16.875 nH: di/dt =
-/// 50 A/24 ns·√0.12 = 0.721688 A/ns, factor 1/(1 + 16.875·0.721688/24) = 0.663378; E_on =
-/// 60 µJ·0.12·0.48·0.663378 = 2.292634 µJ, E_off = 40 µJ·(7.3333/50)·0.96 = 5.632 µJ: 0.792463 W per
-/// switch at 100 kHz.
+/// 50 A/24 ns·√0.12 = 0.721688 A/ns, loop 0.75·16.875 = 12.65625 nH, factor
+/// 1/(1 + 12.65625·0.721688/24) = 0.724336; E_on = 60 µJ·0.12·0.48·0.724336 = 2.503304 µJ, E_off =
+/// 40 µJ·(7.3333/50)·0.96 = 5.632 µJ: 0.813530 W per switch at 100 kHz.
+/// Clamp: 2·f·½·12.65625 nH·(7.3333 A)²·72/48 = 0.102094 W.
 #[test]
 fn mode_1_hand_numbers() {
     let o = op();
@@ -201,7 +207,7 @@ fn mode_1_hand_numbers() {
     let r = o
         .losses_with_leakage([&f, &f], [&d, &d], [25.0; 4], l)
         .unwrap();
-    assert!((r.switches[0].switching - 0.792_463_4).abs() < 2e-6);
+    assert!((r.switches[0].switching - 0.813_530_4).abs() < 2e-6);
     let hard = o.losses([&f, &f], [&d, &d], [25.0; 4]).unwrap();
     assert!((hard.switches[0].switching - 0.9088).abs() < 1e-9);
     assert_eq!(hard.switches[1].conduction, r.switches[1].conduction);
@@ -211,12 +217,24 @@ fn mode_1_hand_numbers() {
             .losses_with_leakage([&f, &f], [&d, &d], [25.0; 4], l)
             .is_err());
     }
-    let flat = PushPullOperatingPoint { i_ripple: 0.0, ..o };
-    assert_eq!(flat.assumed_leakage().unwrap(), 0.0);
+    assert!((o.clamp_loss(l).unwrap() - 0.102_093_75).abs() < 1e-9);
+    assert!(o.clamp_loss(f64::NAN).is_err() && o.clamp_loss(-1e-9).is_err());
+    // A small ripple does not let the assumed leakage grow: at most 5e-4·24 V·1.5/(10 A·100 kHz) = 18 nH.
+    for i_ripple in [1.0, 0.01, 0.0] {
+        let flat = PushPullOperatingPoint { i_ripple, ..o };
+        assert!((flat.assumed_leakage().unwrap() - 18e-9).abs() < 1e-20);
+    }
+    let idle = PushPullOperatingPoint {
+        i_ripple: 0.0,
+        i_out: 0.0,
+        ..o
+    };
+    assert_eq!(idle.assumed_leakage().unwrap(), 0.0);
 }
 
 /// Mode 1 and mode 3 give the same losses at the same leakage: 2 % for the magnetizing current and the
-/// commutation time (L·I_v/(n·V_in) = 25 ns of 10 µs at 100 nH). The element losses add up to the device.
+/// commutation time (0.75·L·I_v/(n·V_in) = 19 ns of 10 µs at 100 nH), and the same clamp loss. The element
+/// losses add up to the device.
 #[test]
 fn both_modes_agree_over_the_leakage() {
     let o = op();
@@ -232,6 +250,12 @@ fn both_modes_agree_over_the_leakage() {
             m.rectifiers[0],
             m.rectifiers[1],
         ];
+        let clamp = r.power("V_cl").unwrap();
+        let want = o.clamp_loss(l).unwrap();
+        assert!(
+            (clamp - want).abs() < 0.03 * want,
+            "{l} H: {clamp} vs {want}"
+        );
         for (a, b) in r.losses.devices.iter().zip(expected) {
             for (what, x, y) in [
                 ("conduction", a.losses.conduction, b.conduction),

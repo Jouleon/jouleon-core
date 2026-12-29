@@ -288,9 +288,17 @@ impl Circuit {
         let mut v_b: X = std::array::from_fn(|j| l_m * blocking[0][j]);
         v_b[3] -= 1.0;
         let a = [conducting(-1.0), blocking, conducting(1.0)];
-        let rate = a.iter().map(norm).fold(0.0, f64::max);
-        let steps = (rate / MAX_PHASE).ceil().max(16.0);
-        if !(rate.is_finite() && steps <= MAX_STEPS as f64) {
+        // Steps for the accuracy of the averages; only the rate of the states (without the column of
+        // the source voltages, large at an extreme gain) decides whether the half period is too long.
+        let states = |m: &M| {
+            let mut m = *m;
+            m.iter_mut().for_each(|row| row[N - 1] = 0.0);
+            norm(&m)
+        };
+        let rate = a.iter().map(states).fold(0.0, f64::max);
+        let full = a.iter().map(norm).fold(0.0, f64::max);
+        let steps = (full / MAX_PHASE).ceil().clamp(16.0, MAX_STEPS as f64);
+        if !(full.is_finite() && rate <= MAX_PHASE * MAX_STEPS as f64) {
             return Err(Error::InvalidParameter(format!(
                 "{}: f_sw = {} Hz is too far below the resonances of the tank for the exact steady \
                  state",

@@ -240,7 +240,8 @@ impl Lcg {
 /// Without rectifier current the driving side is the series circuit L_d + L_m, C_d on a square wave;
 /// its half-wave symmetric steady state is v_L(t) = V_d·cos(ω_1·t − θ)/cos θ with
 /// ω_1 = 1/√((L_d + L_m)·C_d) and θ = ω_1·T/4. The open rectifier voltage is L_m/(L_d + L_m)·v_L, so
-/// power flows if and only if its peak V_d·L_m/(L_d + L_m)/|cos θ| exceeds V_r.
+/// without resistance power flows if and only if its peak V_d·L_m/(L_d + L_m)/|cos θ| exceeds V_r. For
+/// θ < π/2 a resistance lowers the peak; beyond (f_sw far below the resonance) it can also raise it.
 #[test]
 fn power_balance_and_operating_range_of_random_designs() {
     let mut g = Lcg(20261229);
@@ -297,8 +298,10 @@ fn power_balance_and_operating_range_of_random_designs() {
                     "balance: {p_1} {} {loss}",
                     s.p_out
                 );
-                // The resistance only damps the no-load oscillation.
-                assert!(margin > 1.0 - 1e-6, "power below the border: {margin}");
+                assert!(
+                    margin > 1.0 - 1e-6 || theta > 0.5 * PI,
+                    "power below the border: {margin}"
+                );
             }
             Err(e) => {
                 none += 1;
