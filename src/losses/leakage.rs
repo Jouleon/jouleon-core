@@ -20,7 +20,7 @@
 //!
 //! The factor is 1 for L = 0 and goes to 0 for a large L. It is an estimate: the split of the edge is an
 //! assumption. Against a switching-edge simulation of a 100 V silicon MOSFET ([`crate::circuit::detailed`],
-//! 24 V, 6 A, 3 to 100 nH) it is within 0.1 of the ratio at a gate resistance that gives the datasheet
+//! 24 V, 6 A, 3 to 100 nH) it is within 0.12 of the ratio at a gate resistance that gives the datasheet
 //! energy (`tests/push_pull_leakage.rs`). With a quarter of that gate resistance the simulated edges keep
 //! less energy than the model (0.21 instead of 0.39 at 17 nH): the estimate is then too high. The stray inductance of the datasheet's test circuit is not
 //! subtracted.
