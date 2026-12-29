@@ -2,8 +2,10 @@
 //! [`super::bidirectional_cll`]), simulation mode 1. **An approximation**: it replaces the
 //! square-wave bridge voltages by their fundamentals and the rectifier by a resistor, so it is
 //! accurate near the series resonance and off by tens of per cent far from it (the power of a
-//! converter between two stiff DC voltages is very sensitive to the tank there). Mode 3 (the
-//! circuit templates) is the exact model of the same circuit.
+//! converter between two stiff DC voltages is very sensitive to the tank there), and it leaves out
+//! the on-resistance of the switches. [`super::resonant_exact`] solves the same circuit without
+//! both approximations: use its losses, and the FHA for a design by hand. Mode 3 (the circuit
+//! templates) agrees with the exact solution.
 //!
 //! # Model
 //!
@@ -410,6 +412,18 @@ pub struct ResonantSharedHeatsinkResult {
     pub iterations: usize,
 }
 
+/// Currents of the switches of both bridges, from the FHA or from the exact steady state.
+pub(crate) struct Switched {
+    /// RMS of the primary and of the secondary winding current in A.
+    pub i_1_rms: f64,
+    pub i_2_rms: f64,
+    /// Drain current of a driving switch at its turn-on and its turn-off in A.
+    pub i_on: f64,
+    pub i_off: f64,
+    /// Energy of the output capacitance at the turn-on of a driving switch in J.
+    pub e_oss: f64,
+}
+
 /// The tank and port data the FHA needs (all referred to the primary, SI units).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Tank {
@@ -587,11 +601,10 @@ impl Tank {
         }
     }
 
-    /// FHA result and phasors.
-    fn solve(&self) -> Result<(ResonantFha, Phasors)> {
+    /// The reverse CLL cannot step up (gain < 1 at every frequency, Hillers et al. 2012,
+    /// eq. (6)); a gain ≥ 1 needs their clamped modulation, which is not implemented.
+    pub(crate) fn check_reverse_step_up(&self) -> Result<()> {
         let m = self.gain();
-        // The reverse CLL cannot step up (gain < 1 at every frequency, Hillers et al. 2012,
-        // eq. (6)); a gain ≥ 1 needs their clamped modulation, which is not implemented.
         if self.tank_2.is_none() && self.direction == PowerDirection::Reverse && m >= 1.0 {
             return Err(Error::Unsupported(format!(
                 "bidirectional CLL reverse with V_1 > n·V_2 needs the clamped modulation \
@@ -601,6 +614,41 @@ impl Tank {
                 self.n * self.v_2
             )));
         }
+        Ok(())
+    }
+
+    /// Error of an operating point whose receiving bridge never conducts.
+    pub(crate) fn no_power(&self) -> Error {
+        let m = self.gain();
+        let g_max = self.transfer((self.l_1 / self.c_1).sqrt() * 1e9);
+        Error::InvalidParameter(format!(
+            "{}: no power is transferred at f_sw = {} Hz for the voltage gain M = {m} (the \
+             receiving bridge never conducts); {}",
+            self.name,
+            self.f_sw,
+            self.unreachable_hint(m, g_max.min(m))
+        ))
+    }
+
+    /// FHA currents (A) and series capacitor voltages (V) of the driving and the receiving side at
+    /// θ = 0, referred to the primary: [i_d, i_r, v_d, v_r]; `None` without an FHA operating point.
+    pub(crate) fn driving_start(&self) -> Option<[f64; 4]> {
+        let (_, p) = self.solve().ok()?;
+        let w = self.omega();
+        let one = Some(self.c_1);
+        let two = self.tank_2.map(|(_, c)| c / (self.n * self.n));
+        let (c_d, c_r) = match self.direction {
+            PowerDirection::Forward => (one, two),
+            PowerDirection::Reverse => (two, one),
+        };
+        let v = |i: C, c: Option<f64>| c.map_or(0.0, |c| i.div(C(0.0, w * c)).1);
+        Some([p.i_d.1, p.i_r.1, v(p.i_d, c_d), v(p.i_r, c_r)])
+    }
+
+    /// FHA result and phasors.
+    fn solve(&self) -> Result<(ResonantFha, Phasors)> {
+        self.check_reverse_step_up()?;
+        let m = self.gain();
         let z0 = (self.l_1 / self.c_1).sqrt();
         // Bisection on u = ln R over 18 decades around Z_0 for |H(R)| = M; |H| rises with R.
         let g = |u: f64| self.transfer(u.exp()) - m;
@@ -708,28 +756,45 @@ impl Tank {
             }
             None => None,
         };
-        let i_rms_1 = fha.i_1_rms / 2f64.sqrt();
-        let i_rms_2 = fha.i_2_rms / 2f64.sqrt();
+        let switched = Switched {
+            i_1_rms: fha.i_1_rms,
+            i_2_rms: fha.i_2_rms,
+            i_on: fha.i_switched,
+            i_off: fha.i_turn_off,
+            // Capacitive turn-on after an incomplete ZVS transition (inductive only).
+            e_oss: zvs.filter(|_| fha.phi > 0.0).map_or(0.0, |z| z.e_on),
+        };
+        Ok(ResonantLosses {
+            fha,
+            switches: self.switch_losses(switches, t_j, &switched)?,
+            zvs,
+        })
+    }
+
+    /// Losses of the eight switches with the currents `s` at junction temperatures `t_j` (°C).
+    pub(crate) fn switch_losses(
+        &self,
+        switches: &[MosfetParams],
+        t_j: &[f64],
+        s: &Switched,
+    ) -> Result<Vec<ResonantSwitch>> {
+        let reverse = self.direction == PowerDirection::Reverse;
         let mut out = Vec::with_capacity(RESONANT_SWITCHES);
         for (k, (fet, &t)) in switches.iter().zip(t_j).enumerate() {
             let primary = k < 4;
-            let (i_rms, v) = if primary {
-                (i_rms_1, self.v_1)
+            let (i_winding, v) = if primary {
+                (s.i_1_rms, self.v_1)
             } else {
-                (i_rms_2, self.v_2)
+                (s.i_2_rms, self.v_2)
             };
+            let i_rms = i_winding / 2f64.sqrt();
             let driving = primary != reverse;
             let (i_on, i_off, sw) = if driving {
-                let (i_on, i_off) = (fha.i_switched, fha.i_turn_off);
                 // Turn-off loss for a forward current, hard turn-on loss for a forward
                 // current at turn-on (capacitive operation, φ < 0); module docs.
-                let e = fet.e_off_ref * i_off.max(0.0) + fet.e_on_ref * i_on.max(0.0);
-                let mut sw = self.f_sw * e / fet.i_ref * (v / fet.v_ref);
-                // Capacitive turn-on after an incomplete ZVS transition (inductive only).
-                if let Some(z) = zvs.filter(|_| fha.phi > 0.0) {
-                    sw += self.f_sw * z.e_on;
-                }
-                (i_on, i_off, sw)
+                let e = fet.e_off_ref * s.i_off.max(0.0) + fet.e_on_ref * s.i_on.max(0.0);
+                let hard = self.f_sw * e / fet.i_ref * (v / fet.v_ref);
+                (s.i_on, s.i_off, hard + self.f_sw * s.e_oss)
             } else {
                 (0.0, 0.0, 0.0)
             };
@@ -743,17 +808,11 @@ impl Tank {
                 },
             });
         }
-        let res = ResonantLosses {
-            fha,
-            switches: out,
-            zvs,
-        };
-        if res
-            .switches
+        if out
             .iter()
             .all(|s| s.losses.conduction.is_finite() && s.losses.switching.is_finite())
         {
-            Ok(res)
+            Ok(out)
         } else {
             Err(Error::InvalidParameter(format!(
                 "{}: losses are not finite (overflow)",
@@ -792,6 +851,18 @@ impl Tank {
         })
     }
 
+    /// The heat sink carries the eight switches.
+    pub(crate) fn check_heatsink(&self, heatsink: &SharedHeatsink) -> Result<()> {
+        if heatsink.devices.len() == RESONANT_SWITCHES {
+            return Ok(());
+        }
+        Err(Error::InvalidParameter(format!(
+            "{} heat sink needs {RESONANT_SWITCHES} devices (primary, then secondary bridge), got {}",
+            self.name,
+            heatsink.devices.len()
+        )))
+    }
+
     /// Losses with all switches on one shared heat sink (device k = switch position k).
     pub(crate) fn losses_coupled_shared_heatsink(
         &self,
@@ -801,14 +872,7 @@ impl Tank {
         options: &FixedPointOptions,
     ) -> Result<ResonantSharedHeatsinkResult> {
         check_switches(self.name, switches, &[t_ambient; RESONANT_SWITCHES])?;
-        if heatsink.devices.len() != RESONANT_SWITCHES {
-            return Err(Error::InvalidParameter(format!(
-                "{} heat sink needs {RESONANT_SWITCHES} devices (primary, then secondary \
-                 bridge), got {}",
-                self.name,
-                heatsink.devices.len()
-            )));
-        }
+        self.check_heatsink(heatsink)?;
         let (temperatures, res) = heatsink.solve_coupled(
             |t| Ok(self.losses(switches, t)?.switch_totals()),
             t_ambient,
@@ -822,7 +886,7 @@ impl Tank {
     }
 }
 
-fn check_len(name: &str, what: &str, len: usize) -> Result<()> {
+pub(crate) fn check_len(name: &str, what: &str, len: usize) -> Result<()> {
     if len == RESONANT_SWITCHES {
         Ok(())
     } else {
@@ -833,7 +897,7 @@ fn check_len(name: &str, what: &str, len: usize) -> Result<()> {
 }
 
 /// Validates the switches and their junction temperatures (°C).
-fn check_switches(name: &str, switches: &[MosfetParams], t_j: &[f64]) -> Result<()> {
+pub(crate) fn check_switches(name: &str, switches: &[MosfetParams], t_j: &[f64]) -> Result<()> {
     check_len(name, "switches", switches.len())?;
     check_len(name, "t_j", t_j.len())?;
     for (k, (fet, &t)) in switches.iter().zip(t_j).enumerate() {

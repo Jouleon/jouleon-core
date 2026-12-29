@@ -27,6 +27,10 @@ use super::resonant::{
     check_positive, resonant_frequency, PowerDirection, ResonantFha, ResonantLosses,
     ResonantSharedHeatsinkResult, ResonantThermalResult, Tank, ZvsTransition,
 };
+use super::resonant_exact::{
+    ResonantExactLosses, ResonantExactSharedHeatsinkResult, ResonantExactThermalResult,
+    ResonantSteadyState,
+};
 use crate::coupling::FixedPointOptions;
 use crate::losses::MosfetParams;
 use crate::thermal::SharedHeatsink;
@@ -142,7 +146,70 @@ impl BidirectionalCllOperatingPoint {
         Ok(self.fha()?.p_out)
     }
 
-    /// Mode-1 losses of the [`RESONANT_SWITCHES`](super::RESONANT_SWITCHES) switches (`switches` in position order) at
+    /// Exact periodic steady state ([`super::resonant_exact`]) with the resistance of the current path
+    /// through each bridge in Ω (finite, ≥ 0; two switches in series, 2·R_DS(on)): `r_primary`, and
+    /// `r_secondary` on the secondary side.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::InvalidParameter`] for an invalid operating point or resistance, or when no
+    /// power is transferred at this f_sw; [`crate::Error::NoConvergence`] without a steady state;
+    /// [`crate::Error::Unsupported`] in reverse with V_1/(n·V_2) ≥ 1 (see [`Self::fha`]).
+    pub fn steady_state(&self, r_primary: f64, r_secondary: f64) -> Result<ResonantSteadyState> {
+        Ok(self.tank()?.exact(r_primary, r_secondary)?.0)
+    }
+
+    /// Mode-1 losses of the [`RESONANT_SWITCHES`](super::RESONANT_SWITCHES) switches (`switches` in
+    /// position order) at junction temperatures `t_j` (°C, one per switch) from the exact steady state
+    /// with their on-resistances ([`super::resonant_exact`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::steady_state`] and of the arguments as for [`Self::losses`].
+    pub fn exact_losses(
+        &self,
+        switches: &[MosfetParams],
+        t_j: &[f64],
+    ) -> Result<ResonantExactLosses> {
+        self.tank()?.exact_losses(switches, t_j)
+    }
+
+    /// [`Self::exact_losses`] with each switch on its own thermal path `r_th_ja` (K/W, finite and > 0)
+    /// to ambient `t_ambient` (°C), solved with `options`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::exact_losses`] and of the fixed point ([`crate::Error::ThermalRunaway`],
+    /// [`crate::Error::NoConvergence`]).
+    pub fn exact_losses_coupled(
+        &self,
+        switches: &[MosfetParams],
+        r_th_ja: &[f64],
+        t_ambient: f64,
+        options: &FixedPointOptions,
+    ) -> Result<ResonantExactThermalResult> {
+        self.tank()?
+            .exact_losses_coupled(switches, r_th_ja, t_ambient, options)
+    }
+
+    /// [`Self::exact_losses`] with all switches on one shared heat sink (device k = switch position k),
+    /// from ambient `t_ambient` (°C) with `options`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::exact_losses_coupled`], and a heat sink with another device count.
+    pub fn exact_losses_coupled_shared_heatsink(
+        &self,
+        switches: &[MosfetParams],
+        heatsink: &SharedHeatsink,
+        t_ambient: f64,
+        options: &FixedPointOptions,
+    ) -> Result<ResonantExactSharedHeatsinkResult> {
+        self.tank()?
+            .exact_losses_coupled_shared_heatsink(switches, heatsink, t_ambient, options)
+    }
+
+    /// FHA losses (an estimate, [`Self::exact_losses`] is the better model) of the [`RESONANT_SWITCHES`](super::RESONANT_SWITCHES) switches (`switches` in position order) at
     /// junction temperatures `t_j` (°C, one per switch): conduction I_rms²·R_DS(on)(T_j),
     /// switching of the driving bridge at the FHA tank current of the switching instants
     /// (module docs of [`super::resonant`]).

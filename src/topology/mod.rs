@@ -30,6 +30,7 @@ pub mod half_bridge;
 pub mod inductor;
 pub mod push_pull;
 pub mod resonant;
+pub mod resonant_exact;
 
 pub use b6::{sine_half_wave_factor, B6Losses, B6OperatingPoint, B6ThermalResult, B6_SWITCHES};
 pub use bidirectional_cll::BidirectionalCllOperatingPoint;
@@ -66,6 +67,10 @@ pub use resonant::{
     PowerDirection, ResonantFha, ResonantLosses, ResonantSharedHeatsinkResult, ResonantSwitch,
     ResonantThermalResult, ZvsResult, ZvsTransition, RESONANT_SWITCHES, ZVS_MARGIN_UNCERTAIN_HIGH,
     ZVS_MARGIN_UNCERTAIN_LOW,
+};
+pub use resonant_exact::{
+    ResonantExactLosses, ResonantExactSharedHeatsinkResult, ResonantExactThermalResult,
+    ResonantSteadyState,
 };
 
 use crate::thermal::SharedHeatsink;
