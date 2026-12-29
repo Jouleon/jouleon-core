@@ -385,6 +385,9 @@ struct Phasors {
 /// `observer` gets the progress ([`Progress::t`] is the time in the current integration) and may
 /// stop the calculation ([`Error::Cancelled`]).
 ///
+/// Non-linear inductors and capacitors must be linearised before
+/// ([`Circuit::linearized_in_steady_state`]).
+///
 /// Errors: [`Error::Unsupported`] for a period longer than 1/[`F_0_MIN`], a source that is not constant and a
 /// circuit without switches; [`Error::InvalidParameter`] for a cable or an element that does not fit the
 /// circuit, invalid options or models, and a run of more than 3 million time steps; those of the simulations.
@@ -401,6 +404,7 @@ pub fn source_currents(
             "the period must be finite and > 0 s, got {period}"
         )));
     }
+    c.reject_nonlinear()?;
     if period * F_0_MIN > 1.0 + 1e-6 {
         return Err(Error::Unsupported(format!(
             "currents up to 300 MHz of a circuit whose waveforms repeat with {:.4} Hz, less than \

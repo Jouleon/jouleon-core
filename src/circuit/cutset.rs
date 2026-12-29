@@ -17,13 +17,13 @@ pub(super) struct CutLaw {
     pub sources: Vec<(usize, f64)>,
 }
 
-fn is_inductive(k: &ElementKind) -> bool {
-    matches!(
-        k,
-        ElementKind::Inductor { .. }
-            | ElementKind::Transformer { .. }
-            | ElementKind::Winding { .. }
-    )
+/// True for inductors and transformer windings.
+pub(super) fn is_inductive(k: &ElementKind) -> bool {
+    k.is_inductor()
+        || matches!(
+            k,
+            ElementKind::Transformer { .. } | ElementKind::Winding { .. }
+        )
 }
 
 /// The cut laws of `c`, one for each part that inductive elements and current sources alone connect to

@@ -23,7 +23,10 @@
 
 use super::lu::Lu;
 use super::transformer::{find, union};
-use super::{Circuit, Control, ElementKind, Progress, SwitchingOptions, SwitchingResult, Waveform};
+use super::{
+    Circuit, Control, ElementKind, Progress, ReactiveCurve, SwitchingOptions, SwitchingResult,
+    Waveform,
+};
 use crate::{Error, Result};
 
 /// Most segments of a period (count); more point to chattering, where finite differences are not
@@ -154,13 +157,20 @@ impl Matrix {
 /// the values of the start state.
 ///
 /// Sources of a current count as a connection, because they change the charge.
-fn conserved(c: &Circuit) -> Vec<Vec<f64>> {
+///
+/// For non-linear elements the sums of the charges q(v) and fluxes ψ(i) are conserved; `end` is the
+/// state at which they are linearised (weights C(v), L(i)).
+fn conserved(c: &Circuit, end: &[f64]) -> Vec<Vec<f64>> {
+    let weight = |k: usize, e: &super::Element| {
+        let x = end.get(k).copied().unwrap_or(0.0);
+        e.kind.incremental(x).unwrap_or(0.0)
+    };
     let states: Vec<_> = c.elements.iter().filter(|e| e.is_state()).collect();
     let nodes = c.nodes.len() + 1;
     let mut laws = Vec::new();
     let mut part: Vec<usize> = (0..nodes).collect();
     for e in &c.elements {
-        if !matches!(e.kind, ElementKind::Capacitor { .. }) {
+        if !e.kind.is_capacitor() {
             union(&mut part, e.a.0, e.b.0);
         }
     }
@@ -171,13 +181,14 @@ fn conserved(c: &Circuit) -> Vec<Vec<f64>> {
         }
         let law: Vec<f64> = states
             .iter()
-            .map(|e| match e.kind {
-                ElementKind::Capacitor { c, .. } => {
-                    let inside =
-                        |n: usize, part: &mut Vec<usize>| f64::from(u8::from(find(part, n) == p));
-                    c * (inside(e.a.0, &mut part) - inside(e.b.0, &mut part))
+            .enumerate()
+            .map(|(k, e)| {
+                if !e.kind.is_capacitor() {
+                    return 0.0;
                 }
-                _ => 0.0,
+                let inside =
+                    |n: usize, part: &mut Vec<usize>| f64::from(u8::from(find(part, n) == p));
+                weight(k, e) * (inside(e.a.0, &mut part) - inside(e.b.0, &mut part))
             })
             .collect();
         if square(&law) > 0.0 {
@@ -190,7 +201,7 @@ fn conserved(c: &Circuit) -> Vec<Vec<f64>> {
     let mut edges: Vec<Vec<(usize, usize, f64)>> = vec![Vec::new(); nodes];
     let mut closing = Vec::new();
     for (j, e) in states.iter().enumerate() {
-        if matches!(e.kind, ElementKind::Inductor { .. }) && e.a != e.b {
+        if e.kind.is_inductor() && e.a != e.b {
             if find(&mut tree, e.a.0) == find(&mut tree, e.b.0) {
                 closing.push((j, e.a.0, e.b.0));
             } else {
@@ -236,9 +247,9 @@ fn conserved(c: &Circuit) -> Vec<Vec<f64>> {
                 to = above;
             }
         }
-        for (y, e) in law.iter_mut().zip(&states) {
-            if let ElementKind::Inductor { l, .. } = e.kind {
-                *y *= l;
+        for (k, (y, e)) in law.iter_mut().zip(&states).enumerate() {
+            if e.kind.is_inductor() {
+                *y *= weight(k, e);
             }
         }
         laws.push(law);
@@ -256,12 +267,26 @@ struct PeriodMap {
     laws: Vec<Vec<f64>>,
 }
 
+/// Switch states, and segments of the characteristics of the non-linear elements in element order.
+type Piece = (Vec<bool>, Vec<usize>);
+
+/// A non-linear element at the crossing of a point of its characteristic: state index, the state there
+/// and the ratio of the slopes before and after it.
+struct Crossing {
+    state: usize,
+    x: f64,
+    ratio: f64,
+}
+
 /// Collects the switching states of a period, given as one or more runs that follow each other.
 struct MapBuilder<'a> {
     c: &'a Circuit,
     m: Option<Matrix>,
-    /// State matrices of the switching states that have occurred.
-    matrices: Vec<(Vec<bool>, Matrix)>,
+    /// State matrices of the switching states and segments of the non-linear elements that have
+    /// occurred.
+    matrices: Vec<(Piece, Matrix)>,
+    /// Last state of the runs so far.
+    end: Vec<f64>,
     loops: Vec<Vec<f64>>,
     segments: usize,
     max_segments: usize,
@@ -273,6 +298,7 @@ impl<'a> MapBuilder<'a> {
             c,
             m: None,
             matrices: Vec::new(),
+            end: Vec::new(),
             loops: Vec::new(),
             segments: 0,
             max_segments,
@@ -291,16 +317,59 @@ impl<'a> MapBuilder<'a> {
                 .map(|s| s.get(k).copied().unwrap_or(false))
                 .collect()
         };
-        let mut segments: Vec<(Vec<bool>, f64)> = Vec::new();
+        // Non-linear elements: (state index, characteristic, waveform of the state).
+        let c = self.c;
+        let curves: Vec<(usize, &ReactiveCurve, Vec<f64>)> = run
+            .state_elements
+            .iter()
+            .enumerate()
+            .filter_map(|(q, &j)| {
+                let kind = &c.elements[j].kind;
+                let x = if kind.is_capacitor() {
+                    run.element_voltage(c, j)
+                } else {
+                    run.element_currents[j].clone()
+                };
+                Some((q, kind.curve()?, x))
+            })
+            .collect();
+        let mut segments: Vec<(Piece, f64, Option<Crossing>)> = Vec::new();
         for k in 1..run.times.len() {
             let dt = run.times[k] - run.times[k - 1];
             if dt <= 0.0 {
                 continue;
             }
-            let on = state(k);
+            // Points of the characteristics that the step crosses, on the straight line between its
+            // ends: (fraction of the step, element, segment after it, crossing).
+            let mut crossed = Vec::new();
+            for (q, (state, curve, x)) in curves.iter().enumerate() {
+                let (x0, x1) = (x[k - 1], x[k]);
+                let (mut s, last) = (curve.segment_at(x0), curve.segment_at(x1));
+                while s != last {
+                    let next = if s < last { s + 1 } else { s - 1 };
+                    let x = curve.x[s.max(next)];
+                    let ratio = curve.slope(s) / curve.slope(next);
+                    let f = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                    let state = *state;
+                    crossed.push((f, q, next, Crossing { state, x, ratio }));
+                    s = next;
+                }
+            }
+            crossed.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut piece: Piece = (
+                state(k),
+                curves.iter().map(|c| c.1.segment_at(c.2[k - 1])).collect(),
+            );
+            let mut from = 0.0;
+            for (f, q, next, crossing) in crossed {
+                segments.push((piece.clone(), (f - from) * dt, Some(crossing)));
+                piece.1[q] = next;
+                from = f;
+            }
+            let rest = (1.0 - from) * dt;
             match segments.last_mut() {
-                Some((last, t)) if *last == on => *t += dt,
-                _ => segments.push((on, dt)),
+                Some((last, t, None)) if *last == piece => *t += rest,
+                _ => segments.push((piece, rest, None)),
             }
             if self.segments + segments.len() > self.max_segments {
                 return Err(Error::Unsupported(format!(
@@ -311,11 +380,12 @@ impl<'a> MapBuilder<'a> {
         }
         self.segments += segments.len();
         let mut m = self.m.take().unwrap_or_else(|| Matrix::identity(n + 1));
-        for (on, dt) in segments {
-            let k = match self.matrices.iter().position(|(o, _)| *o == on) {
+        self.end.clone_from(&run.final_state);
+        for (piece, dt, crossing) in segments {
+            let k = match self.matrices.iter().position(|(o, _)| *o == piece) {
                 Some(k) => k,
                 None => {
-                    let e = self.c.state_equations(&on, run.abs_tol)?;
+                    let e = self.c.state_equations(&piece.0, &piece.1, run.abs_tol)?;
                     self.loops = e.laws;
                     // d/dt [x; 1] = [A b; 0 0]·[x; 1].
                     let mut a = Vec::with_capacity((n + 1) * (n + 1));
@@ -324,11 +394,20 @@ impl<'a> MapBuilder<'a> {
                         a.push(*b);
                     }
                     a.resize((n + 1) * (n + 1), 0.0);
-                    self.matrices.push((on, Matrix { n: n + 1, a }));
+                    self.matrices.push((piece, Matrix { n: n + 1, a }));
                     self.matrices.len() - 1
                 }
             };
             m = self.matrices[k].1.exp(dt)?.times(&m);
+            if let Some(c) = crossing {
+                // The flux or charge has no corner at this instant, so a small deviation of it goes
+                // on unchanged and the deviation of x changes with the slope:
+                // x − x_c → (k₋/k₊)·(x − x_c) (saltation matrix; Leine & Nijmeijer, *Dynamics and
+                // Bifurcations of Non-Smooth Mechanical Systems*, 2004, ch. 7).
+                let row = &mut m.a[c.state * (n + 1)..(c.state + 1) * (n + 1)];
+                row.iter_mut().for_each(|v| *v *= c.ratio);
+                row[n] += (1.0 - c.ratio) * c.x;
+            }
         }
         self.m = Some(m);
         Ok(())
@@ -338,7 +417,7 @@ impl<'a> MapBuilder<'a> {
         let m = self
             .m
             .ok_or_else(|| Error::InvalidParameter("a period without a run".into()))?;
-        let mut laws = conserved(self.c);
+        let mut laws = conserved(self.c, &self.end);
         laws.extend(self.loops);
         Ok(PeriodMap {
             n: m.n - 1,
@@ -501,7 +580,7 @@ fn start_state(c: &Circuit, run: &SwitchingResult) -> Vec<f64> {
     run.state_elements
         .iter()
         .map(|&j| match &c.elements[j] {
-            e if matches!(e.kind, ElementKind::Capacitor { .. }) => at(e.a) - at(e.b),
+            e if e.kind.is_capacitor() => at(e.a) - at(e.b),
             _ => run.element_currents[j][0],
         })
         .collect()

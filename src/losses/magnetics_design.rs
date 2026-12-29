@@ -423,7 +423,42 @@ pub enum PermeabilityBias {
     },
 }
 
+/// Points of the table of [`PermeabilityBias::from_saturation`] (count).
+const SATURATION_POINTS: usize = 200;
+
 impl PermeabilityBias {
+    /// Roll-off of a material with the initial relative permeability `mu_r` (finite, > 1) that is known
+    /// only by its saturation flux density `b_sat` in T (finite, > 0), e.g. a ferrite:
+    /// B(H) = μ0·H + B_sat·tanh((μ_r − 1)·μ0·H/B_sat), so that
+    /// ratio(H) = (1 + (μ_r − 1)/cosh²((μ_r − 1)·μ0·H/B_sat))/μ_r, down to 1/μ_r (air) in full
+    /// saturation. The hyperbolic tangent is the
+    /// Brillouin function of the spin ½, a common shape for a magnetisation curve without hysteresis;
+    /// the bend of a real material can be softer. With an air gap the knee
+    /// of the inductance depends on `b_sat` and hardly on this shape.
+    ///
+    /// Errors: [`Error::InvalidParameter`] for values outside these ranges.
+    pub fn from_saturation(mu_r: f64, b_sat: f64) -> Result<Self> {
+        check_positive("saturation flux density (T)", b_sat)?;
+        if !(mu_r.is_finite() && mu_r > 1.0) {
+            return Err(Error::InvalidParameter(format!(
+                "relative permeability must be finite and > 1, got {mu_r}"
+            )));
+        }
+        let chi = mu_r - 1.0;
+        // At the end of the table 1/cosh² is so small that χ/cosh² is 10⁻⁶ of 1.
+        let x_max = (4.0e6 * chi.max(1.0)).ln() / 2.0;
+        let (mut h, mut ratio) = (Vec::new(), Vec::new());
+        for k in 0..=SATURATION_POINTS {
+            let x = x_max * k as f64 / SATURATION_POINTS as f64;
+            h.push(x * b_sat / (chi * MU_0));
+            ratio.push((1.0 + chi / x.cosh().powi(2)) / mu_r);
+        }
+        ratio[0] = 1.0;
+        let bias = PermeabilityBias::Table { h, ratio };
+        bias.validate()?;
+        Ok(bias)
+    }
+
     /// Checks the ranges stated on the variants.
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -2088,6 +2123,39 @@ mod tests {
         }
         // The value outside the table is still the end value.
         assert_eq!(m.b_sat_at(130.0).unwrap(), 0.4);
+    }
+
+    /// The table against its closed form, and the two limits of a gapped core that do not depend on the
+    /// shape of the knee: the reluctance formula at low current, air alone in full saturation.
+    #[test]
+    fn roll_off_from_the_saturation_flux_density() {
+        let (mu_r, b_sat) = (2200.0, 0.39);
+        let bias = PermeabilityBias::from_saturation(mu_r, b_sat).unwrap();
+        for h in [0.0, 10.0, 60.0, 150.0, 400.0, 1200.0, 1e5] {
+            let want = MU_0 * h + b_sat * ((mu_r - 1.0) * MU_0 * h / b_sat).tanh();
+            let got = bias.b(mu_r, h);
+            assert!((got - want).abs() <= 1e-3 * want, "{h}: {got} {want}");
+        }
+        let path = crate::passives::MagneticPath {
+            a_e: 100e-6,
+            l_e: 0.08,
+            mu_r,
+            l_g: 1e-3,
+            fringing_window: None,
+        };
+        let n = 20u32;
+        let l = |i: f64| path.inductance_at_current(n, &bias, i).unwrap();
+        let k = f64::from(n).powi(2) * MU_0 * path.a_e;
+        let l_0 = k / (0.079 / mu_r + 1e-3);
+        // The core reaches B_sat at i = B_sat·A_e·N/L (the gap takes almost all ampere-turns).
+        let i_sat = b_sat * path.a_e * f64::from(n) / l_0;
+        assert!((l(0.0).l_incremental / l_0 - 1.0).abs() < 1e-9);
+        assert!((l(0.5 * i_sat).l_incremental / l_0 - 1.0).abs() < 0.02);
+        assert!((l(i_sat).b / b_sat - 1.0).abs() < 0.05);
+        assert!((l(20.0 * i_sat).l_incremental / (k / 0.08) - 1.0).abs() < 1e-3);
+        for (mu_r, b_sat) in [(1.0, 0.4), (f64::NAN, 0.4), (2000.0, 0.0)] {
+            assert!(PermeabilityBias::from_saturation(mu_r, b_sat).is_err());
+        }
     }
 
     #[test]

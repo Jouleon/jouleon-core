@@ -257,6 +257,22 @@ impl DetailWindow {
                 )));
             }
             let mut e = e.clone();
+            // A window is short: a non-linear inductor or capacitor has its incremental value at t0.
+            if e.kind.curve().is_some() {
+                let inductor = e.kind.is_inductor();
+                let x = if inductor {
+                    run.value_at(&run.element_currents[j], t0)
+                } else {
+                    run.value_at(&run.element_voltage(c, j), t0)
+                };
+                if let Some(k) = e.kind.incremental(x) {
+                    e.kind = if inductor {
+                        ElementKind::Inductor { l: k, i0: x }
+                    } else {
+                        ElementKind::Capacitor { c: k, v0: x }
+                    };
+                }
+            }
             match &mut e.kind {
                 ElementKind::Capacitor { v0, .. } => {
                     *v0 = run.value_at(&run.element_voltage(c, j), t0)
