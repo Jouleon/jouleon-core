@@ -80,9 +80,9 @@ impl LinearMap {
     pub fn apply(&self, u: &[f64], out: &mut [f64]) {
         out.fill(0.0);
         // Four columns at a time: one pass over `out` instead of four.
-        let mut inputs = self.inputs.chunks_exact(4);
+        let (inputs, rest_inputs) = self.inputs.as_chunks::<4>();
         let mut columns = self.values.chunks_exact(4 * self.rows);
-        for (k, c) in (&mut inputs).zip(&mut columns) {
+        for (k, c) in inputs.iter().zip(&mut columns) {
             let u = [u[k[0]], u[k[1]], u[k[2]], u[k[3]]];
             let (c0, c) = c.split_at(self.rows);
             let (c1, c) = c.split_at(self.rows);
@@ -93,7 +93,7 @@ impl LinearMap {
             }
         }
         let rest = columns.remainder().chunks_exact(self.rows.max(1));
-        for (&k, c) in inputs.remainder().iter().zip(rest) {
+        for (&k, c) in rest_inputs.iter().zip(rest) {
             for (o, a) in out.iter_mut().zip(c) {
                 *o += a * u[k];
             }
