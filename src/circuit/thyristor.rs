@@ -52,7 +52,11 @@ pub struct TurnOff {
     /// End of the current in s.
     pub t: f64,
     /// Hold-off time in s: from the end of the current until the voltage anode to cathode becomes
-    /// positive. `None` if that is not within the waveforms.
+    /// positive again. `None` if that is not within the waveforms.
+    ///
+    /// The voltage starts at the on-state voltage of the last instant, about V_T0, for example with an
+    /// RC snubber or a resistive load; that remainder does not count as long as it stays below V_T0,
+    /// with which the thyristor cannot conduct.
     pub hold_off: Option<f64>,
     /// Turn-off time t_q of the thyristor in s, 0 if it is not known.
     pub t_q: f64,
@@ -70,7 +74,7 @@ pub struct TurnOff {
 pub fn turn_offs(c: &Circuit, res: &SwitchingResult, periodic: bool) -> Result<Vec<TurnOff>> {
     let mut out = Vec::new();
     for (j, e) in c.elements.iter().enumerate() {
-        let ElementKind::Thyristor { t_q, .. } = e.kind else {
+        let ElementKind::Thyristor { t_q, v_t0, .. } = e.kind else {
             continue;
         };
         let (n, on) = (res.times.len(), res.on_states.get(j));
@@ -99,12 +103,13 @@ pub fn turn_offs(c: &Circuit, res: &SwitchingResult, periodic: bool) -> Result<V
             v: v[0].iter().zip(&v[1]).map(|(a, b)| a - b).collect(),
             on,
             abs_tol: res.abs_tol,
+            v_t0,
         };
         let span = res.times[n - 1] - res.times[0];
         for ev in res.events.iter().filter(|ev| ev.element == j && !ev.on) {
             // The point after the event: the second one at its time.
             let from = res.times.partition_point(|&t| t <= ev.t).max(1) - 1;
-            let end = match forward.first(from) {
+            let end = match forward.after_turn_off(from) {
                 None if periodic => forward.first(0).map(|t| t + span),
                 end => end,
             };
@@ -130,9 +135,22 @@ struct Forward<'a> {
     on: &'a [bool],
     /// Voltage in V up to which the voltage counts as zero.
     abs_tol: f64,
+    /// Threshold voltage V_T0 of the thyristor in V.
+    v_t0: f64,
 }
 
 impl Forward<'_> {
+    /// Time in s of the forward voltage after a turn-off at the point `from`, without the remainder of
+    /// the on-state voltage.
+    fn after_turn_off(&self, from: usize) -> Option<f64> {
+        // The located end of the current leaves a small rest of it, hence 1 % more.
+        let limit = 1.01 * self.v_t0 + self.abs_tol;
+        let end = (from..self.times.len()).find(|&p| {
+            self.v[p] <= self.abs_tol || self.v[p] > limit || (p > from && self.on[p])
+        })?;
+        self.first(end)
+    }
+
     /// Time in s of the first forward voltage from the point `from` on, linear between the points.
     fn first(&self, from: usize) -> Option<f64> {
         let p = (from..self.times.len())

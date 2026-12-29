@@ -13,7 +13,8 @@ All notable changes to `jouleon-core` are listed here. The format follows
   (hysteresis, zero-current detection, peak current with slope compensation), and
   `ControlSignal::JunctionTemperature` feeds back a junction temperature.
 - `ElementKind::Thyristor` with `Circuit::thyristor`, firing pulses relative to a line voltage (`Pwm::firing`), its
-  conduction loss, and `circuit::thyristor::turn_offs`: hold-off times compared with the turn-off time t_q.
+  conduction loss, and `circuit::thyristor::turn_offs`: hold-off times compared with the turn-off time t_q. The rest of
+  the on-state voltage after the end of the current (resistive load, RC snubber) is no forward voltage.
 - `circuit::frequency_response`: small-signal response of a switched circuit around its periodic steady state, without
   averaging, from a source, duty cycle, phase shift or frequency to any voltage or current; input and output impedance;
   `loop_gain` measures the loop gain with any controller, and `LoopMargins` gives crossover and margins.

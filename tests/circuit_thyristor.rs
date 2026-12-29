@@ -247,6 +247,45 @@ fn three_phase_bridge_with_line_inductance_has_the_commutation_notch() {
     }
 }
 
+/// Half-wave rectifier with V_T0 on a resistor, also with an RC snubber: the current ends at V̂·sin(ω·t) = V_T0,
+/// the thyristor keeps this voltage and loses it until the zero crossing. The hold-off time ends at the
+/// next one, (π + asin(V_T0/V̂))/ω later; the snubber (time constant 0.2 µs) moves it by less than 1 µs.
+#[test]
+fn the_rest_of_the_on_state_voltage_is_no_forward_voltage() {
+    let (v_peak, v_t0) = (20.0f64, 1.0f64);
+    let alpha = 1.0;
+    let gamma = PI + (v_t0 / v_peak).asin();
+    for (snubber, t_q, violated) in [
+        (false, 0.95 * gamma / OMEGA, false),
+        (true, 0.95 * gamma / OMEGA, false),
+        (true, 1.05 * gamma / OMEGA, true),
+    ] {
+        let mut c = Circuit::new();
+        let (s, a) = (c.add_node("s"), c.add_node("a"));
+        c.voltage_source("Vs", s, G, sine(v_peak, 0.0));
+        c.thyristor(
+            "T",
+            s,
+            a,
+            v_t0,
+            1e-3,
+            R_OFF,
+            t_q,
+            Pwm::firing(F, 0.0, alpha, 0.5),
+        );
+        c.resistor("R", a, G, 1.0);
+        if snubber {
+            let b = c.add_node("b");
+            c.resistor("Rs", s, b, 1.0).capacitor("Cs", b, a, 1e-7, 0.0);
+        }
+        let off = turn_offs(&c, &steady(&c).waveforms, true).unwrap();
+        assert_eq!(off.len(), 1);
+        assert_close(off[0].t * OMEGA, PI - (v_t0 / v_peak).asin(), 1e-4, 0.0);
+        assert_close(off[0].hold_off.unwrap() * OMEGA, gamma, 0.0, 4e-4);
+        assert_eq!(off[0].violated, violated);
+    }
+}
+
 /// The same bridge with diodes (α = 0): V_d = V_d0 − (3/π)·ω·L_s·I_d, for off-state resistances whose
 /// time constant with the inductances is far below the step length.
 #[test]
