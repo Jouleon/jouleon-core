@@ -32,8 +32,8 @@ impl Pwm {
     /// (`natural`: natural commutation point, see [`super::thyristor`]; `alpha`: firing angle, finite;
     /// `width` in (0, 2π)). [`Pwm::validate`] reports values out of range.
     ///
-    /// A control loop sets the angle in operation with a
-    /// [`DriveKind::Phase`](super::DriveKind::Phase): its value is (`natural` + α)/2π.
+    /// A control loop sets the angle in operation with a [`DriveKind::Phase`](super::DriveKind::Phase). Its value is
+    /// added to the angle given here: Δα/2π, or α/2π with `alpha` = 0.
     pub fn firing(f_line: f64, natural: f64, alpha: f64, width: f64) -> Self {
         let phase = ((natural + alpha) / TAU).rem_euclid(1.0);
         Self {
