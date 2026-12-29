@@ -1489,3 +1489,58 @@ fn bad_input_is_an_error() {
     (b.drive.r_g_on, b.dut.r_g_int) = (0.0, 0.0);
     assert!(matches!(b.run(), Err(Error::InvalidParameter(_))));
 }
+
+#[test]
+fn parallel_diodes_without_capacitance_that_block_are_a_singular_circuit() {
+    // Diode bridge behind an inductor. When all diodes at the node p block, nothing defines its
+    // voltage, unless they have a junction capacitance. The run has to name that and not blame the
+    // step length.
+    let run = |c_j: Option<f64>| {
+        let mut c = Circuit::new();
+        let (s, p, n, o) = (
+            c.add_node("s"),
+            c.add_node("p"),
+            c.add_node("n"),
+            c.add_node("o"),
+        );
+        let mains = Waveform::Sine {
+            offset: 0.0,
+            amplitude: 325.0,
+            f: 50.0,
+            phase: 0.0,
+        };
+        c.voltage_source("v", s, n, mains);
+        c.inductor("l", s, p, 2e-3, 0.0);
+        c.capacitor("c", o, GND, 100e-6, 0.0);
+        c.resistor("r", o, GND, 50.0);
+        let mut dc = DetailedCircuit::new(c);
+        let diode = DiodeModel {
+            v_f0: 0.8,
+            v_f0_tc: 0.0,
+            r_f: 0.01,
+            r_f_tc: 0.0,
+            v_smooth: 0.05,
+            c_j: c_j.map(CapacitanceCurve::constant),
+            recovery: None,
+        };
+        for (name, a, k) in [
+            ("d1", p, o),
+            ("d1b", p, o),
+            ("d2", n, o),
+            ("d3", GND, p),
+            ("d4", GND, n),
+        ] {
+            dc.diode(name, a, k, &diode, 25.0, DeviceStart::default())
+                .unwrap();
+        }
+        let mut opts = DetailedOptions::new(0.0, 10e-3);
+        opts.rel_tol = 1e-5;
+        dc.run(&opts)
+    };
+    assert_eq!(run(None).err(), Some(Error::SingularMatrix));
+    let r = run(Some(50e-12)).unwrap();
+    let v = r.voltage("o").unwrap();
+    // First half wave: the output follows the mains less two diode drops, plus the overshoot of l and c.
+    let top = v.iter().fold(0.0, |m: f64, v| m.max(*v));
+    assert!(top > 300.0 && top < 500.0, "{top}");
+}

@@ -26,8 +26,11 @@ const W: f64 = 0.5 * std::f64::consts::FRAC_1_SQRT_2;
 /// Newton iterations per stage before the step is retaken shorter (count).
 const MAX_NEWTON: usize = 25;
 /// Largest entry of Z·ΔG (dimensionless, [`Reference`]) for which a changed linearisation of the
-/// devices is a correction of the factorised one. The correction loses about as many digits as this
-/// number has; beyond it the circuit is factorised again.
+/// devices is a correction of the factorised one, and largest ratio of an entry of I + Z·ΔG to the
+/// pivot of its row. The first one is large when a device conducts much more than in the factorised
+/// matrix, the second one when it conducts much less and nothing else holds its nodes. The
+/// correction loses about as many digits as these numbers have; beyond them the circuit is factorised
+/// again, which also finds a singular circuit.
 const MAX_CORRECTION: f64 = 1e5;
 /// Newton tolerance as a fraction of the local error tolerance (dimensionless).
 const NEWTON_FRACTION: f64 = 1e-3;
@@ -290,9 +293,14 @@ impl Reference {
 }
 
 /// Solves the dense row-major system `a`·x = `b` in place by elimination with partial pivoting;
-/// `false` for a singular matrix.
+/// `false` for a matrix that is singular or has a pivot below 1/[`MAX_CORRECTION`] of the largest
+/// entry of its row in `a`.
 fn eliminate(a: &mut [f64], b: &mut [f64]) -> bool {
     let n = b.len();
+    let mut largest: Vec<f64> = a
+        .chunks_exact(n.max(1))
+        .map(|row| row.iter().fold(0.0, |m, x| x.abs().max(m)))
+        .collect();
     for k in 0..n {
         let mut p = k;
         for i in k + 1..n {
@@ -301,7 +309,7 @@ fn eliminate(a: &mut [f64], b: &mut [f64]) -> bool {
             }
         }
         let pivot = a[p * n + k];
-        if pivot == 0.0 || !pivot.is_finite() {
+        if !(pivot.is_finite() && pivot.abs() * MAX_CORRECTION > largest[p]) {
             return false;
         }
         if p != k {
@@ -309,6 +317,7 @@ fn eliminate(a: &mut [f64], b: &mut [f64]) -> bool {
                 a.swap(k * n + c, p * n + c);
             }
             b.swap(k, p);
+            largest.swap(k, p);
         }
         let (top, below) = a.split_at_mut((k + 1) * n);
         let top = &top[k * n..];
@@ -1207,6 +1216,9 @@ mod tests {
         assert_eq!(b, [1.0, 3.0]);
         assert!(!eliminate(&mut [1.0, 2.0, 2.0, 4.0], &mut [1.0, 1.0]));
         assert!(!eliminate(&mut [f64::NAN], &mut [1.0]));
+        // Second pivot 1e-9 of its row: rounding errors would decide the solution.
+        let mut a = [1.0, 1.0, 1.0, 1.0 + 1e-9];
+        assert!(!eliminate(&mut a, &mut [1.0, 1.0]));
         assert!(eliminate(&mut [], &mut []));
     }
 
