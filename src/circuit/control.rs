@@ -84,6 +84,10 @@ const TIME_RESOLUTION: f64 = 1e-7;
 /// Largest `t_delay` in sampling periods (count).
 pub const MAX_DELAY_SAMPLES: f64 = 1000.0;
 
+/// Largest upper limit of a [`DriveKind::Frequency`] in switching periods per sampling period (count):
+/// more than that is a mistake in the unit, and the run would not come to an end.
+pub const MAX_PERIODS_PER_SAMPLE: f64 = 1e6;
+
 /// A signal that the controller reads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -394,8 +398,9 @@ impl ControlLoop {
         for (k, o) in self.drives.iter().enumerate() {
             let k = self.outputs.len() + k;
             let range = |min: f64, max: f64, lo: f64, hi: f64| lo <= min && min <= max && max <= hi;
+            let f_max = MAX_PERIODS_PER_SAMPLE / self.t_sample;
             let ok = match o.kind {
-                DriveKind::Frequency { min, max } => range(min, max, f64::MIN_POSITIVE, f64::MAX),
+                DriveKind::Frequency { min, max } => range(min, max, f64::MIN_POSITIVE, f_max),
                 DriveKind::Phase { min, max } => range(min, max, -1.0, 1.0),
                 DriveKind::State | DriveKind::Level => true,
             };

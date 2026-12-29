@@ -480,6 +480,8 @@ fn invalid_outputs_and_comparators_are_errors() {
     for (kind, gates, text) in [
         (frequency(0.0, 1e5), &["HS"][..], "limits"),
         (frequency(2e5, 1e5), &["HS"], "limits"),
+        // 1e20 periods per sample: the run would never end.
+        (frequency(1e3, 1e25), &["HS"], "limits"),
         (DriveKind::Phase { min: 0.0, max: 1.5 }, &["HS"], "limits"),
         (DriveKind::State, &[], "gate"),
         (DriveKind::Level, &["HS"], "gate"),

@@ -31,7 +31,8 @@ pub struct LoopGainOptions {
     /// Peak value of the test signal in the unit of the output (finite, > 0): small enough for the
     /// loop to stay linear, large enough against the tolerance of the integration.
     pub amplitude: f64,
-    /// Time in s (finite, ≥ 0) that the loop gets to settle before the test signal starts.
+    /// Time in s (≥ 0, at most 1e9 sampling periods) that the loop gets to settle before the test signal
+    /// starts.
     pub t_settle: f64,
     /// The measurement ends when no value of the loop gain changes by more than this part between two
     /// windows (finite, > 0).
@@ -256,8 +257,8 @@ pub fn loop_gain(
     if !(positive(options.amplitude) && positive(options.tolerance)) {
         return bad("amplitude and tolerance must be finite and > 0");
     }
-    if !(options.t_settle.is_finite() && options.t_settle >= 0.0) || options.max_windows < 2 {
-        return bad("t_settle must be finite and >= 0 s, max_windows at least 2");
+    if !(0.0..=1e9 * control.t_sample).contains(&options.t_settle) || options.max_windows < 2 {
+        return bad("t_settle must be 0 s to 1e9 sampling periods, max_windows at least 2");
     }
     let duties = control.outputs.len();
     let state = |k: usize| control.drives.get(k).map(|d| d.kind == DriveKind::State);

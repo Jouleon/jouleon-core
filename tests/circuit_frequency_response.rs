@@ -504,6 +504,9 @@ fn loop_gain_of_a_sampled_current_loop() {
     let f = log_frequencies(1e3, 0.45 * f_sw, 60).unwrap();
     let options = LoopGainOptions::new(0, 0.01, 60.0 * t);
     let opts = SwitchingOptions::new(1.0, t / 20.0);
+    let endless = LoopGainOptions::new(0, 0.01, 1e300);
+    let r = loop_gain(&c, &spec, &mut law, &f, &endless, &opts, None, &mut go);
+    assert!(matches!(r, Err(Error::InvalidParameter(_))));
     let l = loop_gain(&c, &spec, &mut law, &f, &options, &opts, None, &mut go).unwrap();
     assert!(l.change < 0.01, "{}", l.change);
     for (f, got) in l.f.iter().zip(&l.gain) {

@@ -118,6 +118,7 @@ pub use analysis::{
 pub use control::{
     Comparator, ComparatorEdge, ComparatorLevel, ControlLoop, ControlSample, ControlSignal,
     ControlTrace, ControlledResult, Controller, DriveKind, DriveOutput, DutyOutput,
+    MAX_PERIODS_PER_SAMPLE,
 };
 pub use control_design::{
     ControlDesign, ControlGains, ControlLaw, ControlPlant, DesignTarget, LoopFigures, PlantKind,
