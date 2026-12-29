@@ -7,9 +7,10 @@ use jouleon_core::circuit::detailed::{
 };
 use jouleon_core::circuit::templates::{
     simulate_periodic, JunctionTemperature, PeriodicResult, PeriodicTemplate, PushPullTemplate,
-    TemplateDevice,
+    TemplateDevice, TemplateThermal,
 };
 use jouleon_core::circuit::{PeriodicMode, PeriodicOptions};
+use jouleon_core::coupling::FixedPointOptions;
 use jouleon_core::losses::{leakage_turn_on_factor, DiodeParams, EnergyScaling, MosfetParams};
 use jouleon_core::topology::PushPullOperatingPoint;
 
@@ -169,15 +170,25 @@ fn diode() -> DiodeParams {
 }
 
 fn mode3(l_lk: f64) -> PeriodicResult {
+    let o = op();
+    let c_out = PushPullTemplate::nominal_c_out(&o).unwrap();
+    simulate(&o, l_lk, c_out, &JunctionTemperature::Fixed(25.0))
+}
+
+fn simulate(
+    o: &PushPullOperatingPoint,
+    l_lk: f64,
+    c_out: f64,
+    t_j: &JunctionTemperature,
+) -> PeriodicResult {
     let switch = TemplateDevice::Mosfet {
         params: fet(),
         body_diode: None,
     };
     let rectifier = TemplateDevice::Diode(diode());
-    let o = op();
     let t = PushPullTemplate::from_operating_point(
-        &o,
-        PushPullTemplate::nominal_c_out(&o).unwrap(),
+        o,
+        c_out,
         vec![switch.clone(), switch, rectifier.clone(), rectifier],
     )
     .unwrap()
@@ -185,11 +196,11 @@ fn mode3(l_lk: f64) -> PeriodicResult {
     .unwrap();
     simulate_periodic(
         &PeriodicTemplate::PushPull(t),
-        &JunctionTemperature::Fixed(25.0),
+        t_j,
         &PeriodicOptions {
             ss_tol: 1e-7,
             loss_tol: 1e-4,
-            ..PeriodicOptions::new(PeriodicMode::Shooting, 1e-7)
+            ..PeriodicOptions::new(PeriodicMode::Shooting, 1.0 / (100.0 * o.f_sw))
         },
     )
     .unwrap()
@@ -276,6 +287,44 @@ fn both_modes_agree_over_the_leakage() {
                 .map(|e| e.total())
                 .sum();
             assert!((sum - a.losses.total()).abs() < 1e-12);
+        }
+    }
+}
+
+/// The losses of one device differ by about 1e-3 between two steady states, because the rectifier snubbers
+/// ring. The junction temperatures settle all the same, at every operating point and within a few passes, and
+/// follow T_a + R_th·P within that noise. With the thermal tolerance of 1e-6 K alone it was luck: the third point
+/// took 44 passes here, and all 500 without success in a project with slightly different parts.
+#[test]
+fn junction_temperatures_settle_above_the_noise_of_the_losses() {
+    for (f_sw, v_in, i_out) in [
+        (100e3, 24.0, 10.0),
+        (80e3, 23.0, 7.0),
+        (
+            66_060.511_123_747_11,
+            22.004_206_672_503_006,
+            10.503_334_357_820_961,
+        ),
+        (140e3, 26.0, 12.0),
+    ] {
+        let o = PushPullOperatingPoint {
+            f_sw,
+            v_in,
+            i_out,
+            ..op()
+        };
+        let l_lk = o.assumed_leakage().unwrap();
+        let th = TemplateThermal {
+            t_ambient: 40.0,
+            r_th_ja: vec![2.5; 4],
+            options: FixedPointOptions::default(),
+        };
+        let r = simulate(&o, l_lk, 100e-6, &JunctionTemperature::Coupled(th));
+        assert!(r.thermal_iterations <= 10, "{}", r.thermal_iterations);
+        let rise = r.t_j.iter().fold(0.0_f64, |m, t| m.max(t - 40.0));
+        for (d, t_j) in r.losses.devices.iter().zip(&r.t_j) {
+            let target = 40.0 + 2.5 * d.losses.total();
+            assert!((t_j - target).abs() <= 5e-3 * rise, "{t_j} vs {target}");
         }
     }
 }

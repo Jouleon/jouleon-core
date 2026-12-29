@@ -350,6 +350,16 @@ impl PeriodicTemplate {
         }
     }
 
+    /// Relative noise of the losses of one device from one steady state to the next (dimensionless): about ten
+    /// times the tolerance on the total loss where the rectifier noise sets it
+    /// ([`Self::recommended_options`]), else 0. The junction temperatures cannot settle below it.
+    fn loss_noise(&self, opts: &PeriodicOptions) -> f64 {
+        match self {
+            PeriodicTemplate::FullBridge(_) | PeriodicTemplate::PushPull(_) => 10.0 * opts.loss_tol,
+            _ => 0.0,
+        }
+    }
+
     /// Options of the search for the junction temperatures with `opts`: larger steps where they do not
     /// change the losses ([`simulate_periodic`]); `None` where a search saves nothing.
     fn search_options(&self, opts: &PeriodicOptions) -> Option<PeriodicOptions> {
@@ -658,6 +668,10 @@ impl PeriodicResult {
 /// (`SEARCH_TOL`, or the thermal tolerance if it is larger), else the whole iteration runs with
 /// `opts.h_max`.
 ///
+/// The losses of the full bridge and the push-pull carry the noise of their rectifiers. There the iteration
+/// ends when the temperatures move by less than 10·`opts.loss_tol` of the temperature rise (push-pull 1e-3, full
+/// bridge 1e-4 of it with the recommended options).
+///
 /// Errors: those of [`PeriodicTemplate::build`], [`periodic_steady_state`](super::periodic_steady_state),
 /// [`circuit_losses`](super::losses::circuit_losses) and [`solve_network_coupled`] (thermal runaway, no convergence);
 /// [`Error::InvalidParameter`] for an `r_th_ja` of the wrong length or not > 0.
@@ -763,11 +777,21 @@ pub fn simulate_periodic_observed(
                 net.add_resistance(Some(k), None, *r)?;
             }
             let nodes: Vec<usize> = (0..nd).collect();
+            let noise = template.loss_noise(opts);
             let coupled = |solve: &mut Solve<'_>, opts: &PeriodicOptions, last: &mut Option<_>| {
                 solve_network_coupled(
                     &net,
                     &nodes,
                     |t| {
+                        // Temperatures that moved by less than the noise of the losses: the last pass holds.
+                        if let Some((t_last, s)) = last.as_ref() {
+                            let moved = |(a, b): (&f64, &f64)| (a - b).abs();
+                            let rise = t.iter().map(|t| (t - th.t_ambient).abs());
+                            let moved = t.iter().zip(t_last).map(moved).fold(0.0, f64::max);
+                            if moved <= noise * rise.fold(0.0, f64::max) {
+                                return Ok(device_losses(s));
+                            }
+                        }
                         let s = solve(t, opts)?;
                         let p = device_losses(&s);
                         *last = Some((t.to_vec(), s));
@@ -783,7 +807,10 @@ pub fn simulate_periodic_observed(
                 None => coupled(&mut solve, opts, &mut last)?,
                 Some(Err(Error::Cancelled)) => return Err(Error::Cancelled),
                 // The caller gets the error of a run with its own step, if there is one.
-                Some(Err(_)) => coupled(&mut solve, opts, &mut last)?,
+                Some(Err(_)) => {
+                    last = None;
+                    coupled(&mut solve, opts, &mut last)?
+                }
                 Some(Ok(iterations)) => {
                     let t = last.take().map_or_else(Vec::new, |(t, _)| t);
                     let s = solve(&t, opts)?;
