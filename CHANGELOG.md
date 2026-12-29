@@ -4,6 +4,23 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.16.0] - unreleased
+
+### Added
+
+- `topology::resonant_exact`: exact periodic steady state of the CLLC and the bidirectional CLL with the
+  on-resistances in the current path (`steady_state`, `exact_losses`, `exact_losses_coupled`,
+  `exact_losses_coupled_shared_heatsink`). The first-harmonic approximation of `losses` misses the squares of the RMS
+  currents by up to a factor of three away from the resonance; it stays as an estimate.
+- `losses::leakage_turn_on_factor`: part of the hard turn-on energy that is left when the current commutates through a
+  leakage inductance. `PushPullOperatingPoint::losses_with_leakage` and `assumed_leakage` use it in mode 1,
+  `PushPullTemplate::with_leakage` sets the leakage of the circuit template.
+
+### Changed
+
+- The simulated push-pull (mode 3) counts the turn-on energy of the switches, lowered by the leakage, and the recovery of
+  the rectifiers. Both were zero, because ideal switches commutate through a leakage at zero current.
+
 ## [3.15.0] - 2026-12-29
 
 ### Added

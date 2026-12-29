@@ -688,13 +688,16 @@ pub fn simulate_periodic_observed(
         periods_done += sol.period_integrations;
         t_done += sol.period_integrations as f64 * sol.period;
         warm = Some(sol.x0.clone());
-        let (l, el) = circuit_losses_with_elements(
+        let (mut l, mut el) = circuit_losses_with_elements(
             &tc.circuit,
             &sol.waveforms,
             (0.0, tc.period),
             &tc.devices,
             t,
         )?;
+        if let PeriodicTemplate::PushPull(p) = template {
+            p.add_commutation_losses(&tc, &sol.waveforms, t, &mut l, &mut el)?;
+        }
         Ok((tc, sol, l, el))
     };
     // Junction temperatures (°C) and result of the last solve.

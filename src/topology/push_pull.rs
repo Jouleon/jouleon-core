@@ -27,6 +27,10 @@
 //!   current from one secondary half to the other and drives the drain above V_in (to 2·V_in
 //!   or the clamp); simulation mode 3 ([`crate::circuit::templates::PushPullTemplate`]) uses
 //!   the same commutation voltage.
+//! - Leakage at the turn-on: the load current reaches the switch through the leakage, which takes part
+//!   of V_in during the rise. [`PushPullOperatingPoint::losses_with_leakage`] scales E_on with
+//!   [`leakage_turn_on_factor`]; [`PushPullOperatingPoint::losses`] is the hard limit without leakage.
+//!   [`PushPullOperatingPoint::assumed_leakage`] is the value of the circuit template.
 //! - Rectifier a (and b): i_L during the on-time of switch a, i_L/2 during both freewheeling
 //!   intervals (both rectifiers conduct and share the current, the ideal transformer has
 //!   zero ampere-turns), 0 during the on-time of switch b: I_avg = I_out/2,
@@ -39,7 +43,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::losses::{DiodeParams, Losses, MosfetParams};
+use crate::losses::{leakage_turn_on_factor, DiodeParams, Losses, MosfetParams};
 use crate::{Error, Result};
 
 /// Operating point of the push-pull converter (SI units).
@@ -198,6 +202,23 @@ impl PushPullOperatingPoint {
         )
     }
 
+    /// Total leakage inductance in H, referred to one primary half, that the circuit template assumes
+    /// when it is not known: 10⁻³·n²·L_out
+    /// ([`PUSH_PULL_LEAKAGE_FACTOR`](crate::circuit::templates::PUSH_PULL_LEAKAGE_FACTOR)). 0 for ΔI = 0,
+    /// where there is no output inductance to refer to.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::validate`].
+    pub fn assumed_leakage(&self) -> Result<f64> {
+        self.validate()?;
+        if self.i_ripple == 0.0 {
+            return Ok(0.0);
+        }
+        let factor = crate::circuit::templates::PUSH_PULL_LEAKAGE_FACTOR;
+        Ok(factor * self.n * self.n * self.output_inductance()?)
+    }
+
     /// Ideal waveform quantities (closed forms of the module docs, Erickson & Maksimović,
     /// 3rd ed., ch. 6, push-pull isolated buck): output inductor trapezoid I_v … I_p, switch
     /// currents i_L/n during D·T, rectifier currents i_L during the own on-time and i_L/2 in
@@ -248,7 +269,7 @@ impl PushPullOperatingPoint {
 
     /// Mode-1 losses at the junction temperatures `t_j` (°C: switch a, switch b, rectifier a,
     /// rectifier b) with the two (equal or different) switches and rectifiers. Model in the
-    /// module docs.
+    /// module docs, without leakage (the full turn-on energy).
     ///
     /// # Errors
     ///
@@ -260,6 +281,23 @@ impl PushPullOperatingPoint {
         rectifiers: [&DiodeParams; 2],
         t_j: [f64; 4],
     ) -> Result<PushPullLosses> {
+        self.losses_with_leakage(switches, rectifiers, t_j, 0.0)
+    }
+
+    /// [`Self::losses`] with the total leakage inductance `l_lk` (H, finite, ≥ 0, referred to one
+    /// primary half), which lowers the turn-on energy of the switches (module docs). Conduction, turn-off
+    /// and recovery do not change; the clamp loss is not part of the semiconductor losses.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::losses`] and [`Error::InvalidParameter`] for an invalid `l_lk`.
+    pub fn losses_with_leakage(
+        &self,
+        switches: [&MosfetParams; 2],
+        rectifiers: [&DiodeParams; 2],
+        t_j: [f64; 4],
+        l_lk: f64,
+    ) -> Result<PushPullLosses> {
         let w = self.waveforms()?;
         let f = self.f_sw;
         let mut sw = [Losses::default(); 2];
@@ -267,7 +305,9 @@ impl PushPullOperatingPoint {
             m.validate()?;
             // Turn-on from the freewheeling interval (drain at V_in), turn-off against the
             // blocking voltage 2·V_in (module docs).
-            let e = (m.e_on_ref * w.i_switch_on * self.v_in
+            let (i, v) = (w.i_switch_on, self.v_in);
+            let k_on = leakage_turn_on_factor(m.e_on_ref, m.i_ref, m.v_ref, i, v, l_lk)?;
+            let e = (k_on * m.e_on_ref * w.i_switch_on * self.v_in
                 + m.e_off_ref * w.i_switch_off * w.v_switch_off)
                 / (m.i_ref * m.v_ref);
             sw[k] = Losses {

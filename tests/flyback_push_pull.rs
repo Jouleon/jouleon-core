@@ -723,9 +723,12 @@ fn push_pull_mode3_conversion_ratio() {
 /// - Switch turn-off: hard in both modes, at I_p/n + ΔI_m/2 = 7.3333 + 0.0267 = 7.36 A in
 ///   mode 3: E_off part 1e5·10e-6·7.36/10·0.48 = 0.3533 W (mode 1: 0.352 W at 7.333 A),
 ///   1 %.
-/// - Switch turn-on and rectifier recovery: zero in mode 3. The leakage makes the turn-on
-///   a zero-current one and lets the outgoing rectifier's current fall to zero before it
-///   blocks; mode 1 (no leakage) charges E_on at I_v/n and E_rec at I_v/2.
+/// - Switch turn-on: E_on at I_v/n and V_in, lowered by the leakage of 16.875 nH: t_ri =
+///   20e-6/(10·100) = 20 ns, di/dt = 10 A/20 ns·√0.6 = 0.387298 A/ns, L_c = 24/0.387298 = 61.968 nH,
+///   factor 1/(1 + 16.875/61.968) = 0.785966: 0.288·0.785966 = 0.226358 W. (Until 3.15 mode 3 had no
+///   turn-on energy and no recovery, because ideal switches commutate through the leakage at zero
+///   current; real parts do not.)
+/// - Rectifier recovery at I_v/2 in both modes: 0.072 W, 1 %.
 /// - Clamp: each turn-off resets the primary half's leakage l_lk/2 in series with the two
 ///   secondary halves in parallel (n²·l_lk/(4·n²)), L_eff = 0.75·l_lk = 12.66 nH, against
 ///   V_cl − V_in (the secondary freewheels, emf ≈ 0): P = 2·f_sw·½·L_eff·I_off²·V_cl/(V_cl −
@@ -753,10 +756,11 @@ fn push_pull_mode1_matches_mode3() {
         let sw = r.losses.devices[k].losses;
         let rect = r.losses.devices[2 + k].losses;
         assert_close(sw.conduction, m1.switches[k].conduction, 1e-2, 0.0);
-        assert_close(sw.switching, 1e5 * 10e-6 * i_off / 10.0 * 0.48, 1e-2, 0.0);
+        let p_off = 1e5 * 10e-6 * i_off / 10.0 * 0.48;
+        assert_close(sw.switching, p_off + 0.226_358, 1e-2, 0.0);
         assert!(sw.switching < m1.switches[k].switching);
         assert_close(rect.conduction, m1.rectifiers[k].conduction, 1e-2, 0.0);
-        assert!(rect.switching.abs() <= 1e-6 * rect.conduction, "{rect:?}");
+        assert_close(rect.switching, 0.072, 1e-2, 0.0);
     }
     let l_eff = 0.75 * 1e-3 * 2.25 * 7.5e-6;
     let p_clamp = 2.0 * 1e5 * 0.5 * l_eff * i_off * i_off * 72.0 / 48.0;

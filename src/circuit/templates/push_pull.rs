@@ -3,7 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 use super::{check, prune_nodes, TemplateCircuit, TemplateDevice, TemplateWinding};
+use crate::circuit::losses::{CircuitLosses, ElementLosses, SwitchModel};
+use crate::circuit::SwitchingResult;
 use crate::circuit::{Circuit, NodeId, Pwm, TransformerWinding, Waveform};
+use crate::losses::leakage_turn_on_factor;
 use crate::topology::PushPullOperatingPoint;
 use crate::{Error, Result};
 
@@ -94,13 +97,14 @@ pub const PUSH_PULL_V_RIPPLE: f64 = 0.01;
 /// Gates ([`Self::gates`], no dead time): `S_a` on during [0, D·T), `S_b` during
 /// [T/2, (½ + D)·T).
 ///
-/// Differences to the mode-1 model ([`crate::topology::push_pull`]), all from the leakage:
-/// the switches turn on at zero current (the current rises through the leakage), so their
-/// turn-on energy is about zero, and the rectifier that turns off does so at zero current
-/// after the leakage commutation, so it has no reverse-recovery loss in the circuit (its
-/// diode model has no recovery charge); the turn-off of the switches is hard as in mode 1.
-/// Conduction losses agree with mode 1 up to the magnetizing current and the commutation
-/// intervals.
+/// Commutation at a turn-on: in the circuit of ideal switches the current of the switch rises from
+/// zero through the leakage and the rectifier stops at zero current, so the switching events show
+/// neither a turn-on energy nor a recovery. Real parts have both, as the edge takes about as long as the
+/// commutation. The template adds them to the losses with the simulated output inductor current i_L at the
+/// turn-on, as mode 1 ([`crate::topology::push_pull`]) does: E_on at i_L/n and V_in times
+/// [`leakage_turn_on_factor`] of `l_lk`, and the recovery of the outgoing rectifier at i_L/2 and 2·V_in/n.
+/// The turn-off of the switches is hard. The losses agree with mode 1 at the same leakage up to
+/// the magnetizing current and the commutation intervals.
 ///
 /// Steady state: like the full bridge, the ideal rectifiers leave a period-to-period noise of
 /// a few 1e-9 of the state; shooting reaches `PeriodicOptions::ss_tol` = 1e-7 reliably. The
@@ -162,10 +166,8 @@ impl PushPullTemplate {
     ) -> Result<Self> {
         let l_out = op.output_inductance()?;
         let n2 = op.n * op.n;
-        let l_lk = PUSH_PULL_LEAKAGE_FACTOR * n2 * l_out;
-        let l_sec = 0.5 * l_lk / n2;
-        let omega = std::f64::consts::TAU * PUSH_PULL_SNUBBER_RING * op.f_sw;
-        let c_snubber = 1.0 / (l_sec * omega * omega);
+        let l_lk = op.assumed_leakage()?;
+        let (r_snubber, c_snubber) = Self::snubber(l_lk, op.n, op.f_sw);
         let t = Self {
             v_in: op.v_in,
             duty: op.duty(),
@@ -174,7 +176,7 @@ impl PushPullTemplate {
             l_lk,
             l_m: PUSH_PULL_L_M_FACTOR * n2 * l_out,
             v_clamp: PUSH_PULL_CLAMP_FACTOR * 2.0 * op.v_in,
-            r_snubber: 2.0 * (l_sec / c_snubber).sqrt(),
+            r_snubber,
             c_snubber,
             l_out,
             c_out,
@@ -183,6 +185,82 @@ impl PushPullTemplate {
         };
         t.validate()?;
         Ok(t)
+    }
+
+    /// This template with the total leakage inductance `l_lk` (H, finite, > 0, referred to one primary half)
+    /// and the rectifier snubber that belongs to it ([`PUSH_PULL_SNUBBER_RING`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::validate`].
+    pub fn with_leakage(mut self, l_lk: f64) -> Result<Self> {
+        check("l_lk", l_lk, true, "H")?;
+        self.l_lk = l_lk;
+        (self.r_snubber, self.c_snubber) = Self::snubber(l_lk, self.n, self.f_sw);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Resistance (Ω) and capacitance (F) of the snubber of [`PUSH_PULL_SNUBBER_RING`].
+    fn snubber(l_lk: f64, n: f64, f_sw: f64) -> (f64, f64) {
+        let l_sec = 0.5 * l_lk / (n * n);
+        let omega = std::f64::consts::TAU * PUSH_PULL_SNUBBER_RING * f_sw;
+        let c = 1.0 / (l_sec * omega * omega);
+        (2.0 * (l_sec / c).sqrt(), c)
+    }
+
+    /// Adds the turn-on energies of the switches and the recovery of the rectifiers (type docs) of one
+    /// period of the waveforms `w` of `tc` at `t_j` (°C, one per device) to the losses.
+    pub(super) fn add_commutation_losses(
+        &self,
+        tc: &TemplateCircuit,
+        w: &SwitchingResult,
+        t_j: &[f64],
+        losses: &mut CircuitLosses,
+        elements: &mut [ElementLosses],
+    ) -> Result<()> {
+        let missing = |what: &str| Error::InvalidParameter(format!("push-pull: no {what}"));
+        let names = tc.circuit.elements.iter().map(|e| e.name.as_str());
+        let l_out = names.clone().position(|n| n == "L_out");
+        let l_out = &w.element_currents[l_out.ok_or_else(|| missing("L_out"))?];
+        let mut add = |device: usize, element: &str, e: f64, recovery: bool| -> Result<()> {
+            let p = e * self.f_sw;
+            if !p.is_finite() {
+                return Err(Error::NonFinite(format!(
+                    "switching loss of {element}: {p} W"
+                )));
+            }
+            losses.devices[device].losses.switching += p;
+            let el = elements.iter_mut().find(|x| x.element == element);
+            let el = el.ok_or_else(|| missing(element))?;
+            *if recovery {
+                &mut el.reverse_recovery
+            } else {
+                &mut el.switching
+            } += p;
+            Ok(())
+        };
+        // S_a turns on at 0 and takes the current from D_b, S_b at T/2 from D_a.
+        for (k, t) in [(0, 0.0), (1, 0.5 / self.f_sw)] {
+            let i_l = w.value_at(l_out, t).max(0.0);
+            if let Some((name, model)) = &tc.devices[k].switch {
+                let (i_ref, v_ref) = match model {
+                    SwitchModel::Mosfet(m) => (m.i_ref, m.v_ref),
+                    SwitchModel::Igbt(g) => (g.e_scaling.i_ref, g.e_scaling.v_ref),
+                };
+                let e_ref = model.switching_energy(true, i_ref, v_ref, t_j[k])?;
+                let (i, v) = (i_l / self.n, self.v_in);
+                let factor = leakage_turn_on_factor(e_ref, i_ref, v_ref, i, v, self.l_lk)?;
+                let e = factor * model.switching_energy(true, i, v, t_j[k])?;
+                add(k, name, e, false)?;
+            }
+            let r = 3 - k;
+            if let Some((name, d)) = &tc.devices[r].diode {
+                let e = d.e_rec(0.5 * i_l, 2.0 * self.v_in / self.n, t_j[r])?;
+                add(r, name, e, true)?;
+            }
+        }
+        Ok(())
     }
 
     /// Output capacitance in F for a peak-to-peak output-voltage ripple of
