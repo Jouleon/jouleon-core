@@ -2,8 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{check, TemplateCircuit, TemplateDevice, TemplateWinding};
-use crate::circuit::{Circuit, NodeId, Pwm, TransformerWinding, Waveform};
+use super::{add_energy, check, TemplateCircuit, TemplateDevice, TemplateWinding};
+use crate::circuit::losses::{CircuitLosses, ElementLosses};
+use crate::circuit::{Circuit, NodeId, Pwm, SwitchingResult, TransformerWinding, Waveform};
 use crate::losses::{DiodeParams, MosfetParams};
 use crate::topology::FlybackOperatingPoint;
 use crate::{Error, Result};
@@ -45,6 +46,10 @@ pub const FLYBACK_SECONDARY_LEAKAGE_SHARE: f64 = 1e-3;
 /// output capacitance of the switch, which would ring with L_m in a real converter, is not
 /// modelled). With the current-sink load the DCM output voltage follows from the energy
 /// balance ½·L_m·I_pk²·f_sw = (V_out + rectifier drop)·I_out.
+///
+/// The ideal switch commutates through the leakage at zero current, so the waveforms show no turn-on energy
+/// and no recovery. `simulate_periodic` adds both from the simulated rectifier current at the turn-on, and the
+/// energy of [`FlybackOperatingPoint::c_oss`], with the model of [`crate::topology::flyback`] ("Losses").
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlybackTemplate {
     /// Mode-1 operating point the circuit is built for (SI units; l_lk > 0 here).
@@ -154,6 +159,49 @@ impl FlybackTemplate {
     /// Those of [`FlybackOperatingPoint::waveforms`].
     pub fn gate(op: &FlybackOperatingPoint) -> Result<Pwm> {
         Ok(Pwm::new(op.f_sw, op.waveforms()?.duty))
+    }
+
+    /// Adds the turn-on energy of the switch, the energy of its output capacitance and the recovery of the
+    /// rectifier (type docs) of one period of the waveforms `w` of `tc` at `t_j` (°C) to the losses.
+    pub(super) fn add_commutation_losses(
+        &self,
+        tc: &TemplateCircuit,
+        w: &SwitchingResult,
+        t_j: &[f64],
+        losses: &mut CircuitLosses,
+        elements: &mut [ElementLosses],
+    ) -> Result<()> {
+        let op = &self.operating_point;
+        let current = |name: &str| {
+            let k = tc.circuit.elements.iter().position(|e| e.name == name);
+            k.map(|k| &w.element_currents[k])
+                .ok_or_else(|| Error::InvalidParameter(format!("flyback: no element {name}")))
+        };
+        // The rectifier current at the turn-on (t = 0) is n·I_on in CCM and about 0 in DCM. While the
+        // switch takes it over, the magnetizing current falls by n·V_out·t_c/L_m to I_v
+        // (`topology::flyback`, "CCM").
+        let i_d = current("D")?;
+        let i_rect = w.value_at(i_d, 0.0).max(0.0);
+        let ccm = i_rect > 1e-6 * i_d.iter().copied().fold(0.0, f64::max);
+        let v_r = op.n * op.v_out;
+        let i_on = i_rect / op.n / (1.0 + v_r * op.l_lk / (op.l_m * (op.v_in + v_r)));
+        if let Some((name, model)) = &tc.devices[0].switch {
+            let i_off = current(name)?.iter().copied().fold(0.0, f64::max);
+            let e_off = model.switching_energy(false, i_off, op.v_in + op.v_clamp, t_j[0])?;
+            let mut e = op.capacitive_energy(ccm, e_off);
+            if ccm {
+                let (i_ref, v_ref) = model.reference_point();
+                let e_ref = model.switching_energy(true, i_ref, v_ref, t_j[0])?;
+                e += op.turn_on_factor(e_ref, i_ref, v_ref, i_on)?
+                    * model.switching_energy(true, i_on, op.v_turn_on(true), t_j[0])?;
+            }
+            add_energy(losses, elements, 0, name, e * op.f_sw, false)?;
+        }
+        if let (true, Some((name, d))) = (ccm, &tc.devices[1].diode) {
+            let e = d.e_rec(i_rect, op.v_in / op.n + op.v_out, t_j[1])?;
+            add_energy(losses, elements, 1, name, e * op.f_sw, true)?;
+        }
+        Ok(())
     }
 
     /// The circuit at junction temperatures `t_j` (°C, one per device).

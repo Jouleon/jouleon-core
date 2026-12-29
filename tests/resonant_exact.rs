@@ -63,6 +63,8 @@ fn mosfet(r: f64, e_on: f64, e_off: f64, i_ref: f64, v_ref: f64) -> MosfetParams
         e_off_ref: e_off,
         i_ref,
         v_ref,
+        e_on_tc: 0.0,
+        e_off_tc: 0.0,
     }
 }
 

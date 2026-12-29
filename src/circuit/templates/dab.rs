@@ -230,6 +230,8 @@ mod tests {
                 e_off_ref: 50e-6,
                 i_ref: 20.0,
                 v_ref: 400.0,
+                e_on_tc: 0.0,
+                e_off_tc: 0.0,
             },
             body_diode: body.then(|| DiodeParams {
                 t_j_ref: 25.0,

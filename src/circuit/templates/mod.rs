@@ -167,6 +167,8 @@ impl TemplateDevice {
                     e_off_ref: 0.0,
                     i_ref: 1.0,
                     v_ref: 1.0,
+                    e_on_tc: 0.0,
+                    e_off_tc: 0.0,
                 };
                 DeviceSpec {
                     name: name.into(),
@@ -695,8 +697,19 @@ pub fn simulate_periodic_observed(
             &tc.devices,
             t,
         )?;
-        if let PeriodicTemplate::PushPull(p) = template {
-            p.add_commutation_losses(&tc, &sol.waveforms, t, &mut l, &mut el)?;
+        // Losses that ideal switches do not show, because they commutate through a leakage inductance.
+        let w = &sol.waveforms;
+        match template {
+            PeriodicTemplate::PushPull(p) => {
+                p.add_commutation_losses(&tc, w, t, &mut l, &mut el)?;
+            }
+            PeriodicTemplate::Flyback(f) => {
+                f.add_commutation_losses(&tc, w, t, &mut l, &mut el)?;
+            }
+            PeriodicTemplate::FullBridge(b) => {
+                b.add_recovery_losses(&tc, w, t, &mut l, &mut el)?;
+            }
+            _ => {}
         }
         Ok((tc, sol, l, el))
     };
@@ -759,6 +772,34 @@ pub fn simulate_periodic_observed(
         element_power,
         element_losses,
     })
+}
+
+/// Adds the average power `p` in W of the element `element` of the device `device` to its switching or
+/// reverse-recovery loss.
+fn add_energy(
+    losses: &mut CircuitLosses,
+    elements: &mut [ElementLosses],
+    device: usize,
+    element: &str,
+    p: f64,
+    recovery: bool,
+) -> Result<()> {
+    if !p.is_finite() {
+        return Err(Error::NonFinite(format!(
+            "switching loss of {element}: {p} W"
+        )));
+    }
+    let el = elements
+        .iter_mut()
+        .find(|x| x.element == element)
+        .ok_or_else(|| Error::InvalidParameter(format!("no element {element}")))?;
+    losses.devices[device].losses.switching += p;
+    *if recovery {
+        &mut el.reverse_recovery
+    } else {
+        &mut el.switching
+    } += p;
+    Ok(())
 }
 
 /// `x` finite and > 0 (`positive`) or ≥ 0, else [`Error::InvalidParameter`] naming it.

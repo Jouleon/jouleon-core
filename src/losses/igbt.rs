@@ -145,13 +145,25 @@ pub(super) fn slope_resistance(
     t_ref: f64,
     t_j: f64,
 ) -> Result<f64> {
+    linear_in_temperature(name, "Ω", r_ref, tc, t_ref, t_j)
+}
+
+/// `x_ref·(1 + tc·(t_j − t_ref))` in `unit`, checked: `t_j` (°C) valid and the result finite and ≥ 0.
+pub(super) fn linear_in_temperature(
+    name: &str,
+    unit: &str,
+    x_ref: f64,
+    tc: f64,
+    t_ref: f64,
+    t_j: f64,
+) -> Result<f64> {
     check_t_j(t_j)?;
-    let r = r_ref * (1.0 + tc * (t_j - t_ref));
-    if r.is_finite() && r >= 0.0 {
-        Ok(r)
+    let x = x_ref * (1.0 + tc * (t_j - t_ref));
+    if x.is_finite() && x >= 0.0 {
+        Ok(x)
     } else {
         Err(Error::InvalidParameter(format!(
-            "{name} at t_j = {t_j} °C is {r} Ω (< 0): temperature coefficient extrapolated too far"
+            "{name} at t_j = {t_j} °C is {x} {unit} (< 0): temperature coefficient extrapolated too far"
         )))
     }
 }

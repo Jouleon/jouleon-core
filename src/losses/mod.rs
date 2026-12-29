@@ -48,7 +48,9 @@ pub use magnetics_design::{
 };
 
 use crate::Result;
-use igbt::{check_finite, check_non_negative, check_positive, slope_resistance};
+use igbt::{
+    check_finite, check_non_negative, check_positive, linear_in_temperature, slope_resistance,
+};
 pub use table::{Extrapolation, SwitchingEnergyTable, TableValue};
 pub use transformer_design::{
     LayerMmf, TransformerDesign, TransformerDesignResult, TransformerExcitation,
@@ -63,6 +65,10 @@ pub use waveform::{
     periodic_current_spectrum, InductorWaveformLosses, InductorWaveformThermalResult,
 };
 
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
+}
+
 /// MOSFET parameters taken from a datasheet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MosfetParams {
@@ -71,10 +77,21 @@ pub struct MosfetParams {
     /// Linear temperature coefficient of R_DS(on) in 1/K (e.g. 0.006 for +0.6 %/K).
     /// Range: finite.
     pub r_ds_on_tc: f64,
-    /// Turn-on energy at the reference point in J. Range: finite, ≥ 0.
+    /// Turn-on energy at the reference point and 25 °C in J. Range: finite, ≥ 0. A datasheet measures it with a
+    /// freewheeling diode, usually the body diode of the same part: the recovery of that diode is then
+    /// part of this energy and must not be added again.
     pub e_on_ref: f64,
-    /// Turn-off energy at the reference point in J. Range: finite, ≥ 0.
+    /// Turn-off energy at the reference point and 25 °C in J. Range: finite, ≥ 0.
     pub e_off_ref: f64,
+    /// Linear temperature coefficient of the turn-on energy in 1/K, relative to 25 °C (e.g. 0.004 for
+    /// +0.4 %/K): E_on(T_j) = E_on,ref·(1 + TC·(T_j − 25 °C)). It rises mostly through the recovery charge of the
+    /// freewheeling body diode. Range: finite. 0 (default, omitted in files): not stated, no temperature
+    /// dependence.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub e_on_tc: f64,
+    /// Linear temperature coefficient of the turn-off energy in 1/K, relative to 25 °C, as `e_on_tc`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub e_off_tc: f64,
     /// Reference current of the switching energies in A. Range: finite, > 0.
     pub i_ref: f64,
     /// Reference voltage of the switching energies in V. Range: finite, > 0.
@@ -116,8 +133,26 @@ impl MosfetParams {
         check_finite("r_ds_on_tc (1/K)", self.r_ds_on_tc)?;
         check_non_negative("e_on_ref (J)", self.e_on_ref)?;
         check_non_negative("e_off_ref (J)", self.e_off_ref)?;
+        check_finite("e_on_tc (1/K)", self.e_on_tc)?;
+        check_finite("e_off_tc (1/K)", self.e_off_tc)?;
         check_positive("i_ref (A)", self.i_ref)?;
         check_positive("v_ref (V)", self.v_ref)
+    }
+
+    /// Turn-on and turn-off energy (E_on, E_off) in J at the reference current and voltage and the junction
+    /// temperature `t_j` in °C: E_ref·(1 + TC·(T_j − 25 °C)) with `e_on_tc` and `e_off_tc`. The datasheet
+    /// heats both devices of the test circuit to T_j, so the freewheeling device is taken to be as hot as
+    /// the switch.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::InvalidParameter`] for a temperature that is not finite or not above −273.15 °C, and
+    /// for a negative energy there (a coefficient extrapolated too far).
+    pub fn switching_energies(&self, t_j: f64) -> Result<(f64, f64)> {
+        Ok((
+            linear_in_temperature("E_on", "J", self.e_on_ref, self.e_on_tc, 25.0, t_j)?,
+            linear_in_temperature("E_off", "J", self.e_off_ref, self.e_off_tc, 25.0, t_j)?,
+        ))
     }
 
     /// R_DS(on) in Ω at junction temperature `t_j` in °C, like [`MosfetParams::r_ds_on`] but
@@ -138,9 +173,12 @@ impl MosfetParams {
         i_rms * i_rms * self.r_ds_on(t_j)
     }
 
-    /// Switching loss for hard switching of current `i` at voltage `v` with frequency `f_sw`.
-    pub fn switching_loss(&self, i: f64, v: f64, f_sw: f64) -> f64 {
-        f_sw * (self.e_on_ref + self.e_off_ref) * (i / self.i_ref) * (v / self.v_ref)
+    /// Switching loss in W for hard switching of the current `i` in A at the voltage `v` in V with the
+    /// frequency `f_sw` in Hz at the junction temperature `t_j` in °C. Errors as
+    /// [`Self::switching_energies`].
+    pub fn switching_loss(&self, i: f64, v: f64, f_sw: f64, t_j: f64) -> Result<f64> {
+        let (e_on, e_off) = self.switching_energies(t_j)?;
+        Ok(f_sw * (e_on + e_off) * (i / self.i_ref) * (v / self.v_ref))
     }
 }
 
@@ -156,6 +194,8 @@ mod tests {
             e_off_ref: 50e-6,
             i_ref: 20.0,
             v_ref: 400.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         }
     }
 
@@ -169,9 +209,9 @@ mod tests {
         let f = fet();
         assert!((f.conduction_loss(10.0, 25.0) - 1.0).abs() < 1e-12);
         // At the reference point: 150 µJ · 10 kHz = 1.5 W.
-        assert!((f.switching_loss(20.0, 400.0, 10e3) - 1.5).abs() < 1e-12);
+        assert!((f.switching_loss(20.0, 400.0, 10e3, 25.0).unwrap() - 1.5).abs() < 1e-12);
         // Half current, half voltage → a quarter.
-        assert!((f.switching_loss(10.0, 200.0, 10e3) - 0.375).abs() < 1e-12);
+        assert!((f.switching_loss(10.0, 200.0, 10e3, 25.0).unwrap() - 0.375).abs() < 1e-12);
     }
 
     #[test]

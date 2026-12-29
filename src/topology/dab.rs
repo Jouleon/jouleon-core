@@ -372,7 +372,13 @@ impl DabOperatingPoint {
                 )
             };
             let (hs, ls) = (&switches[2 * leg], &switches[2 * leg + 1]);
-            let (sw_hs, sw_ls) = hard.mosfet_switching_losses(hs, ls, v, self.f_sw)?;
+            let (sw_hs, sw_ls) = hard.mosfet_switching_losses(
+                hs,
+                ls,
+                v,
+                self.f_sw,
+                (t_j[2 * leg], t_j[2 * leg + 1]),
+            )?;
             for (fet, t, sw, on, off) in [
                 (hs, t_j[2 * leg], sw_hs, hard.hs_turn_on, hard.hs_turn_off),
                 (
@@ -536,6 +542,8 @@ mod tests {
             e_off_ref: 150e-6,
             i_ref: 40.0,
             v_ref: 800.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         }
     }
 
@@ -548,6 +556,8 @@ mod tests {
             e_off_ref: 5e-6,
             i_ref: 15.0,
             v_ref: 400.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         }
     }
 

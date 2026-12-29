@@ -350,9 +350,10 @@ impl PushPullOperatingPoint {
             // blocking voltage 2·V_in (module docs).
             let (i, v) = (w.i_switch_on, self.v_in);
             let l_loop = push_pull_loop_inductance(l_lk);
-            let k_on = leakage_turn_on_factor(m.e_on_ref, m.i_ref, m.v_ref, i, v, l_loop)?;
-            let e = (k_on * m.e_on_ref * w.i_switch_on * self.v_in
-                + m.e_off_ref * w.i_switch_off * w.v_switch_off)
+            let (e_on, e_off) = m.switching_energies(t_j[k])?;
+            let k_on = leakage_turn_on_factor(e_on, m.i_ref, m.v_ref, i, v, l_loop)?;
+            let e = (k_on * e_on * w.i_switch_on * self.v_in
+                + e_off * w.i_switch_off * w.v_switch_off)
                 / (m.i_ref * m.v_ref);
             sw[k] = Losses {
                 conduction: m.r_ds_on_checked(t_j[k])? * w.i_switch_rms * w.i_switch_rms,

@@ -234,6 +234,8 @@ fn element_loss_breakdown_matches_closed_form() {
         e_off_ref: 40e-6,
         i_ref: 50.0,
         v_ref: 50.0,
+        e_on_tc: 0.0,
+        e_off_tc: 0.0,
     };
     let dm = DiodeParams {
         t_j_ref: 25.0,
@@ -312,6 +314,8 @@ fn periodic_result_breakdown_sums_to_device_losses() {
         e_off_ref: 40e-6,
         i_ref: 50.0,
         v_ref: 50.0,
+        e_on_tc: 0.0,
+        e_off_tc: 0.0,
     };
     let body = DiodeParams {
         t_j_ref: 25.0,

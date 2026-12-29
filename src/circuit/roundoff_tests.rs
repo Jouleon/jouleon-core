@@ -50,6 +50,8 @@ fn push_pull_run() -> crate::Result<PeriodicResult> {
             e_off_ref: 10e-6,
             i_ref: 10.0,
             v_ref: 100.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         },
         body_diode: None,
     };

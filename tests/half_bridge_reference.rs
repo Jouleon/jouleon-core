@@ -25,6 +25,8 @@ fn example_sic_1200v() -> (MosfetParams, f64) {
             e_off_ref: 150e-6,
             i_ref: 40.0,
             v_ref: 800.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         },
         0.35,
     )
@@ -40,6 +42,8 @@ fn example_si_100v() -> (MosfetParams, f64) {
             e_off_ref: 40e-6,
             i_ref: 50.0,
             v_ref: 50.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         },
         0.5,
     )

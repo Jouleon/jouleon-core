@@ -18,7 +18,7 @@
 //!   zero-voltage switched. The energies scale with the event's blocking voltage, or with
 //!   [`DeviceSpec::v_commutation`] (e.g. the DC-link voltage) when it is set. This reproduces the mode-1 hard/soft rule of
 //!   [`crate::topology::HardSwitchedCurrents`] (issue #42). MOSFET energies scale linearly,
-//!   E = E_ref·(I/I_ref)·(V/V_ref) like [`MosfetParams::switching_loss`]; IGBT and diode
+//!   E = E_ref(T_j)·(I/I_ref)·(V/V_ref) like [`MosfetParams::switching_loss`]; IGBT and diode
 //!   energies use their [`crate::losses::EnergyScaling`].
 //!
 //! - **Output capacitance at a ZVS turn-on** ([`DeviceSpec::c_oss`] > 0, v2.11.0): the circuit
@@ -243,6 +243,14 @@ pub(super) fn hard_event(
 }
 
 impl SwitchModel {
+    /// Reference current (A) and voltage (V) of the switching energies.
+    pub(super) fn reference_point(&self) -> (f64, f64) {
+        match self {
+            SwitchModel::Mosfet(m) => (m.i_ref, m.v_ref),
+            SwitchModel::Igbt(g) => (g.e_scaling.i_ref, g.e_scaling.v_ref),
+        }
+    }
+
     /// On-state voltage V₀ (V) and resistance r (Ω) of the switch at `t_j` in °C: v = V₀ + r·i.
     pub(super) fn on_state(&self, t_j: f64) -> Result<(f64, f64)> {
         match self {
@@ -259,7 +267,8 @@ impl SwitchModel {
     pub(super) fn switching_energy(&self, on: bool, i: f64, v: f64, t_j: f64) -> Result<f64> {
         match self {
             SwitchModel::Mosfet(m) => {
-                let e_ref = if on { m.e_on_ref } else { m.e_off_ref };
+                let (e_on, e_off) = m.switching_energies(t_j)?;
+                let e_ref = if on { e_on } else { e_off };
                 Ok(e_ref * (i / m.i_ref) * (v / m.v_ref))
             }
             SwitchModel::Igbt(g) if on => g.e_on(i, v, t_j),

@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{check, prune_nodes, TemplateCircuit, TemplateDevice, TemplateWinding};
-use crate::circuit::losses::{CircuitLosses, ElementLosses, SwitchModel};
+use super::{add_energy, check, prune_nodes, TemplateCircuit, TemplateDevice, TemplateWinding};
+use crate::circuit::losses::{CircuitLosses, ElementLosses};
 use crate::circuit::SwitchingResult;
 use crate::circuit::{Circuit, NodeId, Pwm, TransformerWinding, Waveform};
 use crate::losses::leakage_turn_on_factor;
@@ -230,31 +230,14 @@ impl PushPullTemplate {
         let names = tc.circuit.elements.iter().map(|e| e.name.as_str());
         let l_out = names.clone().position(|n| n == "L_out");
         let l_out = &w.element_currents[l_out.ok_or_else(|| missing("L_out"))?];
-        let mut add = |device: usize, element: &str, e: f64, recovery: bool| -> Result<()> {
-            let p = e * self.f_sw;
-            if !p.is_finite() {
-                return Err(Error::NonFinite(format!(
-                    "switching loss of {element}: {p} W"
-                )));
-            }
-            losses.devices[device].losses.switching += p;
-            let el = elements.iter_mut().find(|x| x.element == element);
-            let el = el.ok_or_else(|| missing(element))?;
-            *if recovery {
-                &mut el.reverse_recovery
-            } else {
-                &mut el.switching
-            } += p;
-            Ok(())
+        let mut add = |device: usize, element: &str, e: f64, recovery: bool| {
+            add_energy(losses, elements, device, element, e * self.f_sw, recovery)
         };
         // S_a turns on at 0 and takes the current from D_b, S_b at T/2 from D_a.
         for (k, t) in [(0, 0.0), (1, 0.5 / self.f_sw)] {
             let i_l = w.value_at(l_out, t).max(0.0);
             if let Some((name, model)) = &tc.devices[k].switch {
-                let (i_ref, v_ref) = match model {
-                    SwitchModel::Mosfet(m) => (m.i_ref, m.v_ref),
-                    SwitchModel::Igbt(g) => (g.e_scaling.i_ref, g.e_scaling.v_ref),
-                };
+                let (i_ref, v_ref) = model.reference_point();
                 let e_ref = model.switching_energy(true, i_ref, v_ref, t_j[k])?;
                 let (i, v) = (i_l / self.n, self.v_in);
                 let l_loop = push_pull_loop_inductance(self.l_lk);

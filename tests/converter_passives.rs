@@ -561,6 +561,7 @@ fn flyback(i_out: f64) -> FlybackOperatingPoint {
         l_lk: 0.0,
         v_clamp: 100.0,
         f_sw: 100e3,
+        c_oss: 0.0,
     }
 }
 
@@ -583,6 +584,8 @@ fn small_fet() -> MosfetParams {
         e_off_ref: 0.0,
         i_ref: 10.0,
         v_ref: 100.0,
+        e_on_tc: 0.0,
+        e_off_tc: 0.0,
     }
 }
 

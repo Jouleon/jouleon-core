@@ -57,11 +57,18 @@
 //! - Switch: conduction R_DS(on)(T_j)·I_rms² (CCM: ramp 0 → I_min over t_c, trapezoid
 //!   I_min → I_pk over D_eff·T, "CCM, exact currents" below; triangle 0 → I_pk in DCM);
 //!   hard turn-off at I_pk against V_in + V_cl (V_in + n·V_out without
-//!   leakage). Turn-on: with L_lk > 0 the leakage limits di/dt and the switch turns on at
-//!   zero current (the rectifier current falls with the same leakage, no recovery); the
-//!   capacitive turn-on loss (C_oss) is outside the model. With L_lk = 0 in CCM the turn-on is
-//!   hard at I_v against V_in + n·V_out and the rectifier recovers at n·I_v against
-//!   V_in/n + V_out. DCM turns on at zero current.
+//!   leakage). Turn-on in CCM: the switch takes I_v against V_in + n·V_out while the current commutates
+//!   through L_lk, which leaves E_on(L)/E_on = 1/(1 + L_lk/L_c) of the hard turn-on energy
+//!   ([`crate::losses::leakage_turn_on_factor`], an estimate; 1 for L_lk = 0), and the rectifier recovers from
+//!   n·I_on against V_in/n + V_out. The datasheet E_rec is used unchanged; it belongs to the di/dt of the
+//!   datasheet, and the leakage gives n·(V_in + n·V_out)/L_lk. DCM turns on at zero current without
+//!   recovery.
+//! - Output capacitance C_oss ([`FlybackOperatingPoint::c_oss`], 0: left out): its energy ½·C_oss·V² becomes heat in
+//!   the channel at every turn-on, with V = V_in + n·V_out in CCM and V = V_in in DCM (the ringing of the idle
+//!   interval has decayed; a turn-on in a valley loses less, on a crest more). A datasheet E_off is measured at
+//!   the drain terminal and contains the energy that charges C_oss, so only the part above the counted E_off is
+//!   added: E = E_on(L) + max(E_off, ½·C_oss·V²). This matters at small currents, where the linear scaling with
+//!   the current lets E_off fall below the stored energy.
 //! - Rectifier: V_F0(T_j)·I_out + r_F(T_j)·I_rms² (Graovac/Pürschel) with the secondary
 //!   current n·(i_m − i_p) (CCM: three linear pieces over (1 − D_eff)·T, below; triangle
 //!   over D_2·T in DCM); its average is I_out exactly (charge balance).
@@ -88,7 +95,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::losses::{DiodeParams, Losses, MosfetParams};
+use crate::losses::{leakage_turn_on_factor, DiodeParams, Losses, MosfetParams};
 use crate::{Error, Result};
 
 /// Operating point of the flyback converter (SI units).
@@ -112,6 +119,15 @@ pub struct FlybackOperatingPoint {
     pub v_clamp: f64,
     /// Switching frequency in Hz (finite, > 0).
     pub f_sw: f64,
+    /// Energy-equivalent output capacitance C_o(er) of the switch plus any external capacitance across it, in F
+    /// (finite, ≥ 0; default 0: no capacitive turn-on loss, module docs). Not serialised when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub c_oss: f64,
+}
+
+/// Serde helper: `x == 0`.
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
 }
 
 /// Conduction mode of the magnetizing current.
@@ -158,10 +174,10 @@ pub struct FlybackWaveforms {
     /// Mean magnetizing (= primary) current during its rise D_eff·T, (I_min + I_pk)/2, in A
     /// (a ramp from I_min to I_pk; I_pk/2 in DCM).
     pub i_m_on_avg: f64,
-    /// True when the switch turns on at zero current: with leakage (L_lk > 0 limits the
+    /// True when the ideal switch turns on at zero current: with leakage (L_lk > 0 limits the
     /// di/dt of the primary current, which rises from zero while the rectifier current falls
-    /// to zero through the same leakage, so the rectifier also turns off at zero current
-    /// without reverse recovery) or in DCM (the magnetizing current is zero at turn-on).
+    /// to zero through the same leakage) or in DCM (the magnetizing current is zero at turn-on). In CCM a
+    /// real switch still has part of its turn-on energy and the rectifier its recovery: the losses count both.
     /// False only for CCM without leakage: hard turn-on at I_v and recovery of the rectifier
     /// at n·I_v. Module docs ("Losses").
     pub zero_current_turn_on: bool,
@@ -243,6 +259,7 @@ impl FlybackOperatingPoint {
             ("l_lk", self.l_lk),
             ("v_clamp", self.v_clamp),
             ("f_sw", self.f_sw),
+            ("c_oss", self.c_oss),
         ];
         if let Some((name, x)) = fields.iter().find(|(_, x)| !x.is_finite()) {
             return Err(invalid(format!("{name} = {x} must be finite")));
@@ -258,8 +275,10 @@ impl FlybackOperatingPoint {
                 return Err(invalid(format!("{name} = {x} must be > 0")));
             }
         }
-        if self.i_out < 0.0 || self.l_lk < 0.0 {
-            return Err(invalid("i_out (A) and l_lk (H) must be >= 0".into()));
+        if self.i_out < 0.0 || self.l_lk < 0.0 || self.c_oss < 0.0 {
+            return Err(invalid(
+                "i_out (A), l_lk (H) and c_oss (F) must be >= 0".into(),
+            ));
         }
         if self.l_lk > 0.0 && self.v_clamp <= self.n * self.v_out {
             return Err(invalid(format!(
@@ -280,6 +299,29 @@ impl FlybackOperatingPoint {
     /// Reflected output voltage n·V_out in V.
     fn v_reflected(&self) -> f64 {
         self.n * self.v_out
+    }
+
+    /// Switch voltage in V right before the turn-on: V_in + n·V_out in CCM, V_in in DCM (module docs).
+    pub(crate) fn v_turn_on(&self, ccm: bool) -> f64 {
+        self.v_in + if ccm { self.v_reflected() } else { 0.0 }
+    }
+
+    /// Part of the hard turn-on energy that is left when the current `i` in A commutates through the leakage
+    /// in CCM (module docs); `e_on_ref` in J at `i_ref` in A and `v_ref` in V.
+    pub(crate) fn turn_on_factor(
+        &self,
+        e_on_ref: f64,
+        i_ref: f64,
+        v_ref: f64,
+        i: f64,
+    ) -> Result<f64> {
+        leakage_turn_on_factor(e_on_ref, i_ref, v_ref, i, self.v_turn_on(true), self.l_lk)
+    }
+
+    /// Energy of C_oss in J that is lost at the turn-on and not part of the turn-off energy `e_off` in J
+    /// (module docs).
+    pub(crate) fn capacitive_energy(&self, ccm: bool, e_off: f64) -> f64 {
+        (0.5 * self.c_oss * self.v_turn_on(ccm).powi(2) - e_off).max(0.0)
     }
 
     /// Ideal waveforms at this operating point (module docs).
@@ -467,18 +509,20 @@ impl FlybackOperatingPoint {
         switch.validate()?;
         rectifier.validate()?;
         let f = self.f_sw;
-        let hard_on = !w.zero_current_turn_on;
+        let ccm = w.mode == FlybackMode::Continuous;
+        let (e_on, e_off) = switch.switching_energies(t_j.0)?;
         let e = |e_ref: f64, i: f64, v: f64| e_ref * (i / switch.i_ref) * (v / switch.v_ref);
-        let mut e_sw = e(switch.e_off_ref, w.i_switch_off, w.v_switch_off);
-        if hard_on {
-            e_sw += e(switch.e_on_ref, w.i_switch_on, w.v_switch_off);
-        }
+        let (i_on, v_on) = (w.i_valley, self.v_turn_on(ccm));
+        let e_off = e(e_off, w.i_switch_off, w.v_switch_off);
+        let e_sw = e_off
+            + self.turn_on_factor(e_on, switch.i_ref, switch.v_ref, i_on)? * e(e_on, i_on, v_on)
+            + self.capacitive_energy(ccm, e_off);
         let sw = Losses {
             conduction: switch.r_ds_on_checked(t_j.0)? * w.i_switch_rms.powi(2),
             switching: f * e_sw,
         };
-        let rec = if hard_on {
-            rectifier.recovery_loss(w.i_rectifier_off, w.v_rectifier_off, f, t_j.1)?
+        let rec = if ccm {
+            rectifier.recovery_loss(self.n * w.i_m_turn_on, w.v_rectifier_off, f, t_j.1)?
         } else {
             0.0
         };

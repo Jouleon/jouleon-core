@@ -218,7 +218,7 @@ impl HalfBridgeOperatingPoint {
         let (i_avg_hs, i_avg_ls) = self.switch_avg_currents();
         let (i_valley, i_peak) = self.commutation_currents();
         let (sw_hs, sw_ls) = HardSwitchedCurrents::from_commutation_currents(i_valley, i_peak)?
-            .mosfet_switching_losses(hs, ls, self.v_dc, self.f_sw)?;
+            .mosfet_switching_losses(hs, ls, self.v_dc, self.f_sw, t_j)?;
         let res = HalfBridgeLosses {
             duty: self.duty(),
             high_side: HalfBridgeSwitch {
@@ -285,8 +285,8 @@ impl HalfBridgeOperatingPoint {
         check_thermal_inputs(r_th_ja.1, t_ambient)?;
         check_switches(hs, ls, (t_ambient, t_ambient))?;
         // The losses are separable per switch: the HS loss depends only on the HS junction
-        // temperature and vice versa (no shared thermal path, switching loss independent of
-        // T_j). Holding the other switch at 25 °C while solving one is therefore exact; it
+        // temperature and vice versa (no shared thermal path, switching loss at the
+        // T_j of the switch itself). Holding the other switch at 25 °C while solving one is therefore exact; it
         // would not be with a shared heat sink or a temperature-dependent cross term.
         let hs_res = solve_junction_temperature(
             |t| {
@@ -435,6 +435,8 @@ mod tests {
             e_off_ref: 40e-6,
             i_ref: 50.0,
             v_ref: 50.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         }
     }
 
@@ -447,6 +449,8 @@ mod tests {
             e_off_ref: 70e-6,
             i_ref: 30.0,
             v_ref: 60.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         }
     }
 
@@ -615,6 +619,8 @@ mod tests {
             e_off_ref: 150e-6,
             i_ref: 40.0,
             v_ref: 800.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         };
         let r = op(800.0, 400.0, 20.0, 8.0, 50e3)
             .losses_coupled(&sic, &sic, (1.35, 1.35), 40.0)

@@ -471,6 +471,7 @@ fn flyback(i_out: f64, l_m: f64, l_lk: f64) -> FlybackOperatingPoint {
         l_lk,
         v_clamp: 60.0,
         f_sw: 100e3,
+        c_oss: 0.0,
     }
 }
 
