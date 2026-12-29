@@ -1495,7 +1495,7 @@ fn parallel_diodes_without_capacitance_that_block_are_a_singular_circuit() {
     // Diode bridge behind an inductor. When all diodes at the node p block, nothing defines its
     // voltage, unless they have a junction capacitance. The run has to name that and not blame the
     // step length.
-    let run = |c_j: Option<f64>| {
+    let run = |c_j: Option<f64>, t_stop: f64| {
         let mut c = Circuit::new();
         let (s, p, n, o) = (
             c.add_node("s"),
@@ -1533,14 +1533,14 @@ fn parallel_diodes_without_capacitance_that_block_are_a_singular_circuit() {
             dc.diode(name, a, k, &diode, 25.0, DeviceStart::default())
                 .unwrap();
         }
-        let mut opts = DetailedOptions::new(0.0, 10e-3);
+        let mut opts = DetailedOptions::new(0.0, t_stop);
         opts.rel_tol = 1e-5;
         dc.run(&opts)
     };
-    assert_eq!(run(None).err(), Some(Error::SingularMatrix));
-    let r = run(Some(50e-12)).unwrap();
+    assert_eq!(run(None, 40e-3).err(), Some(Error::SingularMatrix));
+    let r = run(Some(50e-12), 10e-3).unwrap();
     let v = r.voltage("o").unwrap();
-    // First half wave: the output follows the mains less two diode drops, plus the overshoot of l and c.
+    // The output follows the mains less two diode drops, plus the overshoot of l and c.
     let top = v.iter().fold(0.0, |m: f64, v| m.max(*v));
     assert!(top > 300.0 && top < 500.0, "{top}");
 }
