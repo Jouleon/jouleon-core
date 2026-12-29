@@ -351,7 +351,7 @@ impl PushPullOperatingPoint {
             let (i, v) = (w.i_switch_on, self.v_in);
             let l_loop = push_pull_loop_inductance(l_lk);
             let (e_on, e_off) = m.switching_energies(t_j[k])?;
-            let k_on = leakage_turn_on_factor(e_on, m.i_ref, m.v_ref, i, v, l_loop)?;
+            let k_on = leakage_turn_on_factor(m.e_on_ref, m.i_ref, m.v_ref, i, v, l_loop)?;
             let e = (k_on * e_on * w.i_switch_on * self.v_in
                 + e_off * w.i_switch_off * w.v_switch_off)
                 / (m.i_ref * m.v_ref);

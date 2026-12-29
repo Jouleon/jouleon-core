@@ -29,6 +29,7 @@ pub mod waveform;
 
 pub use igbt::{DiodeParams, EnergyScaling, IgbtParams, SwitchOperatingPoint};
 pub use leakage::leakage_turn_on_factor;
+pub(crate) use leakage::T_J_RISE;
 pub use magnetics::{
     closed_period_equivalent_frequencies, dowell_factor, dowell_factor_real, dowell_layer_factor,
     dowell_layer_loss, piecewise_linear_equivalent_frequencies, resistivity,

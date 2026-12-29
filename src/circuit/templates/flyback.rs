@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{add_energy, check, TemplateCircuit, TemplateDevice, TemplateWinding};
 use crate::circuit::losses::{CircuitLosses, ElementLosses};
 use crate::circuit::{Circuit, NodeId, Pwm, SwitchingResult, TransformerWinding, Waveform};
-use crate::losses::{DiodeParams, MosfetParams};
+use crate::losses::{DiodeParams, MosfetParams, T_J_RISE};
 use crate::topology::FlybackOperatingPoint;
 use crate::{Error, Result};
 
@@ -191,7 +191,7 @@ impl FlybackTemplate {
             let mut e = op.capacitive_energy(ccm, e_off);
             if ccm {
                 let (i_ref, v_ref) = model.reference_point();
-                let e_ref = model.switching_energy(true, i_ref, v_ref, t_j[0])?;
+                let e_ref = model.switching_energy(true, i_ref, v_ref, T_J_RISE)?;
                 e += op.turn_on_factor(e_ref, i_ref, v_ref, i_on)?
                     * model.switching_energy(true, i_on, op.v_turn_on(true), t_j[0])?;
             }

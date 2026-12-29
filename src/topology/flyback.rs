@@ -307,7 +307,7 @@ impl FlybackOperatingPoint {
     }
 
     /// Part of the hard turn-on energy that is left when the current `i` in A commutates through the leakage
-    /// in CCM (module docs); `e_on_ref` in J at `i_ref` in A and `v_ref` in V.
+    /// in CCM (module docs); `e_on_ref` in J at 25 °C, `i_ref` in A and `v_ref` in V.
     pub(crate) fn turn_on_factor(
         &self,
         e_on_ref: f64,
@@ -515,7 +515,8 @@ impl FlybackOperatingPoint {
         let (i_on, v_on) = (w.i_valley, self.v_turn_on(ccm));
         let e_off = e(e_off, w.i_switch_off, w.v_switch_off);
         let e_sw = e_off
-            + self.turn_on_factor(e_on, switch.i_ref, switch.v_ref, i_on)? * e(e_on, i_on, v_on)
+            + self.turn_on_factor(switch.e_on_ref, switch.i_ref, switch.v_ref, i_on)?
+                * e(e_on, i_on, v_on)
             + self.capacitive_energy(ccm, e_off);
         let sw = Losses {
             conduction: switch.r_ds_on_checked(t_j.0)? * w.i_switch_rms.powi(2),

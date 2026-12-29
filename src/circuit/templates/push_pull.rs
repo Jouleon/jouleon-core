@@ -6,7 +6,7 @@ use super::{add_energy, check, prune_nodes, TemplateCircuit, TemplateDevice, Tem
 use crate::circuit::losses::{CircuitLosses, ElementLosses};
 use crate::circuit::SwitchingResult;
 use crate::circuit::{Circuit, NodeId, Pwm, TransformerWinding, Waveform};
-use crate::losses::leakage_turn_on_factor;
+use crate::losses::{leakage_turn_on_factor, T_J_RISE};
 use crate::topology::{push_pull_loop_inductance, PushPullOperatingPoint};
 use crate::{Error, Result};
 
@@ -238,7 +238,7 @@ impl PushPullTemplate {
             let i_l = w.value_at(l_out, t).max(0.0);
             if let Some((name, model)) = &tc.devices[k].switch {
                 let (i_ref, v_ref) = model.reference_point();
-                let e_ref = model.switching_energy(true, i_ref, v_ref, t_j[k])?;
+                let e_ref = model.switching_energy(true, i_ref, v_ref, T_J_RISE)?;
                 let (i, v) = (i_l / self.n, self.v_in);
                 let l_loop = push_pull_loop_inductance(self.l_lk);
                 let factor = leakage_turn_on_factor(e_ref, i_ref, v_ref, i, v, l_loop)?;

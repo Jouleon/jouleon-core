@@ -152,10 +152,10 @@ fn buck_switching_loss_at_temperature() {
     close(r.t_j_high_side, 40.0 + 2.0 * p.high_side.total(), 1e-6);
 }
 
-/// Every converter with MOSFETs gives at 125 °C what it gives with the energies of 125 °C as constants, in
+/// A converter without leakage gives at 125 °C what it gives with the energies of 125 °C as constants, in
 /// both modes.
 #[test]
-fn every_converter_uses_the_energies_of_its_temperature() {
+fn hard_switched_converters_use_the_energies_of_their_temperature() {
     let same = |a: Vec<f64>, b: Vec<f64>| {
         assert!(a.iter().any(|x| *x > 0.0));
         a.iter().zip(&b).for_each(|(a, b)| close(*a, *b, 1e-9));
@@ -194,7 +194,7 @@ fn every_converter_uses_the_energies_of_its_temperature() {
         phase_shift: 0.2,
         f_sw: 1e5,
     };
-    let [a, b] = hot.clone().map(|m| {
+    let [a, b] = hot.map(|m| {
         let l = op.losses(&vec![m.clone(); 8], &[t; 8]).unwrap();
         let device = TemplateDevice::Mosfet {
             params: m,
@@ -207,16 +207,37 @@ fn every_converter_uses_the_energies_of_its_temperature() {
     });
     assert!(a[4] > 1.0 && a[12] > 1.0, "{a:?}");
     same(a, b);
+}
+
+/// Converters whose current commutates through a leakage: the temperature scales the energies, 1.4 for E_on and
+/// 1.1 for E_off at 125 °C, but not the part of E_on that the leakage leaves, because the current rise time is
+/// that of 25 °C (`losses/leakage.rs`). In both modes; the resistance is constant, so the currents are the same.
+#[test]
+fn temperature_does_not_change_the_part_that_the_leakage_leaves() {
+    let ratio = |what: &str, factor: f64, run: &dyn Fn(&MosfetParams, f64) -> Vec<f64>| {
+        let mut m = MosfetParams {
+            r_ds_on_tc: 0.0,
+            ..fet()
+        };
+        match what {
+            "on" => m.e_off_ref = 0.0,
+            _ => m.e_on_ref = 0.0,
+        }
+        for (hot, cold) in run(&m, 125.0).iter().zip(run(&m, 25.0)) {
+            assert!(cold > 1e-3, "{what}: {cold}");
+            close(*hot, factor * cold, 1e-6);
+        }
+    };
 
     let op = flyback(10.0, 3e-6, 0.0);
-    let [a, b] = hot.clone().map(|m| {
-        let l = op.losses(&m, &diode(), (t, t)).unwrap();
-        let tpl = FlybackTemplate::from_operating_point(&op, 1e-3, &m, &diode()).unwrap();
-        let mut v = mode3(PeriodicTemplate::Flyback(tpl), 1e5, t);
-        v.push(l.switch.switching);
-        v
-    });
-    same(a, b);
+    let run = |m: &MosfetParams, t: f64| {
+        let l = op.losses(m, &diode(), (t, t)).unwrap();
+        let tpl = FlybackTemplate::from_operating_point(&op, 1e-3, m, &diode()).unwrap();
+        let v = mode3(PeriodicTemplate::Flyback(tpl), 1e5, t);
+        vec![v[0], l.switch.switching]
+    };
+    ratio("on", 1.4, &run);
+    ratio("off", 1.1, &run);
 
     let op = PushPullOperatingPoint {
         v_in: 24.0,
@@ -226,23 +247,23 @@ fn every_converter_uses_the_energies_of_its_temperature() {
         i_ripple: 2.0,
         f_sw: 1e5,
     };
-    let [a, b] = hot.map(|m| {
+    let run = |m: &MosfetParams, t: f64| {
         let l = op
-            .losses_with_leakage([&m, &m], [&diode(), &diode()], [t; 4], 20e-9)
+            .losses_with_leakage([m, m], [&diode(), &diode()], [t; 4], 20e-9)
             .unwrap();
         let sw = TemplateDevice::Mosfet {
-            params: m,
+            params: m.clone(),
             body_diode: None,
         };
         let d = TemplateDevice::Diode(diode());
         let tpl =
             PushPullTemplate::from_operating_point(&op, 100e-6, vec![sw.clone(), sw, d.clone(), d]);
         let tpl = tpl.unwrap().with_leakage(20e-9).unwrap();
-        let mut v = mode3(PeriodicTemplate::PushPull(tpl), 1e5, t);
-        v.push(l.switches[0].switching);
-        v
-    });
-    same(a, b);
+        let v = mode3(PeriodicTemplate::PushPull(tpl), 1e5, t);
+        vec![v[0], v[1], l.switches[0].switching]
+    };
+    ratio("on", 1.4, &run);
+    ratio("off", 1.1, &run);
 }
 
 /// Phase-shifted full bridge with rectifier diodes: turn-off of the primary at the temperature of the switch,

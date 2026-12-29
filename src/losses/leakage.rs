@@ -14,6 +14,8 @@
 //!   Semiconductor Devices*, 2nd ed., ch. 6, power MOSFET turn-on with an inductive load).
 //! - t_ri from the datasheet energy: with linear edges E_on,ref = ½·V_ref·I_ref·(t_ri + t_fv); the
 //!   current rise takes half of the time, t_ri = E_on,ref/(V_ref·I_ref).
+//!   The energy at 25 °C sets t_ri at every junction temperature ([`T_J_RISE`]): E_on of a SiC MOSFET grows
+//!   with the temperature through the recovery charge of the freewheeling diode, not through a slower current rise.
 //! - Inductive divider: L and the switch share the voltage V like L·di/dt and the voltage that the
 //!   switch needs to carry the rise. With L_c = V/(di/dt), the inductance that takes the whole voltage at
 //!   the undisturbed di/dt, the remaining part is E_on(L)/E_on = 1/(1 + L/L_c).
@@ -28,9 +30,12 @@
 
 use crate::{Error, Result};
 
+/// Junction temperature in °C whose turn-on energy gives the current rise time (module docs).
+pub(crate) const T_J_RISE: f64 = 25.0;
+
 /// Part of the hard turn-on energy that is left when the current `i` in A (≥ 0) commutates from the
 /// voltage `v` in V (> 0) through the inductance `l` in H (≥ 0), dimensionless in 0…1 (module docs).
-/// `e_on_ref` in J (≥ 0) is the turn-on energy at `i_ref` in A and `v_ref` in V (both > 0).
+/// `e_on_ref` in J (≥ 0) is the turn-on energy at 25 °C, `i_ref` in A and `v_ref` in V (both > 0).
 ///
 /// # Errors
 ///
