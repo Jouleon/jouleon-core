@@ -3818,6 +3818,15 @@ impl Circuit {
                     // With the elements as close to their sign change (see `Engine::marginal`).
                     let mut group = vec![j];
                     group.extend(eng.marginal(t, &new.sol, &on, &[j]));
+                    // They were as close at the end of the step. A thyristor that still conducts at its
+                    // start stays on: turned off too early, it cannot turn on again without a gate pulse.
+                    let conducts = |k: usize| {
+                        let g = eng.indicator(t, &sol, k, true);
+                        g.is_some_and(|g| g > 2.0 * eng.abs_tol)
+                    };
+                    group.retain(|&k| {
+                        k == j || !on[k] || !eng.thyristors.contains(&k) || !conducts(k)
+                    });
                     for &k in &group {
                         on[k] = !on[k];
                     }

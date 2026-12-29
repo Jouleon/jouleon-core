@@ -511,6 +511,35 @@ fn a_controller_sets_the_firing_angle() {
     }
 }
 
+/// Physics: no current through an inductor jumps. While the line commutates, two thyristors of a bridge
+/// come close to their switching point together, and none of them may block before its own current ends.
+#[test]
+fn no_inductor_current_jumps_when_a_thyristor_blocks() {
+    for degrees in (6..=126).step_by(4) {
+        let alpha = f64::from(degrees).to_radians();
+        let l = Load {
+            r: 5.76,
+            l: 1.3e-2,
+            e: -134.0,
+            i0: 0.0,
+        };
+        let c = bridge_1ph(325.0, 4.7e-5, alpha, (0.0, 1e-3, 1.5e-4), &l);
+        let w = steady(&c).waveforms;
+        for name in ["Ls", "Ld"] {
+            let i = &w.element_currents[index(&c, name)];
+            let peak = i.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+            for k in 1..i.len() {
+                let jump = (i[k] - i[k - 1]).abs();
+                assert!(
+                    w.times[k] > w.times[k - 1] || jump < 1e-3 * peak,
+                    "{name} at α = {degrees}°: {jump} A of {peak} A at {} s",
+                    w.times[k]
+                );
+            }
+        }
+    }
+}
+
 /// A run that goes on from the end of another one starts with blocked thyristors, and values out of
 /// range are errors.
 #[test]
