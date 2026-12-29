@@ -299,8 +299,8 @@ impl Integrator<'_, '_> {
 
 /// Capacitor voltage (V) or inductor current (A) of state element `j` at point `k` of `res`.
 fn state_value(c: &Circuit, res: &SwitchingResult, j: usize, k: usize) -> f64 {
-    match c.elements[j].kind {
-        ElementKind::Capacitor { .. } => {
+    match &c.elements[j].kind {
+        kind if kind.is_capacitor() => {
             let v = |n: NodeId| n.0.checked_sub(1).map_or(0.0, |i| res.node_voltages[i][k]);
             v(c.elements[j].a) - v(c.elements[j].b)
         }
@@ -388,6 +388,58 @@ pub fn periodic_steady_state_observed(
     match opts.mode {
         PeriodicMode::BruteForce => brute_force(&mut int, x_start, opts),
         PeriodicMode::Shooting => shooting(&mut int, x_start, opts),
+    }
+}
+
+impl Circuit {
+    /// [`Circuit::linearized`] at the mean state of the periodic steady state with period `period` (s),
+    /// found with `opts`: the incremental inductances and capacitances for the ripple and everything
+    /// faster, for calculations that need a linear circuit ([`crate::emc`]). The linear elements
+    /// start from the periodic state at t = 0. A linear circuit comes back unchanged.
+    ///
+    /// The approximation is good for a ripple that is small against the bend of the characteristic; for
+    /// an inductor that saturates within each period it is not.
+    ///
+    /// Errors: those of [`periodic_steady_state_observed`].
+    pub fn linearized_in_steady_state(
+        &self,
+        period: f64,
+        opts: &PeriodicOptions,
+        observer: &mut dyn FnMut(Progress) -> Control,
+    ) -> Result<Circuit> {
+        self.validate()?;
+        if self.reject_nonlinear().is_ok() {
+            return Ok(self.clone());
+        }
+        let s = periodic_steady_state_observed(self, period, None, opts, observer)?;
+        let w = &s.waveforms;
+        let (from, to) = (w.times[0], w.times[w.times.len() - 1]);
+        let mean: Vec<f64> = w
+            .state_elements
+            .iter()
+            .map(|&j| {
+                let v;
+                let x: &[f64] = if self.elements[j].kind.is_capacitor() {
+                    v = w.element_voltage(self, j);
+                    &v
+                } else {
+                    &w.element_currents[j]
+                };
+                w.integrate(x, None, from, to) / (to - from)
+            })
+            .collect();
+        let mut c = self.linearized(Some(&mean))?;
+        for (&j, x) in w.state_elements.iter().zip(&s.x0) {
+            if self.elements[j].kind.curve().is_none() {
+                continue;
+            }
+            match &mut c.elements[j].kind {
+                ElementKind::Capacitor { v0: start, .. }
+                | ElementKind::Inductor { i0: start, .. } => *start = *x,
+                _ => {}
+            }
+        }
+        Ok(c)
     }
 }
 

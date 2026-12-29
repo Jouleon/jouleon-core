@@ -21,6 +21,10 @@
 //! ignore them. [`SharedHeatsink::transient_network`] builds the shared heat sink with Cauer
 //! ladders for the junction–case models and a lumped heat-sink capacity. The integrator is in
 //! [`super::transient`].
+//!
+//! Besides ambient, a network can have places of a fixed temperature
+//! ([`ThermalNetwork::add_resistance_to_temperature`]) and constant heat sources
+//! ([`ThermalNetwork::add_heat_source`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +45,26 @@ pub struct ThermalNetwork {
     /// Heat capacities `(node, c)` in J/K, summed per node. Only used by transient solves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     capacitances: Vec<(usize, f64)>,
+    /// Resistances `(node, r, t)` in K/W to places of the fixed temperature `t` in °C.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fixed: Vec<(usize, f64, f64)>,
+    /// Constant heat `(node, p)` in W into a node, summed per node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    heat: Vec<(usize, f64)>,
+}
+
+/// Dense matrices of a [`ThermalNetwork`] with n nodes ([`ThermalNetwork::assemble`]).
+pub(crate) struct ThermalMatrices {
+    /// Conductance matrix G (n × n, row-major) in W/K, with the resistances to ambient and to fixed
+    /// temperatures on its diagonal.
+    pub g: Vec<f64>,
+    /// Conductance of every node to ambient in W/K.
+    pub b: Vec<f64>,
+    /// Constant heat into every node in W: the heat sources, and T/r of each resistance r to a fixed
+    /// temperature T in °C.
+    pub s: Vec<f64>,
+    /// Heat capacity of every node in J/K.
+    pub c: Vec<f64>,
 }
 
 impl ThermalNetwork {
@@ -50,7 +74,55 @@ impl ThermalNetwork {
             nodes,
             resistances: Vec::new(),
             capacitances: Vec::new(),
+            fixed: Vec::new(),
+            heat: Vec::new(),
         }
+    }
+
+    /// Adds a thermal resistance `r_th` in K/W (finite, `> 0`) from node `node` to a place that keeps
+    /// the temperature `t` in °C (finite, above −273.15 °C) whatever heat flows: a cold plate, a coolant,
+    /// a measured case temperature. It is a path like the one to ambient.
+    pub fn add_resistance_to_temperature(
+        &mut self,
+        node: usize,
+        r_th: f64,
+        t: f64,
+    ) -> Result<&mut Self> {
+        if !(r_th.is_finite() && r_th > 0.0) {
+            return Err(Error::InvalidParameter(format!(
+                "thermal resistance r_th = {r_th} K/W must be finite and > 0"
+            )));
+        }
+        check_fixed_temperature(t)?;
+        self.check_node(node)?;
+        self.fixed.push((node, r_th, t));
+        Ok(self)
+    }
+
+    /// Adds a constant heat source `p` in W (finite; negative removes heat) at node `node`, for parts
+    /// whose losses are known and not calculated. Several sources on one node add up.
+    pub fn add_heat_source(&mut self, node: usize, p: f64) -> Result<&mut Self> {
+        if !p.is_finite() {
+            return Err(Error::InvalidParameter(format!(
+                "heat source p = {p} W must be finite"
+            )));
+        }
+        self.check_node(node)?;
+        self.heat.push((node, p));
+        Ok(self)
+    }
+
+    /// Temperatures of all nodes in °C without other heat than the constant sources of the network, at
+    /// the ambient temperature `t_ambient` in °C: the state on which the heat of the devices adds
+    /// ([`Self::transfer_resistances`]).
+    ///
+    /// Errors: as [`Self::temperatures`].
+    pub fn idle_temperatures(&self, t_ambient: f64) -> Result<Vec<f64>> {
+        if self.fixed.is_empty() && self.heat.is_empty() {
+            check_t_ambient(t_ambient)?;
+            return Ok(vec![t_ambient; self.nodes]);
+        }
+        self.temperatures(&vec![0.0; self.nodes], t_ambient)
     }
 
     /// Adds a heat capacity `c` in J/K (finite, `> 0`) from node `node` to the thermal
@@ -79,10 +151,8 @@ impl ThermalNetwork {
             .sum()
     }
 
-    /// Dense assembly for the transient solver: row-major conductance matrix `G` (n × n, W/K),
-    /// conductance of every node to ambient `b` (W/K, `b = G·1`) and heat capacity per node
-    /// `c` (J/K). Validates resistances and capacities first.
-    pub(crate) fn assemble(&self) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    /// Dense assembly for the transient solver. Validates resistances and capacities first.
+    pub(crate) fn assemble(&self) -> Result<ThermalMatrices> {
         self.validate()?;
         let n = self.nodes;
         let mut g = vec![0.0; n * n];
@@ -103,6 +173,14 @@ impl ThermalNetwork {
                 (None, None) => {}
             }
         }
+        let mut s = vec![0.0; n];
+        for &(i, r, t) in &self.fixed {
+            g[i * n + i] += 1.0 / r;
+            s[i] += t / r;
+        }
+        for &(i, p) in &self.heat {
+            s[i] += p;
+        }
         let mut c = vec![0.0; n];
         for &(i, ci) in &self.capacitances {
             if !(ci.is_finite() && ci > 0.0) {
@@ -111,7 +189,7 @@ impl ThermalNetwork {
             self.check_node(i)?;
             c[i] += ci;
         }
-        Ok((g, b, c))
+        Ok(ThermalMatrices { g, b, s, c })
     }
 
     /// Number of non-ambient nodes.
@@ -160,11 +238,28 @@ impl ThermalNetwork {
                 self.check_node(n)?;
             }
         }
+        for &(n, r, t) in &self.fixed {
+            if !(r.is_finite() && r > 0.0) {
+                return Err(Error::InvalidParameter(format!(
+                    "thermal resistance {r} K/W"
+                )));
+            }
+            check_fixed_temperature(t)?;
+            self.check_node(n)?;
+        }
+        for &(n, p) in &self.heat {
+            if !p.is_finite() {
+                return Err(Error::InvalidParameter(format!("heat {p} W is not finite")));
+            }
+            self.check_node(n)?;
+        }
         Ok(())
     }
 
-    /// Steady-state temperature rise over ambient in K at every node, for the heat `heat[i]`
-    /// in W injected at node `i` (`heat.len()` must equal the node count).
+    /// Steady-state temperature rise in K at every node caused by the heat `heat[i]` in W injected at
+    /// node `i` (`heat.len()` must equal the node count): the rise over ambient in a network with
+    /// resistances and capacities only, over [`Self::idle_temperatures`] in one with fixed temperatures
+    /// or constant heat sources (superposition).
     ///
     /// Solves `G · ΔT = P` with [`crate::network::Network`].
     pub fn temperature_rise(&self, heat: &[f64]) -> Result<Vec<f64>> {
@@ -183,6 +278,9 @@ impl ThermalNetwork {
         for &(a, b, r) in &self.resistances {
             net.add_resistance(a, b, r);
         }
+        for &(n, r, _) in &self.fixed {
+            net.add_resistance(Some(n), None, r);
+        }
         for (i, &p) in heat.iter().enumerate() {
             if p != 0.0 {
                 net.add_current_source(Some(i), p);
@@ -196,11 +294,26 @@ impl ThermalNetwork {
         }
     }
 
-    /// Steady-state node temperatures in °C: `T_ambient` (°C) plus [`Self::temperature_rise`].
+    /// Steady-state node temperatures in °C for the heat `heat[i]` in W at node `i` on top of the
+    /// constant sources of the network, at the ambient temperature `t_ambient` in °C.
     pub fn temperatures(&self, heat: &[f64], t_ambient: f64) -> Result<Vec<f64>> {
         check_t_ambient(t_ambient)?;
+        self.validate()?;
+        // A resistance r to a place at T is one to ambient with the heat (T − T_a)/r into the node.
+        let mut heat = heat.to_vec();
+        let heat_at = |n: usize, p: f64, heat: &mut Vec<f64>| {
+            if let Some(h) = heat.get_mut(n) {
+                *h += p;
+            }
+        };
+        for &(n, r, t) in &self.fixed {
+            heat_at(n, (t - t_ambient) / r, &mut heat);
+        }
+        for &(n, p) in &self.heat {
+            heat_at(n, p, &mut heat);
+        }
         Ok(self
-            .temperature_rise(heat)?
+            .temperature_rise(&heat)?
             .into_iter()
             .map(|dt| t_ambient + dt)
             .collect())
@@ -220,6 +333,16 @@ impl ThermalNetwork {
             }
         }
         Ok(z)
+    }
+}
+
+fn check_fixed_temperature(t: f64) -> Result<()> {
+    if t.is_finite() && t > -273.15 {
+        Ok(())
+    } else {
+        Err(Error::InvalidParameter(format!(
+            "fixed temperature {t} °C must be finite and above -273.15 °C"
+        )))
     }
 }
 

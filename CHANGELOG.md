@@ -4,13 +4,41 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.13.1] - 2026-12-29
 
 ### Changed
 
 - Detailed transient (double pulse, conducted and radiated emission with real edges): Newton runs on the ports of
   the devices, and the circuit is factorised once per step. Conducted emission 1.49 s to 0.76 s, double pulse
   56 ms to 32 ms on the reference cases. There the results agree within 1e-9, elsewhere within the error tolerance of the run.
+
+## [3.13.0] - 2026-12-28
+
+### Added
+
+- Junction temperature over time of a switched circuit (`circuit::thermal_run`): conduction losses and
+  switching energies heat the transient thermal network during the run, the device parameters follow T_j
+  at a stated interval, and `periodic_junction_temperature` gives the ripple of a periodic steady state
+  (jouleon/jouleon#421).
+- Losses of a circuit over the operating points of a load profile (`circuit::operating_points`,
+  jouleon/jouleon#421).
+- Fixed temperatures and constant heat sources in `ThermalNetwork`; energies at one instant, periodic
+  state and settable node temperatures in `ThermalTransient` (jouleon/jouleon#421, #422).
+- Saturable inductor (`ElementKind::SaturableInductor`) and voltage-dependent capacitor
+  (`ElementKind::NonlinearCapacitor`) with a table of flux or charge (`circuit::ReactiveCurve`: from
+  L(i), a magnetic path with gap, or a DC-bias derating) in the transient and the periodic steady state;
+  core loss with the flux density of the characteristic; `Circuit::linearized` for small-signal and EMC
+  calculations (jouleon/jouleon#423, #424).
+- `PermeabilityBias::from_saturation`: permeability roll-off of a material of which only μ_r and B_sat are
+  known, e.g. a ferrite (jouleon/jouleon#423).
+
+### Fixed
+
+- Periodic steady state with a pulse source whose edge falls on the end of the period: rounding gave the
+  source the value before or after the edge in turn, and the calculation ended with "no convergence".
+- Loss calculation of a circuit whose current changes from the antiparallel diode to its IGBT (current through
+  zero while the gate is on): the leakage of the off state at that instant was reported as "conducts reverse
+  current".
 
 ## [3.12.0] - 2026-12-28
 

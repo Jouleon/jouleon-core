@@ -15,6 +15,7 @@ use super::igbt::check_finite;
 use super::magnetics::steinmetz_t_factor;
 use super::validity::{dc_bias_warnings, LossWarning, SteinmetzFitRange};
 use super::{CurrentSpectrum, InductorLosses, InductorParams};
+use crate::circuit::ReactiveCurve;
 use crate::{Error, Result};
 
 /// Corner points of one period of a piecewise-linear waveform: distinct times `t` in s from
@@ -237,6 +238,15 @@ pub struct InductorWaveformLosses {
     pub warnings: Vec<LossWarning>,
 }
 
+/// Flux linkage of an inductor over its current.
+#[derive(Clone, Copy)]
+enum Linkage<'a> {
+    /// ψ = L·i with L in H.
+    Linear(f64),
+    /// ψ(i) in Wb.
+    Curve(&'a ReactiveCurve),
+}
+
 impl InductorParams {
     /// Inductor losses in W of one period of a simulated inductor current: times `t` in s and
     /// currents `i` in A as for [`periodic_current_spectrum`], inductance `l` in H (finite,
@@ -279,8 +289,49 @@ impl InductorParams {
         n_harmonics: usize,
         fit: Option<&SteinmetzFitRange>,
     ) -> Result<InductorWaveformLosses> {
-        self.prepare_waveform(l, t, i, n_harmonics)?
+        self.prepare_waveform(Linkage::Linear(l), t, i, n_harmonics)?
             .at(self, t_winding, fit)
+    }
+
+    /// [`Self::losses_from_current_waveform`] of a saturating inductor with the flux linkage `flux`
+    /// (ψ in Wb over the current in A): the core loss is that of B(t) = ψ(i(t))/(N·A_e), so a current
+    /// peak behind the knee does not count as a flux peak. The characteristic must be that of the coil
+    /// with the turns N and the area A_e of these parameters.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::losses_from_current_waveform`], and for an invalid characteristic.
+    pub fn losses_from_saturating_waveform(
+        &self,
+        flux: &ReactiveCurve,
+        t: &[f64],
+        i: &[f64],
+        t_winding: f64,
+        n_harmonics: usize,
+        fit: Option<&SteinmetzFitRange>,
+    ) -> Result<InductorWaveformLosses> {
+        self.prepare_waveform(Linkage::Curve(flux), t, i, n_harmonics)?
+            .at(self, t_winding, fit)
+    }
+
+    /// [`Self::losses_from_current_waveform_coupled`] of a saturating inductor with the flux linkage
+    /// `flux`, see [`Self::losses_from_saturating_waveform`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::losses_from_current_waveform_coupled`], and for an invalid characteristic.
+    #[allow(clippy::too_many_arguments)]
+    pub fn losses_from_saturating_waveform_coupled(
+        &self,
+        flux: &ReactiveCurve,
+        t: &[f64],
+        i: &[f64],
+        r_th: f64,
+        t_ref: f64,
+        n_harmonics: usize,
+        fit: Option<&SteinmetzFitRange>,
+    ) -> Result<InductorWaveformThermalResult> {
+        self.coupled_waveform(Linkage::Curve(flux), t, i, [r_th, t_ref], n_harmonics, fit)
     }
 
     /// [`Self::losses_from_current_waveform`] with the winding temperature from one thermal
@@ -306,9 +357,21 @@ impl InductorParams {
         n_harmonics: usize,
         fit: Option<&SteinmetzFitRange>,
     ) -> Result<InductorWaveformThermalResult> {
+        self.coupled_waveform(Linkage::Linear(l), t, i, [r_th, t_ref], n_harmonics, fit)
+    }
+
+    fn coupled_waveform(
+        &self,
+        flux: Linkage,
+        t: &[f64],
+        i: &[f64],
+        [r_th, t_ref]: [f64; 2],
+        n_harmonics: usize,
+        fit: Option<&SteinmetzFitRange>,
+    ) -> Result<InductorWaveformThermalResult> {
         use crate::coupling::{check_thermal_inputs, solve_junction_temperature};
         check_thermal_inputs(r_th, t_ref)?;
-        let prep = self.prepare_waveform(l, t, i, n_harmonics)?;
+        let prep = self.prepare_waveform(flux, t, i, n_harmonics)?;
         prep.at(self, t_ref, None)?;
         let res = solve_junction_temperature(
             |tw| {
@@ -330,23 +393,31 @@ impl InductorParams {
 
     fn prepare_waveform(
         &self,
-        l: f64,
+        flux: Linkage,
         t: &[f64],
         i: &[f64],
         n_harmonics: usize,
     ) -> Result<PreparedWaveform> {
         self.validate()?;
-        if !(l.is_finite() && l > 0.0) {
-            return Err(Error::InvalidParameter(format!(
-                "inductance l = {l} H must be finite and > 0"
-            )));
+        match flux {
+            Linkage::Linear(l) if !(l.is_finite() && l > 0.0) => {
+                return Err(Error::InvalidParameter(format!(
+                    "inductance l = {l} H must be finite and > 0"
+                )))
+            }
+            Linkage::Linear(_) => {}
+            Linkage::Curve(c) => c.validate()?,
         }
         let spectrum = periodic_current_spectrum(t, i, n_harmonics)?;
         let c = Corners::new(t, i)?;
         let period = c.period();
-        let scale = l / (f64::from(self.turns) * self.a_e);
+        let area = f64::from(self.turns) * self.a_e;
+        let flux_density = |i: f64| match flux {
+            Linkage::Linear(l) => l / area * i,
+            Linkage::Curve(c) => c.value(i) / area,
+        };
         let n = c.segments();
-        let b: Vec<f64> = c.right[..n].iter().map(|&x| scale * x).collect();
+        let b: Vec<f64> = c.right[..n].iter().map(|&x| flux_density(x)).collect();
         let p_core = self
             .core
             .core_loss_piecewise_linear(period, &c.t[..n], &b, self.v_e)?
@@ -358,7 +429,7 @@ impl InductorParams {
         if !b_peak.is_finite() {
             return Err(Error::NonFinite("flux density (T)".into()));
         }
-        let b_dc = self.dc_flux_density(l, spectrum.i_dc)?;
+        let b_dc = flux_density(spectrum.i_dc);
         let dc_bias = dc_bias_warnings(b_dc, 2.0 * b_peak, None)?;
         Ok(PreparedWaveform {
             spectrum,
@@ -525,6 +596,38 @@ mod tests {
         assert!((ind.dc_flux_density(l, -20.0).unwrap() + 0.45).abs() < 1e-12);
         assert!(ind.dc_flux_density(0.0, 1.0).is_err());
         assert!(ind.dc_flux_density(l, f64::NAN).is_err());
+    }
+
+    /// A flux triangle of a saturating coil has the core loss of the flux, not that of its current
+    /// peak: the same as a linear coil with the same flux linkage in every point.
+    #[test]
+    fn core_loss_of_a_saturating_coil_follows_the_flux() {
+        let ind = example_inductor();
+        // Linear 11.25 µH to 20 A (225 µWb), then 1/9 of it: 236.25 µWb at 29 A.
+        let flux = ReactiveCurve::symmetric(&[20.0, 38.0], &[225e-6, 247.5e-6]).unwrap();
+        let t = [0.0, 1.0e-6, 1.25e-6, 1.5e-6, 5e-6];
+        let psi = [180e-6, 225e-6, 236.25e-6, 225e-6, 180e-6];
+        let i = [16.0, 20.0, 29.0, 20.0, 16.0];
+        let same_flux: Vec<f64> = psi.iter().map(|p| p / 11.25e-6).collect();
+        let a = ind
+            .losses_from_saturating_waveform(&flux, &t, &i, 25.0, 8, None)
+            .unwrap();
+        let b = ind
+            .losses_from_current_waveform(11.25e-6, &t, &same_flux, 25.0, 8, None)
+            .unwrap();
+        assert!((a.losses.p_core / b.losses.p_core - 1.0).abs() < 1e-12);
+        // B̂ = 236.25 µWb/(10·50 mm²).
+        assert!((a.b_max - 0.4725).abs() < 1e-12, "{}", a.b_max);
+        assert!(a.losses.p_winding > 1.05 * b.losses.p_winding);
+        // With a constant inductance the loss of the peak would be far too high.
+        let peak = ind
+            .losses_from_current_waveform(11.25e-6, &t, &i, 25.0, 8, None)
+            .unwrap();
+        assert!(peak.losses.p_core > 3.0 * a.losses.p_core);
+        let hot = ind
+            .losses_from_saturating_waveform_coupled(&flux, &t, &i, 5.0, 40.0, 8, None)
+            .unwrap();
+        assert!((hot.t_winding - 40.0 - 5.0 * hot.losses.losses.total()).abs() < 1e-4);
     }
 
     #[test]

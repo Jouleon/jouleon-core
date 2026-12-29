@@ -46,7 +46,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::cauer::jacobi_eigen;
-use super::network::check_t_ambient;
+use super::network::{check_t_ambient, ThermalMatrices};
 use super::{Cauer, Foster, FosterElement, SharedHeatsink, ThermalNetwork};
 use crate::{Error, Result};
 
@@ -103,6 +103,8 @@ struct NetModel {
     g: Vec<f64>,
     /// Conductance to ambient per node in W/K.
     b: Vec<f64>,
+    /// Constant heat per node in W, with that of the fixed temperatures.
+    idle: Vec<f64>,
     /// Modal data of J for the exponential scheme: eigenvalues (1/s) and Q (d × d).
     modal: Option<(Vec<f64>, Vec<f64>)>,
     /// Step size (bits) and its prepared update.
@@ -240,7 +242,12 @@ impl ThermalTransient {
     /// without a path to a capacitive node or ambient, and for the exponential scheme also for
     /// capacitive nodes without a path to ambient, [`Error::SingularMatrix`].
     pub fn network(net: &ThermalNetwork, sources: &[usize], scheme: ThermalScheme) -> Result<Self> {
-        let (g, b, c_all) = net.assemble()?;
+        let ThermalMatrices {
+            g,
+            b,
+            s: idle,
+            c: c_all,
+        } = net.assemble()?;
         let n = net.node_count();
         if n == 0 || sources.is_empty() {
             return Err(Error::InvalidParameter(
@@ -319,6 +326,7 @@ impl ThermalTransient {
             g_md,
             g,
             b,
+            idle,
             modal,
             cache: None,
             t: vec![25.0; n],
@@ -408,6 +416,147 @@ impl ThermalTransient {
         Ok(())
     }
 
+    /// True if a pulse of energy in the heat source `k` raises its junction by a finite temperature
+    /// ([`Self::add_energy`]): its node has a heat capacity (always for a Foster chain).
+    pub fn stores_energy(&self, k: usize) -> bool {
+        match &self.model {
+            Model::Foster { .. } => k == 0,
+            Model::Network(m) => m.sources.get(k).is_some_and(|s| m.dyn_idx.contains(s)),
+        }
+    }
+
+    /// Adds the energies `e[k]` in J (one per heat source, finite) at one instant, e.g. of a switching
+    /// edge that is short against every thermal time constant: the limit of [`Self::step`] for
+    /// P = E/h and h → 0. A node with the heat capacity C rises by E/C, element i of a Foster chain
+    /// by E·R_i/τ_i. The temperatures of massless nodes follow with the next step.
+    ///
+    /// Errors: [`Error::InvalidParameter`] for a wrong number of energies, one that is not finite, or
+    /// an energy ≠ 0 into a massless node ([`Self::stores_energy`]).
+    pub fn add_energy(&mut self, e: &[f64]) -> Result<()> {
+        self.check_losses(e)?;
+        if let Some(k) = (0..e.len()).find(|&k| e[k] != 0.0 && !self.stores_energy(k)) {
+            return Err(Error::InvalidParameter(format!(
+                "heat source {k}: a node without heat capacity cannot take the energy {} J at one \
+                 instant",
+                e[k]
+            )));
+        }
+        match &mut self.model {
+            Model::Foster {
+                elements, theta, ..
+            } => {
+                for (th, x) in theta.iter_mut().zip(elements.iter()) {
+                    *th += e[0] * x.r / x.tau;
+                }
+            }
+            Model::Network(m) => {
+                for (&node, &e) in m.sources.iter().zip(e) {
+                    if let Some(i) = m.dyn_idx.iter().position(|&d| d == node) {
+                        m.t[node] += e / m.c[i];
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets the state at the start of a period of length `period` in s (finite, > 0) that repeats: after
+    /// it the temperatures are those at its start. `run` advances the model by one period with the
+    /// losses of the period, which do not depend on the temperatures; it is called once.
+    ///
+    /// The model is linear, x(T) = M·x(0) + c with M = e^(−A·T). From any start x the periodic one is
+    /// x + (I − M)⁻¹·(x(T) − x), solved per mode with 1 − e^(−λT), which stays exact for time
+    /// constants far above the period (a heat sink of minutes against a switching period). It starts
+    /// from the present state; begin with [`Self::set_steady_state`] of the mean losses for the smallest
+    /// rounding.
+    ///
+    /// Errors: [`Error::InvalidParameter`] for `period`; [`Error::Unsupported`] for a network without
+    /// [`ThermalScheme::Exponential`]; [`Error::NonFinite`]; those of `run`.
+    pub fn set_periodic_state(
+        &mut self,
+        period: f64,
+        run: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        check_h(period)?;
+        let mut end = self.clone();
+        run(&mut end)?;
+        let finite = match (&mut self.model, &end.model) {
+            (
+                Model::Foster {
+                    elements,
+                    theta,
+                    t_a,
+                    ..
+                },
+                Model::Foster {
+                    theta: after,
+                    t_a: t_after,
+                    ..
+                },
+            ) => {
+                for ((th, e), a) in theta.iter_mut().zip(elements.iter()).zip(after) {
+                    *th -= (a - *th) / (-period / e.tau).exp_m1();
+                }
+                *t_a = *t_after;
+                theta.iter().all(|x| x.is_finite())
+            }
+            (Model::Network(m), Model::Network(after)) => {
+                let d = m.dyn_idx.len();
+                if d > 0 {
+                    let Some((lambda, q)) = &m.modal else {
+                        return Err(Error::Unsupported(
+                            "the periodic state of a thermal network without the exponential scheme"
+                                .into(),
+                        ));
+                    };
+                    let sc: Vec<f64> = m.c.iter().map(|c| c.sqrt()).collect();
+                    let change: Vec<f64> = (0..d)
+                        .map(|i| sc[i] * (after.t[m.dyn_idx[i]] - m.t[m.dyn_idx[i]]))
+                        .collect();
+                    let z: Vec<f64> = (0..d)
+                        .map(|j| {
+                            let zj: f64 = (0..d).map(|i| q[i * d + j] * change[i]).sum();
+                            -zj / (-period * lambda[j]).exp_m1()
+                        })
+                        .collect();
+                    for i in 0..d {
+                        let step: f64 = (0..d).map(|j| q[i * d + j] * z[j]).sum();
+                        m.t[m.dyn_idx[i]] += step / sc[i];
+                    }
+                }
+                m.t.iter().all(|x| x.is_finite())
+            }
+            _ => false,
+        };
+        if finite {
+            Ok(())
+        } else {
+            Err(Error::NonFinite("periodic thermal state".into()))
+        }
+    }
+
+    /// Sets the temperatures of the nodes of a network in °C (one per node, finite, above −273.15 °C),
+    /// e.g. to continue from the end of another run.
+    ///
+    /// Errors: [`Error::InvalidParameter`] for a wrong number or value, and for a Foster chain, whose
+    /// elements have no temperatures of their own.
+    pub fn set_node_temperatures(&mut self, t: &[f64]) -> Result<()> {
+        let n = self.node_count();
+        if n == 0 || t.len() != n {
+            return Err(Error::InvalidParameter(format!(
+                "{} node temperatures given for {n} nodes",
+                t.len()
+            )));
+        }
+        for &t in t {
+            check_t_ambient(t)?;
+        }
+        if let Model::Network(m) = &mut self.model {
+            m.t.copy_from_slice(t);
+        }
+        Ok(())
+    }
+
     fn check_losses(&self, losses: &[f64]) -> Result<()> {
         if losses.len() != self.source_count() {
             return Err(Error::InvalidParameter(format!(
@@ -469,9 +618,10 @@ impl NetModel {
         self.t.iter_mut().for_each(|x| *x = t_ambient);
     }
 
-    /// `s = b·T_a + P` (W) over all nodes.
+    /// `s = b·T_a + P` (W) over all nodes, with the constant heat of the network.
     fn source_vector(&self, losses: &[f64], t_ambient: f64) -> Vec<f64> {
-        let mut s: Vec<f64> = self.b.iter().map(|b| b * t_ambient).collect();
+        let at_ambient = self.b.iter().map(|b| b * t_ambient);
+        let mut s: Vec<f64> = at_ambient.zip(&self.idle).map(|(a, p)| a + p).collect();
         for (&node, &p) in self.sources.iter().zip(losses) {
             s[node] += p;
         }
@@ -635,6 +785,101 @@ mod tests {
         // A step from the steady state keeps it.
         tt.step(0.3, &[10.0, 20.0], 40.0).unwrap();
         assert!((tt.t_j()[1] - 65.0).abs() < 1e-11);
+    }
+
+    /// Two chips on their own paths to a cold plate at 60 °C, with a coupling between them and a
+    /// constant 5 W source; hand solution of the 2 × 2 system.
+    #[test]
+    fn fixed_temperature_and_constant_heat() {
+        let mut net = ThermalNetwork::new(2);
+        net.add_resistance(Some(0), Some(1), 2.0).unwrap();
+        net.add_resistance_to_temperature(0, 1.0, 60.0).unwrap();
+        net.add_resistance_to_temperature(1, 1.0, 60.0).unwrap();
+        net.add_heat_source(1, 5.0).unwrap();
+        // Rises over 60 °C: 1.5·a − 0.5·b = 10, 1.5·b − 0.5·a = 20 + 5 → a = 13.75, b = 21.25.
+        let want = [73.75, 81.25];
+        let t = net.temperatures(&[10.0, 20.0], 25.0).unwrap();
+        assert!((t[0] - want[0]).abs() < 1e-12 && (t[1] - want[1]).abs() < 1e-12);
+        // Without heat of the devices: a = 5·0.5/2 = 1.25, b = 3.75; ambient does not matter.
+        let idle = net.idle_temperatures(-10.0).unwrap();
+        assert!((idle[0] - 61.25).abs() < 1e-12 && (idle[1] - 63.75).abs() < 1e-12);
+        net.add_capacitance(0, 0.1).unwrap();
+        net.add_capacitance(1, 0.2).unwrap();
+        for scheme in [ThermalScheme::Exponential, ThermalScheme::BackwardEuler] {
+            let mut tt = ThermalTransient::network(&net, &[0, 1], scheme).unwrap();
+            tt.set_steady_state(&[10.0, 20.0], 25.0).unwrap();
+            assert!((tt.t_j()[0] - want[0]).abs() < 1e-12);
+            tt.reset(25.0).unwrap();
+            for _ in 0..200 {
+                tt.step(0.05, &[10.0, 20.0], 25.0).unwrap();
+            }
+            assert!((tt.t_j()[1] - want[1]).abs() < 1e-9);
+        }
+        let r = crate::coupling::solve_network_coupled(
+            &net,
+            &[0, 1],
+            |_| Ok(vec![10.0, 20.0]),
+            25.0,
+            &crate::coupling::FixedPointOptions::default(),
+        )
+        .unwrap();
+        assert!((r.t_j[0] - want[0]).abs() < 1e-9 && (r.t_j[1] - want[1]).abs() < 1e-9);
+        assert!(net.add_resistance_to_temperature(0, 1.0, -300.0).is_err());
+        assert!(net.add_heat_source(0, f64::NAN).is_err());
+    }
+
+    /// An energy at one instant is the limit of a short pulse.
+    #[test]
+    fn energy_at_one_instant() {
+        let f = Foster::new(vec![
+            FosterElement { r: 0.2, tau: 1e-3 },
+            FosterElement { r: 0.5, tau: 0.1 },
+        ])
+        .unwrap();
+        let mut a = ThermalTransient::foster(&f).unwrap();
+        let mut b =
+            ThermalTransient::cauer(&f.to_cauer().unwrap(), ThermalScheme::default()).unwrap();
+        for tt in [&mut a, &mut b] {
+            tt.reset(40.0).unwrap();
+            tt.add_energy(&[0.03]).unwrap();
+            // Σ E·R/τ = 0.03·(200 + 5) K.
+            assert!((tt.t_j()[0] - 46.15).abs() < 1e-10);
+            tt.step(2e-3, &[0.0], 40.0).unwrap();
+            let want = 40.0 + 0.03 * (200.0 * (-2.0f64).exp() + 5.0 * (-0.02f64).exp());
+            assert!((tt.t_j()[0] - want).abs() < 1e-10);
+        }
+        let mut net = ThermalNetwork::new(1);
+        net.add_resistance(Some(0), None, 1.0).unwrap();
+        let mut tt = ThermalTransient::network(&net, &[0], ThermalScheme::default()).unwrap();
+        assert!(!tt.stores_energy(0));
+        assert!(tt.add_energy(&[1.0]).is_err());
+        assert!(tt.add_energy(&[0.0]).is_ok());
+    }
+
+    /// Pulses of the power P for D·T on one RC element: T_max − T_a = P·R·(1 − e^(−DT/τ))/(1 − e^(−T/τ))
+    /// at the end of the pulse (geometric series), also for τ ≫ T.
+    #[test]
+    fn periodic_state_of_pulses() {
+        let (p, d, t_p) = (80.0, 0.3, 1e-3);
+        for tau in [0.4e-3, 5.0, 3000.0] {
+            let f = Foster::new(vec![FosterElement { r: 0.5, tau }]).unwrap();
+            let one = ThermalTransient::foster(&f).unwrap();
+            let two = ThermalTransient::cauer(&f.to_cauer().unwrap(), ThermalScheme::default());
+            for mut tt in [one, two.unwrap()] {
+                tt.set_steady_state(&[p * d], 30.0).unwrap();
+                let run = |tt: &mut ThermalTransient| {
+                    tt.step(d * t_p, &[p], 30.0)?;
+                    tt.step((1.0 - d) * t_p, &[0.0], 30.0)
+                };
+                tt.set_periodic_state(t_p, run).unwrap();
+                let start = tt.t_j()[0];
+                tt.step(d * t_p, &[p], 30.0).unwrap();
+                let want = 30.0 + p * 0.5 * (-d * t_p / tau).exp_m1() / (-t_p / tau).exp_m1();
+                assert!((tt.t_j()[0] - want).abs() < 1e-7, "{tau}: {}", tt.t_j()[0]);
+                tt.step((1.0 - d) * t_p, &[0.0], 30.0).unwrap();
+                assert!((tt.t_j()[0] - start).abs() < 1e-10);
+            }
+        }
     }
 
     #[test]
