@@ -387,7 +387,7 @@ impl<'a> Integrator<'a> {
                 if d.elements.0 == Some(e.element) {
                     if let (Some((_, m)), Some((i, v))) = (&d.spec.switch, hard(false)) {
                         let energy = if e.on {
-                            let kind = freewheel_at(&res.events, n, res.abs_tol, |j| kinds[j]);
+                            let kind = freewheel_at(self.c, &res.events, n, res.abs_tol, &kinds);
                             let e_on = m.turn_on_energy(i, v, t_j[k], kind)?;
                             if e.t >= self.average_from {
                                 d.turn_on.add(m.turn_on_basis(kind), e_on);

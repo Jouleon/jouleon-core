@@ -10,7 +10,8 @@ All notable changes to `jouleon-core` are listed here. The format follows
 
 - `losses::MosfetParams` has the new field `freewheel` (`FreewheelData`; the default states nothing and gives the
   same losses as before; optional in files), `losses::DiodeParams` the new field `recovery` (optional in files) and
-  `circuit::losses::DeviceLosses` the new field `turn_on`.
+  `circuit::losses::DeviceLosses`, `topology::DabSwitch` and `topology::ResonantSwitch` the new field `turn_on`.
+- `losses::LossWarning` has the new variant `TurnOnEnergyMismatch` (`losses::turn_on_warning`).
 
 ### Added
 

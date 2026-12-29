@@ -94,7 +94,7 @@ use serde::{Deserialize, Serialize};
 
 use super::commutation::HardSwitchedCurrents;
 use crate::coupling::{solve_network_coupled, FixedPointOptions};
-use crate::losses::{Losses, MosfetParams};
+use crate::losses::{Losses, MosfetParams, TurnOnBasis};
 use crate::thermal::{SharedHeatsink, SharedHeatsinkTemperatures, ThermalNetwork};
 use crate::{Error, Result};
 
@@ -161,6 +161,9 @@ pub struct DabSwitch {
     pub i_turn_on: f64,
     /// Hard-switched turn-off current in A (≥ 0; 0 for a turn-off into the body diode).
     pub i_turn_off: f64,
+    /// How E_on fits the freewheeling device, the other switch of the leg; `None` without a hard turn-on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_on: Option<TurnOnBasis>,
     /// Conduction and switching loss in W.
     pub losses: Losses,
 }
@@ -379,21 +382,18 @@ impl DabOperatingPoint {
                 self.f_sw,
                 (t_j[2 * leg], t_j[2 * leg + 1]),
             )?;
-            for (fet, t, sw, on, off) in [
-                (hs, t_j[2 * leg], sw_hs, hard.hs_turn_on, hard.hs_turn_off),
-                (
-                    ls,
-                    t_j[2 * leg + 1],
-                    sw_ls,
-                    hard.ls_turn_on,
-                    hard.ls_turn_off,
-                ),
-            ] {
+            let basis = hard.turn_on_basis(hs, ls);
+            let of_hs = (sw_hs, hard.hs_turn_on, hard.hs_turn_off, basis.0);
+            let of_ls = (sw_ls, hard.ls_turn_on, hard.ls_turn_off, basis.1);
+            for (fet, t, (sw, on, off, turn_on)) in
+                [(hs, t_j[2 * leg], of_hs), (ls, t_j[2 * leg + 1], of_ls)]
+            {
                 out.push(DabSwitch {
                     i_rms,
                     i_avg,
                     i_turn_on: on,
                     i_turn_off: off,
+                    turn_on,
                     losses: Losses {
                         conduction: fet.conduction_loss(i_rms, t),
                         switching: sw,

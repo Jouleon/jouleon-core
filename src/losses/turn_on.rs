@@ -231,6 +231,18 @@ mod tests {
             assert_eq!(m.turn_on_basis(None), unknown);
         }
         assert!(TooHigh > MaybeTooHigh && MaybeTooLow > NotStated);
+        // Only an energy that does not fit, or may not fit, gives a warning.
+        let warned = [
+            NoRecovery,
+            IncludesRecovery,
+            NotStated,
+            MaybeTooLow,
+            MaybeTooHigh,
+            TooLow,
+            TooHigh,
+        ]
+        .map(|b| crate::losses::turn_on_warning(b).is_some());
+        assert_eq!(warned, [false, false, false, true, true, true, true]);
     }
 
     #[test]

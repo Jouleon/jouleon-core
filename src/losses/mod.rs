@@ -61,8 +61,8 @@ pub use transformer_design::{
 };
 pub use turn_on::{FreewheelData, FreewheelKind, TurnOnBasis, TurnOnEnergy};
 pub use validity::{
-    dc_bias_warnings, junction_temperature_warning, saturation_warning, FitQuantity, LossBalance,
-    LossTotal, LossWarning, SteinmetzFitRange, DC_BIAS_RATIO_THRESHOLD,
+    dc_bias_warnings, junction_temperature_warning, saturation_warning, turn_on_warning,
+    FitQuantity, LossBalance, LossTotal, LossWarning, SteinmetzFitRange, DC_BIAS_RATIO_THRESHOLD,
 };
 pub(crate) use waveform::fourier;
 pub use waveform::{

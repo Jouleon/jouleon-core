@@ -18,6 +18,7 @@ use super::magnetics::{
 use super::InductorLosses;
 #[cfg(doc)]
 use super::SteinmetzParams;
+use super::TurnOnBasis;
 use crate::{Error, Result};
 
 /// Fit range of a set of Steinmetz parameters ([`super::SteinmetzParams`]): the measured
@@ -98,6 +99,10 @@ pub enum LossWarning {
     /// outside its ratings (destruction or drastically shortened life), and the loss models,
     /// fitted at or below `t_j_max`, are extrapolated. See [`junction_temperature_warning`].
     JunctionTemperatureAboveMaximum { t_j: f64, t_j_max: f64 },
+    /// The turn-on energy of a MOSFET was measured with another kind of freewheeling device than that of the
+    /// converter, or it is unknown whether it was; `basis` gives the direction of the error. See
+    /// [`turn_on_warning`].
+    TurnOnEnergyMismatch { basis: TurnOnBasis },
 }
 
 /// Ratio `|B_dc| / (ΔB/2)` (dimensionless) above which [`dc_bias_warnings`] reports
@@ -207,6 +212,20 @@ pub fn junction_temperature_warning(t_j: f64, t_j_max: f64) -> Result<Option<Los
         )));
     }
     Ok((t_j > t_j_max).then_some(LossWarning::JunctionTemperatureAboveMaximum { t_j, t_j_max }))
+}
+
+/// Warning for a turn-on energy that does not fit its freewheeling device or may not fit it:
+/// [`LossWarning::TurnOnEnergyMismatch`] for [`TurnOnBasis::TooLow`], [`TurnOnBasis::TooHigh`] and their `Maybe…`
+/// variants. `None` for an energy that fits, and for [`TurnOnBasis::NotStated`]: a freewheeling device with recovery is
+/// what datasheets use as a rule.
+pub fn turn_on_warning(basis: TurnOnBasis) -> Option<LossWarning> {
+    match basis {
+        TurnOnBasis::NoRecovery | TurnOnBasis::IncludesRecovery | TurnOnBasis::NotStated => None,
+        TurnOnBasis::MaybeTooLow
+        | TurnOnBasis::MaybeTooHigh
+        | TurnOnBasis::TooLow
+        | TurnOnBasis::TooHigh => Some(LossWarning::TurnOnEnergyMismatch { basis }),
+    }
 }
 
 impl SteinmetzFitRange {

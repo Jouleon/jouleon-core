@@ -274,25 +274,41 @@ impl TurnOnEnergies {
     }
 }
 
-/// Kind of the device that hands its current over to the switch turning on at `events[n]`: the devices that turn
-/// off with a current at the same instant. `None` without one or if its data do not say. `kind_of` gives the kind
-/// of an element.
+/// Kind of the device that hands its current over to the switch turning on at `events[n]`: of the devices that
+/// turn off with a current at the same instant, the one at a common node whose current has the same direction
+/// there (it gave the current of that node to this switch). Without a common node, e.g. with a stray inductance
+/// between the two, all of them have to be of one kind. `None` without a device, or if its data do not say.
+/// `kinds` holds the kind per element of `c`.
 pub(super) fn freewheel_at(
+    c: &Circuit,
     events: &[SwitchingEvent],
     n: usize,
     abs_tol: f64,
-    kind_of: impl Fn(usize) -> Option<FreewheelKind>,
+    kinds: &[Option<FreewheelKind>],
 ) -> Option<FreewheelKind> {
     let e = &events[n];
     let first = events.partition_point(|x| x.t < e.t);
-    let mut kinds = events[first..]
-        .iter()
+    let off: Vec<&SwitchingEvent> = (events[first..].iter())
         .take_while(|x| x.t == e.t)
         .filter(|x| !x.on && x.element != e.element && x.current.abs() > abs_tol)
-        .map(|x| kind_of(x.element));
-    let kind = kinds.next()??;
-    // Devices of different kinds at one instant: not known which of them commutates with this switch.
-    kinds.all(|k| k == Some(kind)).then_some(kind)
+        .collect();
+    // Nodes that the current of an event leaves and enters.
+    let ends = |x: &SwitchingEvent| {
+        let el = &c.elements[x.element];
+        if x.current >= 0.0 {
+            (el.a, el.b)
+        } else {
+            (el.b, el.a)
+        }
+    };
+    let (from, to) = ends(e);
+    let near = |x: &&&SwitchingEvent| ends(x).0 == from || ends(x).1 == to;
+    let common: Vec<_> = off.iter().filter(near).copied().collect();
+    let mut found = if common.is_empty() { off } else { common }
+        .into_iter()
+        .map(|x| kinds[x.element]);
+    let kind = found.next()??;
+    found.all(|k| k == Some(kind)).then_some(kind)
 }
 
 impl DeviceSpec {
@@ -424,7 +440,7 @@ pub(super) fn prepare(
         for (n, e) in of_element.filter(|(_, e)| e.t >= t_a && e.t < t_b) {
             if let Some((i, v)) = hard_event(e, diode, res.abs_tol, v_com) {
                 if e.on {
-                    let kind = freewheel_at(&res.events, n, res.abs_tol, |j| kinds[j]);
+                    let kind = freewheel_at(c, &res.events, n, res.abs_tol, &kinds);
                     hard.0.push((i, v, kind));
                 } else {
                     hard.1.push((i, v));

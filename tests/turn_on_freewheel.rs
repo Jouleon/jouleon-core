@@ -9,8 +9,8 @@ use jouleon_core::circuit::detailed::{
 use jouleon_core::circuit::electro_thermal::CircuitThermal;
 use jouleon_core::circuit::losses::{circuit_losses, DeviceSpec, SwitchModel};
 use jouleon_core::circuit::templates::{
-    simulate_periodic, BoostTemplate, BuckTemplate, FlybackTemplate, HalfBridgeTemplate,
-    JunctionTemperature, PeriodicTemplate, PushPullTemplate, TemplateDevice,
+    simulate_periodic, BoostTemplate, BuckTemplate, DabTemplate, FlybackTemplate,
+    HalfBridgeTemplate, JunctionTemperature, PeriodicTemplate, PushPullTemplate, TemplateDevice,
 };
 use jouleon_core::circuit::thermal_run::{
     switching_transient_thermal, ThermalRunOptions, ThermalStart,
@@ -26,8 +26,8 @@ use jouleon_core::losses::{
 };
 use jouleon_core::thermal::ThermalNetwork;
 use jouleon_core::topology::{
-    BoostOperatingPoint, BoostRectifier, BuckOperatingPoint, FlybackOperatingPoint,
-    HalfBridgeOperatingPoint, PushPullOperatingPoint,
+    BoostOperatingPoint, BoostRectifier, BuckOperatingPoint, DabOperatingPoint,
+    FlybackOperatingPoint, HalfBridgeOperatingPoint, PushPullOperatingPoint,
 };
 
 #[track_caller]
@@ -329,6 +329,40 @@ fn isolated_converters_follow_their_rectifiers() {
     let m3 = mode3(PeriodicTemplate::PushPull(t), 1e5);
     assert_eq!([m3[0].1, m3[1].1], want);
     assert!(m3[0].0 < m3[1].0, "{m3:?}");
+}
+
+/// Dual active bridge whose secondary bridge switches hard (d = 0.75, φ = 0.2 below the limit π/8): each switch
+/// takes the current over from the other one of its leg. Upper switches SiC, lower ones HEMTs.
+#[test]
+fn hard_switched_bridge_legs_follow_the_other_switch() {
+    let op = DabOperatingPoint {
+        v_in: 400.0,
+        v_out: 300.0,
+        n: 1.0,
+        l_s: 1e-4,
+        phase_shift: 0.2,
+        f_sw: 1e5,
+    };
+    let fets: Vec<_> = (0..8).map(|k| [sic(), gan()][k % 2].clone()).collect();
+    let l = op.losses(&fets, &[125.0; 8]).unwrap();
+    let basis: Vec<_> = l.switches.iter().map(|s| s.turn_on).collect();
+    let hard = [Some(TurnOnBasis::NoRecovery), Some(TurnOnBasis::TooLow)];
+    let want = [[None; 2], [None; 2], hard, hard].concat();
+    assert_eq!(basis, want);
+    // By hand: 200 µJ at 40 A and 800 V for the SiC switch, the energy without recovery.
+    let s = &l.switches[4];
+    let p = 1e5 * 200e-6 * (s.i_turn_on / 40.0) * (300.0 / 800.0);
+    close(s.losses.switching, p, 1e-12);
+    let devices = fets.into_iter().map(|params| TemplateDevice::Mosfet {
+        params,
+        body_diode: None,
+    });
+    let t = DabTemplate::from_operating_point(&op, devices.collect()).unwrap();
+    let m3 = mode3(PeriodicTemplate::Dab(t), 1e5);
+    assert_eq!(m3.iter().map(|d| d.1).collect::<Vec<_>>(), want);
+    for (a, b) in m3.iter().zip(&l.switches) {
+        close(a.0, b.losses.switching, 1e-2);
+    }
 }
 
 /// A drawn boost (400 → 800 V, 20 A in the inductor, no ripple to speak of): switch and diode are separate
