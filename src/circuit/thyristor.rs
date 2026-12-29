@@ -32,8 +32,8 @@ impl Pwm {
     /// (`natural`: natural commutation point, see [`super::thyristor`]; `alpha`: firing angle, finite;
     /// `width` in (0, 2π)). [`Pwm::validate`] reports values out of range.
     ///
-    /// A control loop sets the angle in operation with a
-    /// [`DriveKind::Phase`](super::DriveKind::Phase): its value is (`natural` + α)/2π.
+    /// A control loop sets the angle in operation with a [`DriveKind::Phase`](super::DriveKind::Phase). Its value is
+    /// added to the angle given here: Δα/2π, or α/2π with `alpha` = 0.
     pub fn firing(f_line: f64, natural: f64, alpha: f64, width: f64) -> Self {
         let phase = ((natural + alpha) / TAU).rem_euclid(1.0);
         Self {
@@ -52,11 +52,13 @@ pub struct TurnOff {
     /// End of the current in s.
     pub t: f64,
     /// Hold-off time in s: from the end of the current until the voltage anode to cathode becomes
-    /// positive again. `None` if that is not within the waveforms.
+    /// positive again. `None` if that is not within the waveforms, or if the thyristor still has its gate
+    /// pulse and conducts again before t_q is over, which a real one does as well.
     ///
     /// The voltage starts at the on-state voltage of the last instant, about V_T0, for example with an
-    /// RC snubber or a resistive load; that remainder does not count as long as it stays below V_T0,
-    /// with which the thyristor cannot conduct.
+    /// RC snubber or a resistive load. That remainder does not count if it falls to zero without rising above
+    /// V_T0, with which the thyristor cannot conduct; the first microsecond, in which the snubber takes the
+    /// last of the current, does not count either.
     pub hold_off: Option<f64>,
     /// Turn-off time t_q of the thyristor in s, 0 if it is not known.
     pub t_q: f64,
@@ -109,11 +111,7 @@ pub fn turn_offs(c: &Circuit, res: &SwitchingResult, periodic: bool) -> Result<V
         for ev in res.events.iter().filter(|ev| ev.element == j && !ev.on) {
             // The point after the event: the second one at its time.
             let from = res.times.partition_point(|&t| t <= ev.t).max(1) - 1;
-            let end = match forward.after_turn_off(from) {
-                None if periodic => forward.first(0).map(|t| t + span),
-                end => end,
-            };
-            let hold_off = end.map(|t| (t - ev.t).max(0.0));
+            let hold_off = forward.hold_off(from, ev.t, periodic.then_some(span), t_q);
             out.push(TurnOff {
                 element: j,
                 t: ev.t,
@@ -139,27 +137,63 @@ struct Forward<'a> {
     v_t0: f64,
 }
 
+/// Time in s after the end of the current in which a positive voltage is still the remainder of the on-state
+/// voltage: far below any turn-off time, and longer than an RC snubber takes for the rest of the current that the
+/// located event leaves.
+const REMAINDER: f64 = 1e-6;
+
 impl Forward<'_> {
-    /// Time in s of the forward voltage after a turn-off at the point `from`, without the remainder of
-    /// the on-state voltage.
-    fn after_turn_off(&self, from: usize) -> Option<f64> {
+    /// Hold-off time in s ([`TurnOff::hold_off`]) after a turn-off at `t_off` (s), the point `from`. `span`: the
+    /// length of the period in s if the waveforms go on at their start.
+    fn hold_off(&self, from: usize, t_off: f64, span: Option<f64>, t_q: f64) -> Option<f64> {
+        let n = self.times.len();
+        let wrapped = span.map_or(0..0, |_| 0..from + 1);
+        // Points (time in s, voltage in V, conducting) from the turn-off on.
+        let point = |p: usize, dt: f64| (self.times[p] + dt, self.v[p], self.on[p]);
+        let points = || {
+            (from..n)
+                .map(|p| point(p, 0.0))
+                .chain(wrapped.clone().map(|p| point(p, span.unwrap_or(0.0))))
+        };
         // The located end of the current leaves a small rest of it, hence 1 % more.
         let limit = 1.01 * self.v_t0 + self.abs_tol;
-        let end = (from..self.times.len()).find(|&p| {
-            self.v[p] <= self.abs_tol || self.v[p] > limit || (p > from && self.on[p])
+        // The remainder falls to zero, or it is the start of a forward voltage.
+        let reverse = points().enumerate().find(|&(k, (t, v, on))| {
+            v <= self.abs_tol || (v > limit && t > t_off + REMAINDER) || (k > 0 && on)
         })?;
-        self.first(end)
+        let (end, k) = match reverse {
+            (k, (_, v, _)) if v > self.abs_tol => (t_off, k),
+            (k, before) => self.first_forward(points().enumerate().skip(k), before)?,
+        };
+        // Below this voltage the solver may still wait for V_T0 with a gate pulse.
+        let peak = self.v.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let clear = self.v_t0 + 0.01 * peak;
+        let hold_off = (end - t_off).max(0.0);
+        let fired_again = || {
+            (points().skip(k).find(|&(_, v, on)| on || v.abs() > clear))
+                .is_some_and(|(_, _, on)| on)
+        };
+        (hold_off >= t_q || !fired_again()).then_some(hold_off)
     }
 
-    /// Time in s of the first forward voltage from the point `from` on, linear between the points.
-    fn first(&self, from: usize) -> Option<f64> {
-        let p = (from..self.times.len())
-            .find(|&p| self.v[p] > self.abs_tol || (p > from && self.on[p]))?;
-        if p == from || self.on[p] {
-            return Some(self.times[if p == from { p } else { p - 1 }]);
+    /// Time in s of the first forward voltage of `points`, linear between them, and the index of the point
+    /// behind it. `before`: a point without forward voltage.
+    fn first_forward(
+        &self,
+        points: impl Iterator<Item = (usize, (f64, f64, bool))>,
+        mut before: (f64, f64, bool),
+    ) -> Option<(f64, usize)> {
+        for (k, (t, v, on)) in points {
+            if v > self.abs_tol && !on {
+                // From a voltage that is zero already, the whole segment is forward.
+                let part = (-before.1 / (v - before.1)).clamp(0.0, 1.0);
+                return Some((before.0 + (t - before.0) * part, k));
+            }
+            if on && t > before.0 {
+                return Some((before.0, k));
+            }
+            before = (t, v, on);
         }
-        let (t0, t1, v0, v1) = (self.times[p - 1], self.times[p], self.v[p - 1], self.v[p]);
-        // From a voltage that is zero already, the whole segment is forward.
-        Some(t0 + (t1 - t0) * (-v0 / (v1 - v0)).clamp(0.0, 1.0))
+        None
     }
 }
