@@ -23,8 +23,9 @@ pub const PUSH_PULL_LEAKAGE_FACTOR: f64 = 1e-3;
 
 /// Upper limit of the assumed leakage relative to V_in·n/(I_out·f_sw), the inductance that takes a whole
 /// period to carry the load current at V_in (dimensionless). The commutation then takes at most
-/// 0.75·5·10⁻⁴ of the period, for every ripple.
-pub const PUSH_PULL_LEAKAGE_LIMIT: f64 = 5e-4;
+/// 0.75·10⁻³ of the period, for every ripple. With half of it the shooting of about one in ten operating points
+/// with a ripple below 10 % finds no steady state (tests/push_pull_leakage.rs).
+pub const PUSH_PULL_LEAKAGE_LIMIT: f64 = 1e-3;
 
 /// Magnetizing inductance of [`PushPullTemplate::from_operating_point`], referred to one
 /// primary half, relative to n²·L_out (dimensionless): L_m = 100·n²·L_out keeps the

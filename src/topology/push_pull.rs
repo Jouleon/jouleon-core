@@ -217,7 +217,7 @@ impl PushPullOperatingPoint {
     /// Total leakage inductance in H, referred to one primary half, that the circuit template assumes
     /// when it is not known: 10⁻³·n²·L_out
     /// ([`PUSH_PULL_LEAKAGE_FACTOR`](crate::circuit::templates::PUSH_PULL_LEAKAGE_FACTOR)), at most
-    /// 5·10⁻⁴·V_in·n/(I_out·f_sw)
+    /// 10⁻³·V_in·n/(I_out·f_sw)
     /// ([`PUSH_PULL_LEAKAGE_LIMIT`](crate::circuit::templates::PUSH_PULL_LEAKAGE_LIMIT)), which also holds for
     /// ΔI = 0. A guess: a transformer can have several times more. 0 without current and ripple.
     ///

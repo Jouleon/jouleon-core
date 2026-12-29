@@ -232,10 +232,10 @@ fn mode_1_hand_numbers() {
     }
     assert!((o.clamp_loss(l).unwrap() - 0.102_093_75).abs() < 1e-9);
     assert!(o.clamp_loss(f64::NAN).is_err() && o.clamp_loss(-1e-9).is_err());
-    // A small ripple does not let the assumed leakage grow: at most 5e-4·24 V·1.5/(10 A·100 kHz) = 18 nH.
-    for i_ripple in [1.0, 0.01, 0.0] {
+    // A small ripple does not let the assumed leakage grow: at most 1e-3·24 V·1.5/(10 A·100 kHz) = 36 nH.
+    for i_ripple in [0.5, 0.01, 0.0] {
         let flat = PushPullOperatingPoint { i_ripple, ..o };
-        assert!((flat.assumed_leakage().unwrap() - 18e-9).abs() < 1e-20);
+        assert!((flat.assumed_leakage().unwrap() - 36e-9).abs() < 1e-20);
     }
     let idle = PushPullOperatingPoint {
         i_ripple: 0.0,
@@ -243,6 +243,40 @@ fn mode_1_hand_numbers() {
         ..o
     };
     assert_eq!(idle.assumed_leakage().unwrap(), 0.0);
+}
+
+/// A small ripple of the output inductor has a steady state with the assumed leakage, and mode 3 agrees with mode 1
+/// within 3 % on the losses of the switches. With half the limit of the leakage there was no convergence at the
+/// first four points.
+#[test]
+fn small_ripple_converges_with_the_assumed_leakage() {
+    for (i_out, i_ripple, f_sw, v_in) in [
+        (20.0, 0.5, 50e3, 24.0),
+        (20.0, 0.5, 100e3, 24.0),
+        (20.0, 0.5, 300e3, 30.0),
+        (10.0, 0.5, 100e3, 30.0),
+        (20.0, 1.0, 100e3, 24.0),
+    ] {
+        let o = PushPullOperatingPoint {
+            v_in,
+            i_out,
+            i_ripple,
+            f_sw,
+            ..op()
+        };
+        let l = o.assumed_leakage().unwrap();
+        let c_out = PushPullTemplate::nominal_c_out(&o).unwrap();
+        let r = simulate(&o, l, c_out, &JunctionTemperature::Fixed(25.0));
+        let (f, d) = (fet(), diode());
+        let m = o
+            .losses_with_leakage([&f, &f], [&d, &d], [25.0; 4], l)
+            .unwrap();
+        let (a, s) = (m.switches[0].total(), r.losses.devices[0].losses.total());
+        assert!(
+            (s - a).abs() < 0.03 * a,
+            "{i_out} {i_ripple} {f_sw} {v_in}: {a} {s}"
+        );
+    }
 }
 
 /// Mode 1 and mode 3 give the same losses at the same leakage: 2 % for the magnetizing current and the
