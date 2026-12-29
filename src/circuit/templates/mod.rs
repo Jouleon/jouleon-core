@@ -698,7 +698,7 @@ pub fn simulate_periodic_observed(
         Ok((tc, sol, l, el))
     };
     // Junction temperatures (°C) and result of the last solve.
-    let mut last: Option<(Vec<f64>, Solved)> = None;
+    let mut last = None;
     let thermal_iterations = match t_j {
         JunctionTemperature::Fixed(t) => {
             last = Some((vec![*t; nd], solve(&vec![*t; nd])?));
@@ -732,10 +732,8 @@ pub fn simulate_periodic_observed(
     };
     // The last pass is at temperatures within `tol` of the fixed point; reporting these keeps
     // losses and T_j of one simulation together and saves another steady state.
-    let (t_final, (tc, solution, losses, element_losses)) = match last {
-        Some(x) => x,
-        None => (Vec::new(), solve(&[])?), // no devices
-    };
+    let (t_final, (tc, solution, losses, element_losses)) =
+        last.ok_or(Error::NoConvergence { iterations: 0 })?;
     let w = &solution.waveforms;
     let element_power = tc
         .circuit

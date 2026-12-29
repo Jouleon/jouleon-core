@@ -815,6 +815,7 @@ pub fn periodic_junction_temperature(
         (Some(&a), Some(&b)) if b > a => (a, b),
         _ => return Err(Error::InvalidParameter("empty switching result".into())),
     };
+    res.require_all(c, "junction temperature")?;
     if t_j.len() != devices.len() {
         return Err(Error::InvalidParameter(format!(
             "t_j needs {} junction temperatures (°C)",

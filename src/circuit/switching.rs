@@ -1604,8 +1604,12 @@ impl Engine<'_> {
     /// True if a system with `states` state inputs that was solved `uses` times gets its map (module
     /// `step_map`).
     fn wants_map(&self, states: usize, uses: usize) -> bool {
-        let inputs = self.map_inputs(states);
-        uses >= inputs && inputs * (self.n_nodes + self.c.elements.len()) <= MAX_MAP_VALUES
+        let (inputs, outputs) = (
+            self.map_inputs(states),
+            self.n_nodes + self.c.elements.len(),
+        );
+        // An empty circuit has no outputs.
+        outputs > 0 && uses >= inputs && inputs * outputs <= MAX_MAP_VALUES
     }
 
     /// Inductance (H) or capacitance (F) of the inductor or capacitor `j` at its state `x` (A or V):
@@ -2822,7 +2826,7 @@ impl Circuit {
     /// limit [`MAX_RECORDED_VALUES`] counts the kept waveforms only, so a run can be longer.
     ///
     /// Calculations that need every waveform ([`super::losses`], [`super::transformer_losses`],
-    /// [`super::detailed::DetailWindow`]) return an error for such a result.
+    /// [`super::detailed::DetailWindow`], [`super::thermal_run::periodic_junction_temperature`]) return an error for such a result.
     ///
     /// Errors: those of [`Circuit::switching_transient_observed`]; [`Error::InvalidParameter`] for a
     /// node or an element that the circuit does not have.
@@ -4131,6 +4135,14 @@ mod tests {
         c
     }
 
+    /// A circuit without elements has nothing to solve, and no map is built for it.
+    #[test]
+    fn an_empty_circuit_runs() {
+        let o = SwitchingOptions::new(1e-3, 1e-5);
+        let r = Circuit::new().switching_transient(&o, None).unwrap();
+        assert!(r.times.len() > 100 && r.final_state.is_empty());
+    }
+
     /// A run that keeps two waveforms: they, the steps, the events and the final state are those of the
     /// run that keeps all; the others are absent, and what needs them says so.
     #[test]
@@ -4171,6 +4183,30 @@ mod tests {
         let losses = |r| super::super::losses::circuit_losses(&c, r, (0.0, 60e-6), &[], &[]);
         assert!(losses(&all).is_ok());
         assert!(matches!(losses(&some), Err(Error::InvalidParameter(_))));
+        let mut network = crate::thermal::ThermalNetwork::new(1);
+        network.add_resistance(Some(0), None, 1.0).unwrap();
+        let thermal = super::super::electro_thermal::CircuitThermal {
+            network,
+            device_nodes: vec![],
+            t_ambient: 25.0,
+            options: Default::default(),
+        };
+        let t_j = |r| {
+            super::super::thermal_run::periodic_junction_temperature(
+                &c,
+                r,
+                &[],
+                &[],
+                &thermal,
+                1e-5,
+                &[0],
+            )
+        };
+        let e = t_j(&some).unwrap_err();
+        assert!(
+            matches!(&e, Error::InvalidParameter(m) if m.contains("recorded")),
+            "{e}"
+        );
         let none = run(&Recording::none()).unwrap();
         assert_eq!((none.times, none.final_state), (all.times, all.final_state));
         // A node or an element of another circuit.
@@ -4227,8 +4263,9 @@ mod tests {
         let mut o = SwitchingOptions::new(1e-3, 2e-7);
         o.rel_tol = 1e-8;
         let r = c.switching_transient(&o, None).unwrap();
-        // Few systems for many solutions: nearly all steps are solved with a map.
-        assert!(r.factorizations * 20 < r.linear_solves, "{r:?}");
+        // Each system with 1 state, its derivative, the constant and 2 varying sources as inputs is used
+        // more often than it has inputs, so that it gets its map.
+        assert!(r.factorizations * 5 < r.steps_accepted, "{r:?}");
         let g = 1.0 / r1 + 1.0 / r2;
         // Im[A·e^{jωt}/(G + jωC)] = A·(G·sin ωt − ωC·cos ωt)/(G² + (ωC)²).
         let part = |a: f64, w: f64, t: f64| {
@@ -4239,6 +4276,8 @@ mod tests {
         let (va, i_r2) = (r.voltage(a), r.current(&c, "R2").unwrap());
         for (k, &t) in r.times.iter().enumerate() {
             let want = forced(t) - forced(0.0) * (-g * t / cap).exp();
+            // The local errors, 1e-8 of the peak of 3.6 V in each of some 5000 steps, add up to at most
+            // 2e-4 V; most decay with the time constant of 15 µs.
             assert!((va[k] - want).abs() < 2e-5, "t = {t}: {} {want}", va[k]);
             let i_j = r.current(&c, "J").unwrap()[k];
             assert!((i_j - j * (w1 * t).sin()).abs() < 1e-12, "t = {t}: {i_j}");

@@ -166,7 +166,8 @@ const RUNAWAY_GROWTH_ITERATIONS: usize = 5;
 ///
 /// With λ = 1 and a residual that at least halves from one iteration to the next, the steps are
 /// Anderson-accelerated (secant steps for one device), which saves loss evaluations: each can
-/// be a whole circuit simulation. A slower iteration is never accelerated.
+/// be a whole circuit simulation. A slower iteration is never accelerated, so that near a runaway the
+/// steps are plain ones.
 ///
 /// # Runaway detection
 ///
@@ -326,8 +327,9 @@ pub fn solve_network_coupled(
 const ACCELERATION_DEPTH: usize = 3;
 
 /// Largest ratio of two successive residuals with which [`Acceleration`] acts. A slower
-/// iteration (loop gain near 1) stays the plain one, whose monotone iterates the runaway
-/// detection of [`solve_network_coupled`] judges.
+/// iteration (loop gain near 1) stays the plain one. The growth test of [`solve_network_coupled`] holds
+/// for any two iterates; and since it means residuals that do not fall while the devices heat up, the
+/// steps between the five in a row that it needs are plain ones.
 const ACCELERATION_MAX_RATIO: f64 = 0.5;
 
 /// Anderson acceleration of the fixed-point iteration T ← F(T) (type II; D. G. Anderson,
