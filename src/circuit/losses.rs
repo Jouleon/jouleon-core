@@ -62,7 +62,9 @@ pub struct DeviceSpec {
     pub name: String,
     /// Switch element name and its model.
     pub switch: Option<(String, SwitchModel)>,
-    /// Diode element name (body or freewheeling diode) and its model.
+    /// Diode element name (body or freewheeling diode) and its model. A thyristor is a device with this
+    /// part alone: V_T0 and r_T are V_F0 and r_F of the model, and e_rec is its recovery energy at the
+    /// turn-off (0 if it is not known).
     pub diode: Option<(String, DiodeParams)>,
     /// Commutation voltage in V (finite, > 0) at which the switching and recovery energies
     /// of the hard-switched events are scaled, e.g. the DC-link voltage: the convention of
@@ -187,11 +189,15 @@ fn element(c: &Circuit, name: &str, diode: bool) -> Result<usize> {
         .ok_or_else(|| Error::InvalidParameter(format!("device element {name} not found")))?;
     let ok = match c.elements[j].kind {
         ElementKind::Switch { .. } | ElementKind::Igbt { .. } => !diode,
-        ElementKind::Diode { .. } => diode,
+        ElementKind::Diode { .. } | ElementKind::Thyristor { .. } => diode,
         _ => false,
     };
     if !ok {
-        let want = if diode { "a diode" } else { "a switch or IGBT" };
+        let want = if diode {
+            "a diode or thyristor"
+        } else {
+            "a switch or IGBT"
+        };
         return Err(Error::InvalidParameter(format!("{name} must be {want}")));
     }
     Ok(j)
@@ -368,6 +374,7 @@ pub(super) fn power_balance(
             ElementKind::Resistor { .. }
             | ElementKind::Switch { .. }
             | ElementKind::Igbt { .. }
+            | ElementKind::Thyristor { .. }
             | ElementKind::Diode { .. } => p_diss += p,
             ElementKind::Capacitor { .. }
             | ElementKind::NonlinearCapacitor { .. }

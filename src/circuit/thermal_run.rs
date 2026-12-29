@@ -29,6 +29,9 @@
 //! for that in practice. The updates are at the multiples of the interval, in the run itself: the states
 //! of the circuit, its controller and its switches go on.
 //!
+//! A [`Controller`] with a [`super::ControlSignal::JunctionTemperature`] reads the same temperatures: those at the
+//! start of the interval.
+//!
 //! [`periodic_junction_temperature`] is the cheap way for a circuit in a periodic steady state whose
 //! waveforms are known: the parameters stay at the given junction temperatures (the means) and only the
 //! network is solved, for the state that repeats after the period.
@@ -36,6 +39,8 @@
 //! Reference for the pulse-by-pulse superposition of losses on Z_th: A. Wintrich, U. Nicolai,
 //! W. Tursky, T. Reimann, *Application Manual Power Semiconductors*, 2nd ed., SEMIKRON 2015,
 //! section 5.2.2.
+
+use std::cell::RefCell;
 
 use serde::{Deserialize, Serialize};
 
@@ -736,6 +741,9 @@ pub fn switching_transient_thermal(
     }
     th.start();
     let mut t_j = th.model.t_j();
+    // The controller can measure the junction temperatures of the interval.
+    let names: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
+    let measured = RefCell::new(t_j.clone());
     let mut circuit = c.clone();
     apply_junction_temperatures(&mut circuit, devices, &t_j)?;
 
@@ -750,6 +758,7 @@ pub fn switching_transient_thermal(
         th.advance(res, to, &pulses, &t_j, true)?;
         th.events = events.end;
         t_j = th.model.t_j();
+        measured.borrow_mut().clone_from(&t_j);
         let mut new = Vec::new();
         for (d, s) in th.devices.iter().zip(th.on_states(&t_j)?) {
             new.extend(d.elements.0.map(|j| (j, s.switch.1, s.switch.0)));
@@ -764,6 +773,7 @@ pub fn switching_transient_thermal(
     let setup = RunSetup {
         control: control.map(|(l, c)| (l, c as &mut dyn Controller)),
         on_state: Some(update),
+        t_j: Some((&names, &measured)),
         ..RunSetup::default()
     };
     let Run {
