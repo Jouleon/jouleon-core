@@ -51,7 +51,9 @@
 //!   from the solution its residual is small, and grows on the way. If the full step fails, the
 //!   transient of k periods takes its place, Σ_(j<k) M^j·F(x₀) for k = 4096, 256 and 16: the Newton step
 //!   is its limit for k → ∞, the fast states have settled in it, and the slow ones go only as far as in
-//!   k periods. (A step λ·Δx with λ < 1 would shorten all of them alike.) If that fails too,
+//!   k periods. Where an eigenvalue of M is above 1 (a saturating inductor far from the solution) the sum
+//!   grows with k instead; a step far larger than the Newton step is not tried. Then ½·Δx and ¼·Δx follow,
+//!   for a fast state whose step crosses a change of the switching sequence. If that fails too,
 //!   `fallback_periods` brute-force periods are integrated and Newton restarts from there.
 //! - **Range of solutions:** where a diode does not conduct, e.g. in a resonant converter without load,
 //!   the voltage of a capacitor behind it can have any value in a range. The residual has no slope at
@@ -63,12 +65,16 @@
 //! dissipated power (resistors, switches, diodes; [`PowerBalance::p_dissipated`]) of two
 //! consecutive periods changes by at most `loss_tol` relative. Otherwise
 //! [`Error::NoConvergence`] with the number of Newton iterations (shooting) or periods (brute
-//! force). Shooting also asks that the Newton step left at x₀ is at most 10·`ss_tol` in the same scaling:
-//! the residual underestimates the error by the factor 1/(1 − ρ) above. If it is larger, up to two such
-//! steps follow, with the matrix at hand. The second of the two periods, which is the result, starts from
-//! x₀ and this last step, which costs nothing more and is closer to the solution than the end of the first
-//! period (brute force: from that end). The integration may then locate an event in another way and end a little further away, within
-//! its own tolerance `rel_tol`; if only that is in the way, the period from x₀ itself is repeated.
+//! force). Shooting also asks that the Newton step left at x₀ is at most 10·`ss_tol` in the same
+//! scaling: the residual underestimates the error by the factor 1/(1 − ρ) above. The step is that with
+//! the matrix at x₀ itself. If it is larger, it is taken, and up to 20 more; if the residual exceeds
+//! its tolerance again but the step left has become smaller, Newton's method goes on. Where that leads
+//! no closer (a range of solutions, noise of the integration), or there is no matrix, the residual and
+//! the losses alone decide. The second of the two periods, which is the result, starts from x₀ and this
+//! last step, which costs nothing more and is closer to the solution than the end of the first period
+//! (brute force: from that end). The integration may then locate an event in another way and end a
+//! little further away, within its own tolerance `rel_tol`; if only that is in the way, the period from
+//! x₀ itself is repeated.
 //!
 //! [`PowerBalance::p_dissipated`]: super::losses::PowerBalance::p_dissipated
 
@@ -99,6 +105,9 @@ const CORRECTION_TOL: f64 = 10.0;
 /// docs, "Damping").
 const DAMPED_PERIODS: [usize; 3] = [4096, 256, 16];
 
+/// Parts of a Newton step that are tried last (dimensionless).
+const SHORT_STEPS: [f64; 2] = [0.5, 0.25];
+
 /// Largest ratio of the Newton steps left after and before a step that is accepted although the residual
 /// grew.
 const MAX_CONTRACTION: f64 = 0.9;
@@ -111,7 +120,12 @@ const MIN_RATE: f64 = 0.3;
 const MAX_START_RESIDUAL: f64 = 1.0;
 
 /// Most further Newton steps after the residual has reached its tolerance (count).
-const MAX_CORRECTIONS: usize = 2;
+const MAX_CORRECTIONS: usize = 20;
+
+/// Largest step that is tried, relative to the Newton step, or to a scaled change of 1 if that is
+/// larger. The transient of many periods grows without limit where an eigenvalue of M is above 1, which a
+/// saturating inductor has far from the solution.
+const MAX_STEP: f64 = 10.0;
 
 /// Most states (count) for which the monodromy matrix always came from finite differences, up to
 /// version 3.13. Now it comes from the state matrices for any number of states (module docs), and
@@ -198,7 +212,8 @@ pub struct PeriodicSolution {
     /// Period T in s.
     pub period: f64,
     /// Periodic state at t = 0 per `waveforms.state_elements`: capacitor voltages (V) and
-    /// inductor currents (A).
+    /// inductor currents (A). The first point of `waveforms` is the end of the period before, which
+    /// differs from it by at most about the tolerances of the search.
     pub x0: Vec<f64>,
     /// Waveforms of one period [0, T] from `x0`. The counts of the steps, factorisations and linear
     /// solves are those of the whole search, all `period_integrations` together.
@@ -210,7 +225,7 @@ pub struct PeriodicSolution {
     pub loss_change: f64,
     /// Newton iterations (Jacobian evaluations); 0 for brute force.
     pub newton_iterations: usize,
-    /// Number of one-period integrations used in total (base, finite-difference, line-search,
+    /// Number of one-period integrations used in total (Newton, finite-difference,
     /// fallback and check periods).
     pub period_integrations: usize,
 }
@@ -305,6 +320,19 @@ impl Integrator<'_, '_> {
         ];
         self.work.iter_mut().zip(work).for_each(|(s, w)| *s += w);
         Ok(run)
+    }
+
+    /// One recorded period from a state `x0` that Newton's method suggests; `None` if it is not finite or
+    /// the period cannot be integrated from there. Errors: [`Error::Cancelled`].
+    fn attempt(&mut self, x0: &[f64]) -> Result<Option<Run>> {
+        if x0.iter().any(|v| !v.is_finite()) {
+            return Ok(None);
+        }
+        match self.integrate(x0, true, None) {
+            Ok(run) => Ok(Some(run)),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(_) => Ok(None),
+        }
     }
 
     /// x(T; x0), nothing recorded.
@@ -525,6 +553,13 @@ fn newton_step(lu: &Lu, x: &[f64], phi: &[f64]) -> Result<Vec<f64>> {
     lu.solve(&difference(x, phi))
 }
 
+/// Newton step at the start state `x` of `run` with the matrix of `run` itself, if there is one.
+fn exact_step(c: &Circuit, x: &[f64], run: &Run, matrices: &mut StateMatrices) -> Option<Vec<f64>> {
+    let m = newton_matrix(c, &run.waveforms, matrices).ok()?;
+    let lu = Lu::factor_dense(m, x.len()).ok()?;
+    newton_step(&lu, x, &run.waveforms.final_state).ok()
+}
+
 /// `a` − `b`.
 fn difference(a: &[f64], b: &[f64]) -> Vec<f64> {
     a.iter().zip(b).map(|(a, b)| a - b).collect()
@@ -596,7 +631,9 @@ fn shooting(
         if r <= opts.ss_tol {
             // The residual is (I − M) times the error, which is far larger than it where a state
             // decays slowly: go on while the step that is left is large (module docs).
-            if factors.is_none() && from_matrices {
+            // The matrix of this state: near a boundary such as light load, the slow decay changes
+            // strongly from one Newton step to the next.
+            if from_matrices {
                 factors = newton_matrix(int.c, &run.waveforms, &mut matrices)
                     .and_then(|m| Lu::factor_dense(m, n))
                     .ok();
@@ -609,11 +646,17 @@ fn shooting(
             let settled = left.is_some_and(|l| l <= CORRECTION_TOL * opts.ss_tol);
             if let Some(xn) = (step.clone()).filter(|_| !settled && corrections < MAX_CORRECTIONS) {
                 corrections += 1;
-                let next = int.integrate(&xn, true, None)?;
-                let rn = scaled_residual(&xn, &next.waveforms.final_state);
-                if rn <= opts.ss_tol {
-                    (x, run, r) = (xn, next, rn);
-                    continue;
+                if let Some(next) = int.attempt(&xn)? {
+                    let rn = scaled_residual(&xn, &next.waveforms.final_state);
+                    let after = exact_step(int.c, &xn, &next, &mut matrices)
+                        .map(|dx| scaled_residual(&xn, &moved(&xn, &dx)));
+                    // Closer, although the residual has grown again: go on with Newton's method there.
+                    let closer = after < left.map(|l| MAX_CONTRACTION * l);
+                    if rn <= opts.ss_tol || (after.is_some() && closer) {
+                        (x, run, r) = (xn, next, rn);
+                        (best, last) = (r, None);
+                        continue;
+                    }
                 }
                 corrections = MAX_CORRECTIONS;
             }
@@ -626,7 +669,9 @@ fn shooting(
             if settled && noise && chk.dp <= opts.loss_tol && !chk.passed(opts) {
                 // Between x and Φ(x) lies less than the tolerance, but the integration locates an event
                 // in another way, within its own tolerance. The period from x itself repeats.
+                let dp = chk.dp;
                 chk = int.check(&run, x, 0.0)?;
+                chk.dp = dp;
             }
             if chk.passed(opts) {
                 return Ok(solution(int, chk, newton));
@@ -699,11 +744,16 @@ fn shooting(
         let mut accepted = None;
         for dx in whole
             .into_iter()
-            .chain([dx])
+            .chain([dx.clone()])
             .chain(std::iter::once_with(damped).flatten())
+            .chain(SHORT_STEPS.map(|s| dx.iter().map(|d| s * d).collect()))
         {
             let xn = moved(&x, &dx);
-            let next = int.integrate(&xn, true, None)?;
+            // (Not a number is no step either.)
+            let small = scaled_residual(&x, &xn) <= MAX_STEP * distance.max(1.0);
+            let Some(next) = (if small { int.attempt(&xn)? } else { None }) else {
+                continue;
+            };
             let phi = &next.waveforms.final_state;
             let rn = scaled_residual(&xn, phi);
             if rn < best || left(&xn, phi) < MAX_CONTRACTION * distance {
@@ -782,7 +832,7 @@ fn monodromy_column(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::circuit::{NodeId, Pwm, Waveform};
+    use crate::circuit::{NodeId, Pwm, ReactiveCurve, Waveform};
 
     const T: f64 = 10e-6;
 
@@ -874,6 +924,57 @@ mod tests {
         let s = periodic_steady_state(&c, T, Some(&[want + 0.05]), &o).unwrap();
         assert!((s.x0[0] - want).abs() < 3e-5, "{} {want}", s.x0[0]);
         assert!(s.residual < 1e-9 && s.period_integrations <= 4, "{s:?}");
+    }
+
+    /// Buck converter whose inductor saturates on the way to the solution: there an eigenvalue of the
+    /// monodromy matrix is above 1, and the transient of many periods grows without limit. In the steady
+    /// state the mean inductor voltage is zero. The flux is a straight line in both intervals over the same
+    /// range, so the mean current I = V_o/R is that of each interval, and with it
+    /// D·(V − r_S·I) − (1 − D)·(V_F + r_D·I) − r_L·I = V_o.
+    #[test]
+    fn a_buck_with_a_saturating_inductor() {
+        let (v, d, r) = (100.0, 0.7, 2.0);
+        let (r_s, r_d, r_l, v_f) = (10e-3, 20e-3, 20e-3, 0.8);
+        let mut c = Circuit::new();
+        let [p, sw, x, o] = ["p", "sw", "x", "o"].map(|n| c.add_node(n));
+        let l = ReactiveCurve::soft_saturation(200e-6, 6.0, 0.5, 20e-6).unwrap();
+        c.voltage_source("V", p, NodeId::GROUND, Waveform::Dc { value: v })
+            .switch("S", p, sw, r_s, 1e7, Pwm::new(1.0 / T, d))
+            .diode("D", NodeId::GROUND, sw, r_d, 1e7, v_f)
+            .saturable_inductor("L", sw, x, l, 0.0)
+            .resistor("Rl", x, o, r_l)
+            .capacitor("C", o, NodeId::GROUND, 4.7e-3, 0.0)
+            .resistor("R", o, NodeId::GROUND, r);
+        let options = PeriodicOptions::new(PeriodicMode::Shooting, T / 200.0);
+        let s = periodic_steady_state(&c, T, None, &options).unwrap();
+        let want = (d * v - (1.0 - d) * v_f) / (1.0 + (d * r_s + (1.0 - d) * r_d + r_l) / r);
+        // The drop at the resistances bends the flux: 0.03 V of 30 V and more.
+        assert!((s.x0[1] / want - 1.0).abs() < 1e-3, "{} {want}", s.x0[1]);
+    }
+
+    /// Boost converter in discontinuous conduction with a small load and a large capacitor. The state of
+    /// the capacitor decays over 4·10⁶ periods, and how slowly depends on the voltage itself, so a small residual says
+    /// nothing, and neither does the Newton step with the matrix of another voltage. Energy per period
+    /// from the inductor, ½·L·(V·D·T/L)², with the share of the source during the discharge:
+    /// V_o/R = V²·D²·T/(2·L·(V_o + V_F − V)) (Erickson & Maksimović, *Fundamentals of Power Electronics*,
+    /// 3rd ed., ch. 5, with the drop of the diode).
+    #[test]
+    fn a_light_load_with_a_large_capacitor() {
+        let (v, d, l, r, v_f) = (50.0, 0.3496, 427.1e-6, 8646.0, 0.8);
+        let mut c = Circuit::new();
+        let [p, sw, o] = ["p", "sw", "o"].map(|n| c.add_node(n));
+        c.voltage_source("V", p, NodeId::GROUND, Waveform::Dc { value: v })
+            .inductor("L", p, sw, l, 0.0)
+            .switch("S", sw, NodeId::GROUND, 10e-3, 1e9, Pwm::new(1.0 / T, d))
+            .diode("D", sw, o, 20e-3, 1e9, v_f)
+            .capacitor("C", o, NodeId::GROUND, 4.558e-3, 0.0)
+            .resistor("R", o, NodeId::GROUND, r);
+        let mut options = PeriodicOptions::new(PeriodicMode::Shooting, T / 200.0);
+        options.ss_tol = 1e-6;
+        let s = periodic_steady_state(&c, T, None, &options).unwrap();
+        let (half, k) = (0.5 * (v - v_f), (v * d).powi(2) * T * r / (2.0 * l));
+        let want = half + (half * half + k).sqrt();
+        assert!((s.x0[1] / want - 1.0).abs() < 1e-3, "{} {want}", s.x0[1]);
     }
 
     /// Clamping circuit: a sine Â·sin(ωt) in series with a capacitor, and a diode to ground. The

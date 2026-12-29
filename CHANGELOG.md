@@ -19,9 +19,10 @@ All notable changes to `jouleon-core` are listed here. The format follows
 - Periodic steady state (shooting): the monodromy matrix comes from the state matrices for any number of states, the
   period integrations share their factors, a Newton step that fails is replaced by a shortened transient, and the
   second period starts from the last Newton step. Over 1500 random operating points of 15 converters it takes a
-  tenth of the time and finds the solution in 1438 instead of 1406 cases.
-- A steady state is accepted only when the Newton step that is left is small too, not only the residual, which is
-  misleading where a state decays slowly.
+  tenth of the time and finds the solution in 1442 instead of 1406 cases.
+- The search for a steady state goes on while the Newton step that is left is large, not only the residual, which is
+  misleading where a state decays slowly (a large capacitor at a small load). Where further steps lead no closer, the
+  residual and the losses decide as before.
 - `PeriodicSolution::waveforms` counts the steps, factorisations and linear solves of the whole search, no longer those
   of the last two periods.
 - Electro-thermal coupling: no loss evaluation after the iteration has converged, and Anderson acceleration of a fast
