@@ -92,11 +92,12 @@ fn element_index(c: &Circuit, name: &str) -> Result<usize> {
 /// Sets the on-state parameters of every device element of `c` to its device model at the
 /// junction temperature `t_j[k]` (°C) of device k (see the [module docs](self)): MOSFET switch
 /// r_on = R_DS(on)(T_j); IGBT r_on = r_CE(T_j), v_ce0 = V_CE0(T_j); diode r_on = r_F(T_j),
-/// v_f0 = V_F0(T_j).
+/// v_f0 = V_F0(T_j); thyristor with a diode model r_on = r_F(T_j), v_t0 = V_F0(T_j).
 ///
 /// Errors: [`Error::InvalidParameter`] for a `t_j` of the wrong length, an unknown element
 /// name, an element of the wrong kind (a MOSFET model needs a [`ElementKind::Switch`], an IGBT
-/// model an [`ElementKind::Igbt`], a diode model an [`ElementKind::Diode`]) and the range
+/// model an [`ElementKind::Igbt`], a diode model an [`ElementKind::Diode`] or
+/// [`ElementKind::Thyristor`]) and the range
 /// errors of the device models (e.g. a negative extrapolated resistance).
 pub fn apply_junction_temperatures(
     c: &mut Circuit,
@@ -136,9 +137,13 @@ pub fn apply_junction_temperatures(
                     *r_on = m.r_f(t)?;
                     *v_f0 = m.v_f0(t)?;
                 }
+                ElementKind::Thyristor { r_on, v_t0, .. } => {
+                    *r_on = m.r_f(t)?;
+                    *v_t0 = m.v_f0(t)?;
+                }
                 _ => {
                     return Err(Error::InvalidParameter(format!(
-                        "{name}: a diode model needs a diode element"
+                        "{name}: a diode model needs a diode or thyristor element"
                     )))
                 }
             }

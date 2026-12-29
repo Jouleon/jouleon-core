@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::transformer::{find, union};
-use super::{Circuit, ElementKind, NodeId};
+use super::{Circuit, ElementKind, NodeId, Waveform};
 
 /// A cut law Σ s_j·i_j + Σ s_j·I_j(t) = 0 between the currents i_j of inductors and windings and the
 /// values I_j of current sources: Kirchhoff's current law of a part of the circuit that only they
@@ -73,7 +73,7 @@ pub(super) fn find_cut_laws(c: &Circuit, refs: &[NodeId]) -> Vec<CutLaw> {
 /// the laws determine all of them together (Gaussian elimination): (law, element). A law that follows
 /// from the others, or has no usable element, is left out.
 pub(super) fn dependent_currents(
-    laws: &[CutLaw],
+    laws: &[&CutLaw],
     usable: impl Fn(usize) -> bool,
 ) -> Vec<(usize, usize)> {
     // Reduced rows with their pivot; the coefficients stay −1, 0, 1 up to rounding.
@@ -97,4 +97,50 @@ pub(super) fn dependent_currents(
         }
     }
     out
+}
+
+/// The laws of the parts that only inductive elements, constant current sources and switched elements
+/// in the off state connect to the rest while the switched elements are in the states `on`, each with
+/// the conductance (S) of the off-state elements that leave the part. `refs` as in [`find_cut_laws`].
+pub(super) fn find_off_state_laws(c: &Circuit, refs: &[NodeId], on: &[bool]) -> Vec<(CutLaw, f64)> {
+    let mut comp: Vec<usize> = (0..=c.node_count()).collect();
+    let off = |j: usize| c.elements[j].is_switched() && !on[j];
+    for (j, e) in c.elements.iter().enumerate() {
+        let source = matches!(
+            e.kind,
+            ElementKind::CurrentSource(_) | ElementKind::Vccs { .. }
+        );
+        if !(is_inductive(&e.kind) || source || off(j)) {
+            union(&mut comp, e.a.0, e.b.0);
+        }
+    }
+    for r in refs {
+        union(&mut comp, 0, r.0);
+    }
+    let mut laws: BTreeMap<usize, (CutLaw, f64)> = BTreeMap::new();
+    let mut unknown = vec![find(&mut comp, 0)];
+    for (j, e) in c.elements.iter().enumerate() {
+        let (a, b) = (find(&mut comp, e.a.0), find(&mut comp, e.b.0));
+        if a == b {
+            continue;
+        }
+        for (part, s) in [(a, 1.0), (b, -1.0)] {
+            let empty = || CutLaw {
+                terms: Vec::new(),
+                sources: Vec::new(),
+            };
+            let (law, g) = laws.entry(part).or_insert_with(|| (empty(), 0.0));
+            match e.kind {
+                ElementKind::CurrentSource(Waveform::Dc { .. }) => law.sources.push((j, s)),
+                ElementKind::Switch { r_off, .. }
+                | ElementKind::Diode { r_off, .. }
+                | ElementKind::Igbt { r_off, .. }
+                | ElementKind::Thyristor { r_off, .. } => *g += 1.0 / r_off,
+                _ if is_inductive(&e.kind) => law.terms.push((j, s)),
+                _ => unknown.push(part),
+            }
+        }
+    }
+    laws.retain(|part, _| !unknown.contains(part));
+    laws.into_values().collect()
 }

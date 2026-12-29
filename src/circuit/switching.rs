@@ -4,7 +4,9 @@
 //! breakpoint, so steps land exactly on it. Diodes change state by sign: on → off when the
 //! current falls below zero, off → on when v_ak rises above V_F0 (both with the hysteresis
 //! `abs_tol`). An [`ElementKind::Igbt`] is a diode (threshold V_CE0) that may only be on while
-//! its gate is high; a falling gate edge turns it off. A sign change inside a step is located by linear interpolation of the indicator
+//! its gate is high; a falling gate edge turns it off. An [`ElementKind::Thyristor`] is a diode
+//! (threshold V_T0) that needs its gate only to turn on: once it conducts, it stays on until its
+//! current ends. A sign change inside a step is located by linear interpolation of the indicator
 //! (current or v_ak − V_F0) and the step is retaken to that instant (up to
 //! [`MAX_EVENT_REFINEMENTS`] times); a crossing within max(1e-9·h, h_min) of the step end is
 //! taken at the step end (a retake would be shorter by less than h_min; two diodes that cross
@@ -179,13 +181,23 @@
 //!   held ones in the state; a current that no diode takes over is dissipated at the event
 //!   (physically in the off-state resistance within a few τ).
 //!
+//! Several inductive elements that meet in a part of the circuit which only off-state elements connect
+//! to the rest otherwise (the line inductances and the smoothing inductor of a bridge rectifier, a
+//! secondary winding in series with an output inductor) have the same stiff mode for the sum of their
+//! currents, with the time constant 1/(r_off·Σ 1/L). Such a *stiff cut set* is treated like the
+//! inductor cut sets above, in the switch states in which it exists: the current law, with the leakage
+//! of the off-state elements, gives the current of one element, the derivative of the law replaces
+//! its row in the consistent solution, and that solution is taken at the end of every step. At an event
+//! the currents are held first, so that a diode takes over a current that has no other way; what is
+//! left of a violated law moves flux ([`Engine::join_currents`]). A part with a VCCS or with a current
+//! source that varies in time is left to the trapezoidal rule.
+//!
 //! Detection: in the graph of the conducting non-inductive elements (resistors, capacitors,
 //! voltage sources, VCVS and amplifier outputs, switches and diodes in the on state; not the
 //! current sources and VCCS), an inductor or winding is stiff
 //! when its terminals lie in different components, it is the only inductive element between
 //! them (a bridge of the graph of those components and the inductive elements; an inductive
-//! element that shares a cut set with others, e.g. a secondary winding in series with an
-//! output inductor, keeps the trapezoidal rule), and the bound τ ≤ L̂·G_cut ≤
+//! element that shares a cut set with others keeps the trapezoidal rule), and the bound τ ≤ L̂·G_cut ≤
 //! [`STIFF_TIME_CONSTANT_FRACTION`]·h_max holds, with G_cut the summed off-state conductance
 //! across its cut and L̂ its inductance (for a winding the trace of its transformer's
 //! inductance matrix, an upper bound of every eigenvalue). A loop through a moderate r_off
@@ -329,17 +341,20 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
-use super::control::{ControlLoop, ControlTrace, ControlledResult, Controller, Input, LoopState};
-use super::cutset::{dependent_currents, find_cut_laws, is_inductive, CutLaw};
+use super::control::{
+    ControlLoop, ControlTrace, ControlledResult, Controller, Input, LoopState, MAX_EVENTS_AT_ONCE,
+};
+use super::cutset::{dependent_currents, find_cut_laws, find_off_state_laws, is_inductive, CutLaw};
 use super::lu::Lu;
 use super::sparse::SparseMatrix;
 use super::stamp::{alpha, beta, History, MnaSystem, StepMethod};
 use super::step_map::{FactorCache, LinearMap, LU_CACHE_ENTRIES, MAX_MAP_VALUES};
 use super::transformer::{find, union, Magnetics};
-use super::{Circuit, ElementKind, NodeId, ReactiveCurve};
+use super::{Circuit, ElementKind, NodeId, ReactiveCurve, Waveform};
 use crate::{Error, Result};
 
 /// Upper limit of accepted plus rejected steps per [`Circuit::switching_transient`] run.
@@ -559,7 +574,7 @@ impl Pwm {
 
     /// (turn-on, turn-off) offsets in s within the period starting at `t_p` (s); the
     /// on-interval is cyclic (complementary: off at the next period start, offset 0).
-    fn offsets(&self, t_p: f64) -> (f64, f64) {
+    pub(super) fn offsets(&self, t_p: f64) -> (f64, f64) {
         let t = self.period();
         let d = self.duty_at(t_p);
         if self.complementary {
@@ -1241,7 +1256,7 @@ pub(super) struct RunCache {
     step: Option<StepSystem>,
     consistent: ConsistentCache,
     laws: OnceCell<Laws>,
-    stiff: Vec<(Vec<bool>, Vec<bool>)>,
+    stiff: Vec<(Vec<bool>, Rc<Relaxation>)>,
 }
 
 /// Result of [`Circuit::state_equations`].
@@ -1253,6 +1268,20 @@ pub(super) struct StateEquations {
     /// The capacitor loops and inductor cut sets, one row L over x each: L·x is the sum of the sources
     /// in the law, so that L·A = 0 for constant sources.
     pub laws: Vec<Vec<f64>>,
+}
+
+/// Result of [`Circuit::piece_equations`]: the parts of a consistent solution that are proportional to
+/// the states x and to a source u and its derivative, dx/dt = A·x + (b_u + b_du·d/dt)·u and z = C·x +
+/// (d_u + d_du·d/dt)·u with z the node voltages (V, node 1 first) followed by the element currents (A).
+pub(super) struct PieceEquations {
+    /// A, row-major.
+    pub a: Vec<f64>,
+    /// C by columns: the values z per unit of each state.
+    pub c: Vec<Vec<f64>>,
+    /// (b_u, b_du) per state, empty without a source.
+    pub b: Vec<(f64, f64)>,
+    /// (d_u, d_du) per value of z, empty without a source.
+    pub d: Vec<(f64, f64)>,
 }
 
 /// Precomputed layouts of one circuit.
@@ -1299,6 +1328,12 @@ struct Engine<'c> {
     /// Closed loop: the duty cycles of the controlled gates (module `control`); `None` without
     /// a controller.
     control: RefCell<Option<LoopState>>,
+    /// Junction temperatures (°C) that the control loop reads.
+    t_j: Option<&'c RefCell<Vec<f64>>>,
+    /// Thyristors, in element order, and per element whether one conducted up to the instant that is
+    /// being settled: it stays on without a gate signal then.
+    thyristors: Vec<usize>,
+    latched: Vec<Cell<bool>>,
     /// Non-linear inductors and capacitors, in element order.
     curves: Vec<Curve<'c>>,
     /// Segments of `curves` to take instead of those at the state (one per entry of `curves`; for
@@ -1312,8 +1347,8 @@ struct Engine<'c> {
     states: Vec<StateElement>,
     /// Independent sources that are not constant.
     varying: Vec<usize>,
-    /// Results of [`Self::stiff_elements`].
-    stiff_cache: RefCell<Vec<(Vec<bool>, Vec<bool>)>>,
+    /// Results of [`Self::relaxation`].
+    stiff_cache: RefCell<Vec<(Vec<bool>, Rc<Relaxation>)>>,
     /// Longest period (s) of the fixed gate signals, and their next edge (s) as last calculated.
     longest_gate: f64,
     next_edge: Cell<f64>,
@@ -1369,12 +1404,18 @@ pub(super) struct RunSetup<'a, 'c> {
     pub recording: Option<&'a Recording>,
     /// The end of the run that this one continues: the state changes at its start are events then.
     pub after: Option<&'a RunEnd>,
+    /// Switch states before the start, for the thyristors that conduct without a gate signal; those of
+    /// `after` if `None`.
+    pub before: Option<&'a [bool]>,
+    /// Names of the devices whose junction temperatures the control loop can read, and these
+    /// temperatures (°C), which [`OnStateUpdate::update`] keeps up to date.
+    pub t_j: Option<(&'a [String], &'c RefCell<Vec<f64>>)>,
 }
 
 /// Solution and switch states at the end of a run, before the events of that instant.
 pub(super) struct RunEnd {
     sol: Sol,
-    on: Vec<bool>,
+    pub on: Vec<bool>,
 }
 
 /// Result of [`Circuit::run_switching`].
@@ -1419,6 +1460,24 @@ struct CapLoop {
     sources: Vec<(usize, f64)>,
 }
 
+/// The inductive elements of a switch state whose currents off-state elements bind (module docs, "Stiff
+/// off-state loops").
+struct Relaxation {
+    /// Per element: an inductor or winding that is a stiff loop of its own.
+    elements: Vec<bool>,
+    /// Current laws of the parts that several inductive elements and off-state elements connect to the
+    /// rest.
+    cuts: Vec<CutLaw>,
+    /// The inductive elements in `cuts`, with all windings of their transformers.
+    in_cuts: Vec<usize>,
+}
+
+impl Relaxation {
+    fn is_empty(&self) -> bool {
+        self.cuts.is_empty() && !self.elements.iter().any(|&s| s)
+    }
+}
+
 /// The laws that tie the states of a circuit to each other and to its sources.
 struct Laws {
     loops: Vec<CapLoop>,
@@ -1459,6 +1518,7 @@ impl<'c> Engine<'c> {
         let drop = |e: &super::Element| match e.kind {
             ElementKind::Diode { v_f0, .. } => Some(v_f0),
             ElementKind::Igbt { v_ce0, .. } => Some(v_ce0),
+            ElementKind::Thyristor { v_t0, .. } => Some(v_t0),
             _ => None,
         };
         let (map, nb) = layout(c, false);
@@ -1508,7 +1568,12 @@ impl<'c> Engine<'c> {
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| {
-                    matches!(e.kind, ElementKind::Diode { .. } | ElementKind::Igbt { .. })
+                    matches!(
+                        e.kind,
+                        ElementKind::Diode { .. }
+                            | ElementKind::Igbt { .. }
+                            | ElementKind::Thyristor { .. }
+                    )
                 })
                 .map(|(j, _)| j)
                 .collect(),
@@ -1516,6 +1581,11 @@ impl<'c> Engine<'c> {
             loop_residual: Cell::new(0.0),
             source_shift: Cell::new(0.0),
             control: RefCell::new(None),
+            t_j: None,
+            thyristors: (0..c.elements.len())
+                .filter(|&j| matches!(c.elements[j].kind, ElementKind::Thyristor { .. }))
+                .collect(),
+            latched: vec![Cell::new(false); c.elements.len()],
             curves,
             fixed_segments: None,
             on_state: RefCell::new(vec![None; c.elements.len()]),
@@ -1642,16 +1712,24 @@ impl Engine<'_> {
     /// docs): their current is free and their own di/dt is 0, so a stiff inductor is a short
     /// and a stiff winding k carries the voltage R_k·i_k + Σ_l L_kl·di_l/dt of the
     /// non-stiff windings l of its transformer, whose di_l/dt are extra unknowns with the
-    /// rows v_l − R_l·i_l = Σ_m L_lm·di_m/dt (m non-stiff).
-    fn consistent(&self, t: f64, x: &[f64], on: &[bool], relax: Option<&[bool]>) -> Result<Sol> {
+    /// rows v_l − R_l·i_l = Σ_m L_lm·di_m/dt (m non-stiff). Of each stiff cut set the current of one
+    /// element follows from the current law, and the derivative of the law replaces its row.
+    fn consistent(
+        &self,
+        t: f64,
+        x: &[f64],
+        on: &[bool],
+        relax: Option<&Relaxation>,
+    ) -> Result<Sol> {
         // Time at which the sources are evaluated (the side of a source jump at `t`).
         let ts = t + self.source_shift.get();
         let laws = self.laws.get().filter(|_| !self.dc);
         self.loop_residual
             .set(laws.map_or(0.0, |l| self.law_residual(l, ts, x)));
         // The laws contain the incremental values of non-linear elements.
-        let segments: Vec<usize> = match (laws, &self.fixed_segments) {
-            (None, _) => Vec::new(),
+        let has_laws = laws.is_some() || relax.is_some_and(|r| !r.cuts.is_empty());
+        let segments: Vec<usize> = match (has_laws, &self.fixed_segments) {
+            (false, _) => Vec::new(),
             (_, Some(s)) => s.clone(),
             _ => self
                 .curves
@@ -1665,8 +1743,8 @@ impl Engine<'_> {
             !self.dc && self.curves.is_empty() && (laws.is_none() || self.varying.is_empty());
         let mut cache = self.consistent_cache.borrow_mut();
         let ConsistentCache { systems, lu } = &mut *cache;
-        let known =
-            lu.lookup(|(o, r, s)| o.as_slice() == on && r.as_deref() == relax && *s == segments);
+        let relaxed = relax.is_some();
+        let known = lu.lookup(|(o, r, s)| o.as_slice() == on && *r == relaxed && *s == segments);
         let mut sol = Sol::new(self.n_nodes, self.c.elements.len());
         if let Some(map) = lu.current().filter(|_| known).and_then(|e| e.map.as_ref()) {
             let mut inputs = Vec::with_capacity(self.map_inputs(x.len()));
@@ -1679,8 +1757,8 @@ impl Engine<'_> {
         let mut n_extra = 0;
         if let Some(r) = relax {
             for g in &self.mag.groups {
-                if g.elements.iter().any(|&e| r[e]) {
-                    n_extra += g.elements.iter().filter(|&&e| !r[e]).count();
+                if g.elements.iter().any(|&e| r.elements[e]) {
+                    n_extra += g.elements.iter().filter(|&&e| !r.elements[e]).count();
                 }
             }
         }
@@ -1710,10 +1788,7 @@ impl Engine<'_> {
                 }
                 other => other?,
             };
-            lu.insert(
-                (on.to_vec(), relax.map(<[bool]>::to_vec), segments),
-                factors,
-            );
+            lu.insert((on.to_vec(), relaxed, segments), factors);
         }
         let entry = lu.current().expect("factorised");
         let (mut work, mut y) = (Vec::new(), Vec::new());
@@ -1806,10 +1881,10 @@ impl Engine<'_> {
         ts: f64,
         x: &[f64],
         on: &[bool],
-        relax: Option<&[bool]>,
+        relax: Option<&Relaxation>,
         drive: Drive,
     ) {
-        let is_relaxed = |j: usize| relax.is_some_and(|r| r[j]);
+        let is_relaxed = |j: usize| relax.is_some_and(|r| r.elements[j]);
         // Extra unknown di_l/dt per non-stiff winding of a transformer with a stiff winding.
         let mut extra: Vec<Option<usize>> = vec![None; self.c.elements.len()];
         let mut n_extra = 0;
@@ -1871,11 +1946,12 @@ impl Engine<'_> {
             }
         }
         self.mag.stamp_refs(sys);
-        let Some(laws) = self.laws.get().filter(|_| !self.dc) else {
+        if self.dc {
             return;
-        };
+        }
+        let laws = self.laws.get();
         // Capacitor loops: the derivative of the loop law replaces the row of one capacitor.
-        for l in &laws.loops {
+        for l in laws.iter().flat_map(|l| &l.loops) {
             let sources = l.sources.iter();
             let dv: f64 = sources.map(|&(j, y)| y * self.source(j, ts).1).sum();
             let e = &self.c.elements[l.pivot];
@@ -1887,8 +1963,14 @@ impl Engine<'_> {
             sys.replace_voltage_row(br, e.a, e.b, currents, -dv);
         }
         // Inductor cut sets: the derivative of the cut law replaces the held current of one element.
-        for (q, pivot) in dependent_currents(&laws.cuts, |j| !is_relaxed(j)) {
-            let l = &laws.cuts[q];
+        let lasting = laws.map_or(&[][..], |l| &l.cuts);
+        let stiff = relax.map_or(&[][..], |r| &r.cuts);
+        if lasting.is_empty() && stiff.is_empty() {
+            return;
+        }
+        let cuts: Vec<&CutLaw> = lasting.iter().chain(stiff).collect();
+        for (q, pivot) in dependent_currents(&cuts, |j| !is_relaxed(j)) {
+            let l = cuts[q];
             let (mut volts, mut amps) = (Vec::new(), Vec::new());
             for &(j, s) in l.terms.iter().filter(|t| !is_relaxed(t.0)) {
                 if let Some(d) = extra[j] {
@@ -2013,10 +2095,10 @@ impl Engine<'_> {
                 y: 0.0,
             })
             .collect();
-        let stiff = self.stiff_elements(on);
+        let stiff = self.relaxation(on);
         let rule = StepRule {
             on,
-            stiff: &stiff,
+            stiff: &stiff.elements,
             method: StepMethod::BackwardEuler,
             drive: Drive::All,
         };
@@ -2148,8 +2230,16 @@ impl Engine<'_> {
     /// current, else the largest forward voltage of an off element whose gate allows it),
     /// beyond the hysteresis `abs_tol` (a forward voltage also beyond the round-off
     /// r_off·4ε·max|i| of its off-state current, module docs); `None` when all are consistent.
-    fn violating(&self, t: f64, sol: &Sol, on: &[bool], diodes: &[usize]) -> Option<usize> {
-        let (mut off_j, mut off_i) = (None, -self.abs_tol);
+    /// `leakage` is a current (A) up to which an on-state current counts as zero besides.
+    fn violating(
+        &self,
+        t: f64,
+        sol: &Sol,
+        on: &[bool],
+        diodes: &[usize],
+        leakage: f64,
+    ) -> Option<usize> {
+        let (mut off_j, mut off_i) = (None, -self.abs_tol - leakage);
         let (mut on_j, mut on_v) = (None, 0.0);
         // Round-off of the currents of the consistent solve (A): KCL sums them, each rounded
         // to ε relative, so the off-state current of a diode is known to ε·max|i| at best.
@@ -2173,13 +2263,31 @@ impl Engine<'_> {
     }
 
     /// Settles the diode and IGBT states at `t` (module docs) from the states `x`. With
-    /// `reset` all diodes and IGBTs start off. An IGBT may only turn on while its gate is
-    /// high. Each round first holds every state (a current in a stiff loop drives its
+    /// `reset` all diodes, IGBTs and thyristors start off. An IGBT may only turn on while its gate is
+    /// high, a thyristor also if it is on in `on` at the call. Each round first holds every state (a current in a stiff loop drives its
     /// off-state voltage v = i·r_off and so turns on the diode that takes it over), then, if
     /// no diode or IGBT changes, relaxes the stiff off-state loops (whose emf may turn a
     /// diode on). Returns the solution and the states with the relaxed currents of the stiff
     /// loops.
     fn settle(&self, t: f64, x: &[f64], on: &mut [bool], reset: bool) -> Result<(Sol, Vec<f64>)> {
+        for &j in &self.thyristors {
+            self.latched[j].set(on[j]);
+        }
+        let settled = self.settle_diodes(t, x, on, reset);
+        for &j in &self.thyristors {
+            self.latched[j].set(false);
+        }
+        settled
+    }
+
+    /// [`Self::settle`] with the conducting thyristors in `latched`.
+    fn settle_diodes(
+        &self,
+        t: f64,
+        x: &[f64],
+        on: &mut [bool],
+        reset: bool,
+    ) -> Result<(Sol, Vec<f64>)> {
         let diodes = &self.diodes;
         if reset {
             diodes.iter().for_each(|&j| on[j] = false);
@@ -2188,21 +2296,30 @@ impl Engine<'_> {
         let max_iter = 4 * diodes.len() + 4;
         for _ in 0..max_iter {
             let sol = self.consistent(t, &x, on, None)?;
-            if let Some(j) = self.violating(t, &sol, on, diodes) {
+            if let Some(j) = self.violating(t, &sol, on, diodes, 0.0) {
                 on[j] = !on[j];
                 continue;
             }
-            let stiff = self.stiff_elements(on);
-            if !stiff.iter().any(|&s| s) {
+            let stiff = self.relaxation(on);
+            if stiff.is_empty() {
                 return Ok((sol, x));
             }
-            let sol = self.consistent(t, &x, on, Some(&stiff))?;
+            let mut sol = self.consistent(t, &x, on, Some(&stiff))?;
+            let mut leakage = 0.0;
+            if !stiff.cuts.is_empty() {
+                if self.join_currents(&stiff, &mut x, &sol) {
+                    sol = self.consistent(t, &x, on, Some(&stiff))?;
+                }
+                // The leakage of the parts changes with the switch states, and the currents of the
+                // inductors with it: a part of that goes through an element that has just turned on.
+                leakage = self.leakage(&sol, on);
+            }
             for (j, s) in self.state_of.iter().enumerate() {
-                if let (true, Some(k)) = (stiff[j], s) {
+                if let (true, Some(k)) = (stiff.elements[j] || stiff.in_cuts.contains(&j), s) {
                     x[*k] = sol.i()[j];
                 }
             }
-            match self.violating(t, &sol, on, diodes) {
+            match self.violating(t, &sol, on, diodes, leakage) {
                 Some(j) => on[j] = !on[j],
                 None => return Ok((sol, x)),
             }
@@ -2212,17 +2329,126 @@ impl Engine<'_> {
         })
     }
 
-    /// The inductors and transformer windings that are stiff off-state loops in the switch
-    /// states `on` (true per element; module docs, "Stiff off-state loops").
-    fn stiff_elements(&self, on: &[bool]) -> Vec<bool> {
-        if self.tau_stiff <= 0.0 {
-            return vec![false; self.c.elements.len()];
+    /// Sum of the currents (A) of the switched elements in the off state in `sol`.
+    fn leakage(&self, sol: &Sol, on: &[bool]) -> f64 {
+        let elements = self.c.elements.iter().enumerate();
+        elements
+            .filter(|(j, e)| e.is_switched() && !on[*j])
+            .map(|(j, _)| sol.i()[j].abs())
+            .sum()
+    }
+
+    /// Makes the currents in the states `x` obey the laws of the stiff cut sets of `relax`: the surge of
+    /// voltage that a violated law drives across the off-state elements moves flux until the law
+    /// holds, Δi = L⁻¹·Cᵀ·λ (C the signs of the laws, λ the volt-seconds of the parts), so that the sums
+    /// C·(i + Δi) are those of the relaxed solution `sol`, in which one element per law has taken the
+    /// whole difference. After an event at a current zero this is a change of the leakage currents.
+    /// False if there is nothing to change.
+    fn join_currents(&self, relax: &Relaxation, x: &mut [f64], sol: &Sol) -> bool {
+        let free = |j: usize| !relax.elements[j];
+        let cuts: Vec<&CutLaw> = relax.cuts.iter().collect();
+        let largest = sol.i().iter().fold(0.0_f64, |m, i| m.max(i.abs()));
+        let laws: Vec<&CutLaw> = dependent_currents(&cuts, free)
+            .into_iter()
+            .map(|(q, _)| cuts[q])
+            .collect();
+        let n = laws.len();
+        // Rows L⁻¹·Cᵀ per law: (state, change of its current per volt-second of the part).
+        let moves: Vec<Vec<(usize, f64)>> = laws
+            .iter()
+            .map(|l| {
+                let mut row: Vec<(usize, f64)> = Vec::new();
+                for &(j, s) in l.terms.iter().filter(|t| free(t.0)) {
+                    let e = &self.c.elements[j];
+                    let group = self.mag.winding_of[j].map(|(g, _)| &self.mag.groups[g].elements);
+                    match group {
+                        _ if e.kind.is_inductor() => {
+                            if let Some(k) = self.state_of[j] {
+                                row.push((k, s / self.reactance(j, x[k])));
+                            }
+                        }
+                        Some(g) => {
+                            for &m in g.iter().filter(|&&m| free(m)) {
+                                let k = self.mag.didt(m, |e| f64::from(u8::from(e == j)));
+                                if let (Some(k), Some(state)) = (k, self.state_of[m]) {
+                                    row.push((state, s * k));
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                row
+            })
+            .collect();
+        let sum = |l: &CutLaw, at: &dyn Fn(usize) -> f64| -> f64 {
+            l.terms
+                .iter()
+                .filter(|t| free(t.0))
+                .filter_map(|&(j, s)| Some(s * at(self.state_of[j]?)))
+                .sum()
+        };
+        let mut a = vec![0.0; n * n];
+        for (q, l) in laws.iter().enumerate() {
+            for (p, row) in moves.iter().enumerate() {
+                let at = |k: usize| row.iter().filter(|m| m.0 == k).map(|m| m.1).sum();
+                a[q * n + p] = sum(l, &at);
+            }
         }
+        let change = |l: &CutLaw| -> f64 {
+            let terms = l.terms.iter().filter(|t| free(t.0));
+            terms
+                .filter_map(|&(j, s)| Some(s * (sol.i()[j] - x[self.state_of[j]?])))
+                .sum()
+        };
+        let b: Vec<f64> = laws.iter().map(|l| change(l)).collect();
+        if b.iter().all(|b| b.abs() <= f64::EPSILON * largest) {
+            return false;
+        }
+        // A singular matrix leaves the currents as they are: the consistent solution then gives those
+        // of one element per law.
+        let Ok(lambda) = Lu::factor_dense(a, n).and_then(|lu| lu.solve(&b)) else {
+            return false;
+        };
+        for (row, f) in moves.iter().zip(&lambda) {
+            for &(k, m) in row {
+                x[k] += m * f;
+            }
+        }
+        true
+    }
+
+    /// The inductors and transformer windings whose currents are bound by off-state elements in the
+    /// switch states `on` (module docs, "Stiff off-state loops").
+    fn relaxation(&self, on: &[bool]) -> Rc<Relaxation> {
         let mut known = self.stiff_cache.borrow_mut();
         if let Some((_, stiff)) = known.iter().find(|(o, _)| o.as_slice() == on) {
             return stiff.clone();
         }
-        let stiff = self.find_stiff_elements(on);
+        let none = self.tau_stiff <= 0.0;
+        let elements = if none {
+            vec![false; self.c.elements.len()]
+        } else {
+            self.find_stiff_elements(on)
+        };
+        let cuts = if none {
+            Vec::new()
+        } else {
+            self.find_stiff_cuts(on, &elements)
+        };
+        let mut in_cuts: Vec<usize> = (cuts.iter().flat_map(|l| &l.terms))
+            .flat_map(|&(j, _)| match self.mag.winding_of[j] {
+                Some((g, _)) => self.mag.groups[g].elements.clone(),
+                None => vec![j],
+            })
+            .collect();
+        in_cuts.sort_unstable();
+        in_cuts.dedup();
+        let stiff = Rc::new(Relaxation {
+            elements,
+            cuts,
+            in_cuts,
+        });
         if known.len() >= LU_CACHE_ENTRIES {
             known.clear();
         }
@@ -2230,7 +2456,38 @@ impl Engine<'_> {
         stiff
     }
 
-    /// [`Self::stiff_elements`] from the graph of the circuit.
+    /// The largest inductance (H) of the inductor or winding `j`: that of its steepest segment, for a
+    /// winding the trace of the inductance matrix of its transformer.
+    fn largest_inductance(&self, j: usize) -> Option<f64> {
+        Some(match &self.c.elements[j].kind {
+            ElementKind::Inductor { l, .. } => *l,
+            ElementKind::SaturableInductor { flux, .. } => flux.largest_slope(),
+            _ => {
+                let grp = &self.mag.groups[self.mag.winding_of[j]?.0];
+                (0..grp.n.len()).map(|k| grp.l(k, k)).sum()
+            }
+        })
+    }
+
+    /// The stiff cut sets of the switch states `on`: the laws of the parts of the circuit that only
+    /// inductive elements, constant current sources and off-state elements connect to the rest, with a
+    /// time constant below the limit. `loops` are the elements that are a stiff loop of their own.
+    fn find_stiff_cuts(&self, on: &[bool], loops: &[bool]) -> Vec<CutLaw> {
+        let laws = find_off_state_laws(self.c, &self.mag.refs, on);
+        laws.into_iter()
+            .filter(|(l, g)| {
+                let free = l.terms.iter().filter(|t| !loops[t.0]);
+                let inverse: f64 = (free.clone())
+                    .filter_map(|t| self.largest_inductance(t.0))
+                    .map(f64::recip)
+                    .sum();
+                free.count() > 1 && *g > 0.0 && *g <= self.tau_stiff * inverse
+            })
+            .map(|(l, _)| l)
+            .collect()
+    }
+
+    /// The elements of [`Relaxation::elements`] from the graph of the circuit.
     fn find_stiff_elements(&self, on: &[bool]) -> Vec<bool> {
         let c = self.c;
         let mut stiff = vec![false; c.elements.len()];
@@ -2293,25 +2550,17 @@ impl Engine<'_> {
                 let r_off = match o.kind {
                     ElementKind::Switch { r_off, .. }
                     | ElementKind::Diode { r_off, .. }
-                    | ElementKind::Igbt { r_off, .. } => r_off,
+                    | ElementKind::Igbt { r_off, .. }
+                    | ElementKind::Thyristor { r_off, .. } => r_off,
                     _ => continue,
                 };
                 if !on[k] && (find(&mut side, o.a.0) == ra) != (find(&mut side, o.b.0) == ra) {
                     g_cut += 1.0 / r_off;
                 }
             }
-            // Upper bound of the loop inductance: L (its largest value for a characteristic), or the trace of the transformer's
-            // inductance matrix.
-            let l = match &e.kind {
-                ElementKind::Inductor { l, .. } => *l,
-                ElementKind::SaturableInductor { flux, .. } => flux.largest_slope(),
-                _ => match self.mag.winding_of[j] {
-                    Some((g, _)) => {
-                        let grp = &self.mag.groups[g];
-                        (0..grp.n.len()).map(|k| grp.l(k, k)).sum()
-                    }
-                    None => continue,
-                },
+            // Upper bound of the loop inductance.
+            let Some(l) = self.largest_inductance(j) else {
+                continue;
             };
             stiff[j] = g_cut > 0.0 && l * g_cut <= self.tau_stiff;
         }
@@ -2321,7 +2570,9 @@ impl Engine<'_> {
     /// Off-state resistance r_off (Ω) of a diode or IGBT; 0 for other kinds.
     fn off_resistance(&self, j: usize) -> f64 {
         match self.c.elements[j].kind {
-            ElementKind::Diode { r_off, .. } | ElementKind::Igbt { r_off, .. } => r_off,
+            ElementKind::Diode { r_off, .. }
+            | ElementKind::Igbt { r_off, .. }
+            | ElementKind::Thyristor { r_off, .. } => r_off,
             _ => 0.0,
         }
     }
@@ -2377,10 +2628,14 @@ impl Engine<'_> {
         state
     }
 
-    /// False for an IGBT whose gate is low on the step starting at `t` (s).
+    /// False for an IGBT whose gate is low on the step starting at `t` (s), and for a thyristor whose
+    /// gate is low and that did not conduct before.
     fn gate_allows(&self, t: f64, j: usize) -> bool {
         match &self.c.elements[j].kind {
             ElementKind::Igbt { gate, .. } => self.gate_on(t, j, gate),
+            ElementKind::Thyristor { gate, .. } => {
+                self.latched[j].get() || self.gate_on(t, j, gate)
+            }
             _ => true,
         }
     }
@@ -2551,12 +2806,37 @@ impl Engine<'_> {
         controller: &mut Option<&mut dyn Controller>,
     ) -> Result<bool> {
         match (self.control.borrow_mut().as_mut(), controller) {
-            (Some(state), Some(ctl)) => state.process(t, first, &mut **ctl, &|i| match i {
-                Input::Voltage(a, b) => sol.volt(a) - sol.volt(b),
-                Input::Current(j) => sol.i()[j],
-            }),
+            (Some(state), Some(ctl)) => {
+                state.process(t, first, &mut **ctl, &|i| self.measured(sol, i))
+            }
             _ => Ok(false),
         }
+    }
+
+    /// Value of an input of the control loop in the solution `sol` (V, A or °C).
+    fn measured(&self, sol: &Sol, i: Input) -> f64 {
+        match i {
+            Input::Voltage(a, b) => sol.volt(a) - sol.volt(b),
+            Input::Current(j) => sol.i()[j],
+            Input::Temperature(k) => self.t_j.map_or(f64::NAN, |t| t.borrow()[k]),
+        }
+    }
+
+    /// Whether a comparator of the control loop has to change at `t` (s) with the solution `sol`.
+    fn comparator_due(&self, t: f64, sol: &Sol) -> bool {
+        let control = self.control.borrow();
+        control
+            .as_ref()
+            .is_some_and(|c| c.has_comparators() && c.comparator_due(t, &|i| self.measured(sol, i)))
+    }
+
+    /// The first change of a comparator in the step from `s0` at `t` (s) to `s1` after `ht` (s):
+    /// (time from the step start in s, resolution of the event times in s).
+    fn comparator_crossing(&self, t: f64, ht: f64, s0: &Sol, s1: &Sol) -> Option<(f64, f64)> {
+        let control = self.control.borrow();
+        let c = control.as_ref().filter(|c| c.has_comparators())?;
+        let frac = c.crossing(t, ht, &|i| self.measured(s0, i), &|i| self.measured(s1, i))?;
+        Some((frac * ht, c.resolution()))
     }
 
     /// dx/dt of state element `j` from a consistent solution: i/C of a capacitor, v/L of
@@ -2587,6 +2867,9 @@ impl Engine<'_> {
 /// segments of the non-linear elements).
 type StepFactors = FactorCache<(u64, StepMethod, Vec<bool>, Vec<usize>)>;
 
+/// Maximum number of retakes of a step to the change of a comparator of the control loop (count).
+const MAX_COMPARATOR_REFINEMENTS: usize = 20;
+
 /// Relative violation of a capacitor-loop law above which the start state counts as
 /// inconsistent and the charges are redistributed (dimensionless; rounding of a consistent
 /// state is about 1e-16).
@@ -2602,12 +2885,12 @@ const JUMP_STEP_FRACTION: f64 = 1e-9;
 /// that length.
 const JUMP_SNAP_FRACTION: f64 = 1e-9;
 
-type ConsistentKey = (Vec<bool>, Option<Vec<bool>>, Vec<usize>);
+type ConsistentKey = (Vec<bool>, bool, Vec<usize>);
 
 /// Assembly and factors of the consistent solutions ([`Engine::consistent`]): one system per
 /// number of extra unknowns (its pattern and symbolic analysis are kept), factors keyed by
-/// (switch states, relaxed elements, segments of the non-linear elements if there are laws of
-/// capacitor loops or inductor cut sets). The matrix depends on nothing else (states, time and
+/// (switch states, whether their stiff off-state loops are relaxed, segments of the non-linear elements
+/// if there are laws of capacitor loops or inductor cut sets). The matrix depends on nothing else (states, time and
 /// sources enter only the right-hand side).
 #[derive(Default)]
 struct ConsistentCache {
@@ -2796,11 +3079,112 @@ impl Circuit {
             for l in &l.loops {
                 add(&mut l.caps.iter().copied());
             }
-            for (q, _) in dependent_currents(&l.cuts, |_| true) {
+            let cuts: Vec<&CutLaw> = l.cuts.iter().collect();
+            for (q, _) in dependent_currents(&cuts, |_| true) {
                 add(&mut l.cuts[q].terms.iter().copied());
             }
         }
         Ok(StateEquations { a, b, laws })
+    }
+
+    /// The linear equations of the switch states `on` and `segments` as in [`Self::state_equations`], with
+    /// the independent source `input` (element index) as u.
+    ///
+    /// Errors: those of a consistent solution of this switch state.
+    pub(super) fn piece_equations(
+        &self,
+        on: &[bool],
+        segments: &[usize],
+        abs_tol: f64,
+        input: Option<usize>,
+    ) -> Result<PieceEquations> {
+        type Solved = (Vec<f64>, Vec<f64>);
+        let solve = |c: &Circuit, unit: Option<usize>| -> Result<Solved> {
+            let (mut eng, states) = Engine::new(c, abs_tol, false);
+            eng.fixed_segments = Some(segments.to_vec());
+            let mut x = vec![0.0; states.len()];
+            if let Some(k) = unit {
+                x[k] = 1.0;
+            }
+            let sol = eng.consistent(0.0, &x, on, None)?;
+            let rates = states.iter().map(|&j| eng.derivative(&sol, j)).collect();
+            Ok((rates, sol.values))
+        };
+        // Without the sources, whose values would only add rounding.
+        let mut silent = self.clone();
+        for e in &mut silent.elements {
+            if let ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) = &mut e.kind {
+                *w = Waveform::Dc { value: 0.0 };
+            }
+        }
+        let zero = solve(&silent, None)?;
+        let less = |a: Solved| -> Solved {
+            let minus = |a: Vec<f64>, b: &[f64]| a.iter().zip(b).map(|(a, b)| a - b).collect();
+            (minus(a.0, &zero.0), minus(a.1, &zero.1))
+        };
+        let n = zero.0.len();
+        let mut a = vec![0.0; n * n];
+        let mut columns = Vec::with_capacity(n);
+        for k in 0..n {
+            let (rates, values) = less(solve(&silent, Some(k))?);
+            for (i, r) in rates.into_iter().enumerate() {
+                a[i * n + k] = r;
+            }
+            columns.push(values);
+        }
+        let (mut b, mut d) = (Vec::new(), Vec::new());
+        if let Some(j) = input {
+            let mut with = |w: Waveform| -> Result<Solved> {
+                if let ElementKind::VoltageSource(v) | ElementKind::CurrentSource(v) =
+                    &mut silent.elements[j].kind
+                {
+                    *v = w;
+                }
+                Ok(less(solve(&silent, None)?))
+            };
+            let value = with(Waveform::Dc { value: 1.0 })?;
+            let slope = with(Waveform::Pwl {
+                points: vec![(0.0, 0.0), (1.0, 1.0)],
+            })?;
+            b = value.0.into_iter().zip(slope.0).collect();
+            d = value.1.into_iter().zip(slope.1).collect();
+        }
+        Ok(PieceEquations {
+            a,
+            c: columns,
+            b,
+            d,
+        })
+    }
+
+    /// Values z (as in [`PieceEquations`]) and the derivatives dx/dt of the states of the consistent solution
+    /// at `t` (s) with the states `x`, the switch states `on` and the `segments` of the characteristics.
+    pub(super) fn solution(
+        &self,
+        t: f64,
+        x: &[f64],
+        on: &[bool],
+        segments: &[usize],
+        abs_tol: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>)> {
+        let (mut eng, states) = Engine::new(self, abs_tol, false);
+        eng.fixed_segments = Some(segments.to_vec());
+        let sol = eng.consistent(t, x, on, None)?;
+        let rates = states.iter().map(|&j| eng.derivative(&sol, j)).collect();
+        Ok((sol.values, rates))
+    }
+
+    /// Values z (as in [`PieceEquations`]) and the derivatives dx/dt of the states at the point `k` of the
+    /// waveforms `res` of this circuit, all recorded.
+    pub(super) fn point(&self, res: &SwitchingResult, k: usize) -> (Vec<f64>, Vec<f64>) {
+        let (eng, states) = Engine::new(self, res.abs_tol, false);
+        let mut sol = Sol::new(self.node_count(), self.elements.len());
+        let waves = res.node_voltages.iter().chain(&res.element_currents);
+        for (v, w) in sol.values.iter_mut().zip(waves) {
+            *v = w[k];
+        }
+        let rates = states.iter().map(|&j| eng.derivative(&sol, j)).collect();
+        (sol.values, rates)
     }
 
     /// [`Circuit::switching_transient`] with a progress observer: `observer` is called after
@@ -2896,7 +3280,7 @@ impl Circuit {
         let max_points = max_values / (1 + recording.nodes.len() + recording.elements.len());
         let recorded = opts.t_stop - opts.t_start.max(opts.record_from);
         let samples = control.map_or(0.0, |c| {
-            span / c.t_sample * (1 + c.inputs.len() + c.outputs.len()) as f64
+            span / c.t_sample * (1 + c.inputs.len() + c.outputs.len() + c.drives.len()) as f64
         });
         if recorded / opts.h_max > max_points as f64 || samples > max_values as f64 {
             return Err(too_many_values(max_values));
@@ -2919,6 +3303,8 @@ impl Circuit {
             mut cache,
             recording,
             after,
+            before,
+            t_j,
         } = setup;
         self.validate()?;
         opts.validate()?;
@@ -2936,7 +3322,10 @@ impl Circuit {
         }
         let mut controller = None;
         if let Some((spec, ctl)) = control {
-            eng.control = RefCell::new(Some(LoopState::new(spec, self, opts.t_start)?));
+            let devices = t_j.map_or(&[][..], |t| t.0);
+            let state = LoopState::new(spec, self, devices, opts.t_start, max_values)?;
+            eng.control = RefCell::new(Some(state));
+            eng.t_j = t_j.map(|t| t.1);
             controller = Some(ctl);
         }
         let ns = state_elements.len();
@@ -2961,6 +3350,11 @@ impl Circuit {
         });
         let mut t = opts.t_start;
         let mut on = vec![false; ne];
+        if let Some(known) = before.or(after.map(|a| a.on.as_slice())) {
+            for &j in &eng.thyristors {
+                on[j] = known[j];
+            }
+        }
         eng.set_gates(t, &mut on);
         let mut sol;
         (sol, x) = eng.settle(t, &x, &mut on, true)?;
@@ -2988,6 +3382,9 @@ impl Circuit {
             // A result without delay sets the duty of the period that starts here.
             eng.set_gates(t, &mut on);
             (sol, x) = eng.settle(t, &x, &mut on, true)?;
+        }
+        if let Some(c) = eng.control.borrow_mut().as_mut() {
+            c.start_comparators(t, &|i| eng.measured(&sol, i));
         }
         let mut res = SwitchingResult {
             times: Vec::new(),
@@ -3104,12 +3501,14 @@ impl Circuit {
         // The pending event is a step of the minimum length at a crossing that lies at the
         // step start (see below): the state changes at its end, not counted as late.
         let mut min_step_event = false;
+        // Located change of a comparator of the control loop: (time, refinements so far).
+        let mut compared: Option<(f64, usize)> = None;
         // Consecutive state flips at the step start without a step (guard against a loop).
         let mut zero_flips = 0;
         // Diodes/IGBTs flipped at the step start since the last accepted step.
         let mut flipped_at_t: Vec<usize> = Vec::new();
         // Stiff off-state loops of the switch states `stiff_on` (recomputed when they change).
-        let (mut stiff_on, mut stiff) = (on.clone(), eng.stiff_elements(&on));
+        let (mut stiff_on, mut stiff) = (on.clone(), eng.relaxation(&on));
         // Accepted SDIRK4 steps of length h_max still to take before the trapezoidal rule is
         // tried again at h_max (module docs, "Step control"; count).
         let mut tr_retry = 0usize;
@@ -3159,6 +3558,9 @@ impl Circuit {
             if let Some((te, _)) = pending {
                 bp = bp.min(te);
             }
+            if let Some((te, _)) = compared {
+                bp = bp.min(te);
+            }
             let first = seg.n == 1;
             let h_step = h.min(opts.h_max);
             // A step has the length h exactly; its end time is counted on the local clock τ
@@ -3188,7 +3590,7 @@ impl Circuit {
             eng.source_shift.set(if source_jump { -side } else { 0.0 });
 
             if stiff_on != on {
-                stiff = eng.stiff_elements(&on);
+                stiff = eng.relaxation(&on);
                 stiff_on.clone_from(&on);
             }
             // Rule of this step (module docs, "Step control"): in a circuit without switches
@@ -3198,7 +3600,7 @@ impl Circuit {
             let use_sdirk = smooth && ns > 0 && (h_step < opts.h_max || tr_retry > 0);
             let rule = StepRule {
                 on: &on,
-                stiff: &stiff,
+                stiff: &stiff.elements,
                 method: StepMethod::Trapezoidal,
                 drive: Drive::All,
             };
@@ -3270,7 +3672,7 @@ impl Circuit {
             }
             let mut r: f64 = 0.0;
             for k in 0..ns {
-                if stiff[state_elements[k]] {
+                if stiff.elements[state_elements[k]] {
                     // Quasi-static (backward Euler, module docs): no error control.
                     continue;
                 }
@@ -3322,12 +3724,43 @@ impl Circuit {
             // (SDIRK stage) or with the alternation of the trapezoidal rule. The consistent
             // solution at the step end has it from the derivative of the loop law. The same holds for
             // the voltages of the inductors of a cut set.
-            if let Some(laws) = eng.laws.get().filter(|_| !stiff.iter().any(|&s| s)) {
+            let loops = stiff.elements.iter().any(|&s| s);
+            if !stiff.cuts.is_empty() {
+                // The same for a cut set through off-state elements; the current of one of its elements
+                // follows from the law.
+                new.sol = eng.consistent(t1, &new.x, &on, Some(&stiff))?;
+                let lasting = eng.laws.get().map_or(&[][..], |l| &l.elements);
+                for (j, k) in eng.state_of.iter().enumerate() {
+                    let Some(k) = *k else {
+                        continue;
+                    };
+                    let bound = stiff.elements[j] || stiff.in_cuts.contains(&j);
+                    if bound {
+                        new.x[k] = new.sol.i()[j];
+                    }
+                    if bound || lasting.contains(&j) {
+                        new.y[k] = eng.y_of(&new.sol, j);
+                    }
+                }
+            } else if let Some(laws) = eng.laws.get().filter(|_| !loops) {
                 new.sol = eng.consistent(t1, &new.x, &on, None)?;
                 for &j in &laws.elements {
                     if let Some(k) = eng.state_of[j] {
                         new.y[k] = eng.y_of(&new.sol, j);
                     }
+                }
+            }
+
+            // A comparator of the control loop changes inside the step: retake the step up to half of the
+            // resolution behind the crossing, so that the signal is on the far side of the threshold.
+            // A crossing within the resolution of the step end is taken there.
+            if let Some((dt, resolution)) = eng.comparator_crossing(t, ht, &sol, &new.sol) {
+                let tries = compared.map_or(0, |(_, n)| n);
+                let te = t + (dt + 0.5 * resolution).max(resolution);
+                if ht - dt > 1.5 * resolution && te < t1 && tries < MAX_COMPARATOR_REFINEMENTS {
+                    res.steps_rejected += 1;
+                    compared = Some((te, tries + 1));
+                    continue;
                 }
             }
 
@@ -3385,6 +3818,15 @@ impl Circuit {
                     // With the elements as close to their sign change (see `Engine::marginal`).
                     let mut group = vec![j];
                     group.extend(eng.marginal(t, &new.sol, &on, &[j]));
+                    // They were as close at the end of the step. A thyristor that still conducts at its
+                    // start stays on: turned off too early, it cannot turn on again without a gate pulse.
+                    let conducts = |k: usize| {
+                        let g = eng.indicator(t, &sol, k, true);
+                        g.is_some_and(|g| g > 2.0 * eng.abs_tol)
+                    };
+                    group.retain(|&k| {
+                        k == j || !on[k] || !eng.thyristors.contains(&k) || !conducts(k)
+                    });
                     for &k in &group {
                         on[k] = !on[k];
                     }
@@ -3457,6 +3899,7 @@ impl Circuit {
             }
             min_step_event = false;
             pending = None;
+            compared = None;
 
             // Accept.
             res.steps_accepted += 1;
@@ -3511,6 +3954,15 @@ impl Circuit {
                 last_jump = t + side;
                 x = eng.redistribute(t, &x, &on, opts.h_max)?;
             }
+            // New on-state parameters hold from here on: the voltages jump, the states do not.
+            // The control loop reads the junction temperatures after it.
+            let mut new_on_state = false;
+            if let Some(u) = on_state.as_mut().filter(|_| t == update_bp) {
+                new_on_state = eng.set_on_state(&(u.update)(&res)?);
+                if new_on_state {
+                    system.lu = StepFactors::default();
+                }
+            }
             // A gate edge within the resolution of the gate times after a source jump is not
             // a breakpoint of its own (`Pwm::next_edge`): it is taken with the jump.
             // The control loop reads the solution right before `t`; a gate that starts a new
@@ -3526,14 +3978,6 @@ impl Circuit {
             // scale |x|), so that each period of a periodic run is the same function of the
             // state at its start, whatever the step history before it (module docs).
             let period_start = t == period_bp;
-            // New on-state parameters hold from here on: the voltages jump, the states do not.
-            let mut new_on_state = false;
-            if let Some(u) = on_state.as_mut().filter(|_| t == update_bp) {
-                new_on_state = eng.set_on_state(&(u.update)(&res)?);
-                if new_on_state {
-                    system.lu = StepFactors::default();
-                }
-            }
             if gate_event || period_start || source_jump || new_on_state || !flips.is_empty() {
                 let before = sol.clone();
                 let before_on = on.clone();
@@ -3571,6 +4015,30 @@ impl Circuit {
                     for (s, v) in scale.iter_mut().zip(&x) {
                         *s = v.abs();
                     }
+                }
+            }
+            // The signals of comparators can jump with the switches (the voltage of a switched node), and
+            // the thresholds with the controller: act on that at the same instant.
+            let mut rounds = 0;
+            while controller.is_some() && eng.comparator_due(t, &sol) {
+                rounds += 1;
+                if rounds > MAX_EVENTS_AT_ONCE {
+                    return Err(Error::InvalidParameter(format!(
+                        "control loop: the comparators switch without end at t = {t} s: give them a \
+                         delay (t_comparator) or a hysteresis"
+                    )));
+                }
+                if !eng.control(t, false, &sol, &mut controller)? && !eng.gates_differ(t, &on) {
+                    continue;
+                }
+                let (before, before_on) = (sol.clone(), on.clone());
+                eng.set_gates(t, &mut on);
+                let (after, x_new) = eng.settle(t, &x, &mut on, true)?;
+                if on != before_on {
+                    (sol, x) = (after, x_new);
+                    push_events(&mut res, &eng, t, &before, &before_on, &sol, &on, opts);
+                    record(&mut res, t, &sol, &on);
+                    restart(&sol, &x, &mut hist, &mut seg);
                 }
             }
         }
@@ -3809,10 +4277,13 @@ impl Engine<'_> {
                 (ElementKind::VoltageSource(_) | ElementKind::CurrentSource(_), br) => {
                     sys.source_rhs(br, e.a, e.b, self.drive(j, ts, rule.drive));
                 }
-                // Right-hand side of an on-diode or IGBT: v_f0 / v_ce0 (stamp_switched).
-                (ElementKind::Diode { .. } | ElementKind::Igbt { .. }, Some(br))
-                    if rule.on[j] && rule.drive.has_drops() =>
-                {
+                // Right-hand side of an on-diode, IGBT or thyristor: its threshold (stamp_switched).
+                (
+                    ElementKind::Diode { .. }
+                    | ElementKind::Igbt { .. }
+                    | ElementKind::Thyristor { .. },
+                    Some(br),
+                ) if rule.on[j] && rule.drive.has_drops() => {
                     sys.branch_rhs(br, self.forward_drop(j).unwrap_or(0.0));
                 }
                 _ => {}

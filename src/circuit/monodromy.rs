@@ -45,19 +45,19 @@ const MAX_SQUARINGS: i32 = 80;
 
 /// Square matrix, row-major.
 #[derive(Clone)]
-struct Matrix {
-    n: usize,
-    a: Vec<f64>,
+pub(super) struct Matrix {
+    pub n: usize,
+    pub a: Vec<f64>,
 }
 
 impl Matrix {
-    fn identity(n: usize) -> Self {
+    pub(super) fn identity(n: usize) -> Self {
         let mut a = vec![0.0; n * n];
         a.iter_mut().step_by(n + 1).for_each(|x| *x = 1.0);
         Self { n, a }
     }
 
-    fn times(&self, b: &Self) -> Self {
+    pub(super) fn times(&self, b: &Self) -> Self {
         let n = self.n;
         let mut a = vec![0.0; n * n];
         for (row, out) in self.a.chunks_exact(n).zip(a.chunks_exact_mut(n)) {
@@ -84,7 +84,7 @@ impl Matrix {
     }
 
     /// e^(self·t).
-    fn exp(&self, t: f64) -> Result<Self> {
+    pub(super) fn exp(&self, t: f64) -> Result<Self> {
         let norm = self.norm() * t;
         if !norm.is_finite() {
             return Err(Error::NonFinite("state matrix".into()));
@@ -268,14 +268,108 @@ struct PeriodMap {
 }
 
 /// Switch states, and segments of the characteristics of the non-linear elements in element order.
-type Piece = (Vec<bool>, Vec<usize>);
+pub(super) type Piece = (Vec<bool>, Vec<usize>);
 
 /// A non-linear element at the crossing of a point of its characteristic: state index, the state there
 /// and the ratio of the slopes before and after it.
-struct Crossing {
-    state: usize,
+pub(super) struct Crossing {
+    pub state: usize,
     x: f64,
-    ratio: f64,
+    pub ratio: f64,
+}
+
+/// A part of a period in which the circuit is linear.
+pub(super) struct Segment {
+    pub piece: Piece,
+    /// Start in s, a time of the waveforms or a crossing between two of them.
+    pub t: f64,
+    /// Length in s.
+    pub dt: f64,
+    /// Crossing at the end.
+    pub crossing: Option<Crossing>,
+}
+
+/// The parts of `run`, a run of `c` with all points recorded, in which the circuit is linear.
+///
+/// Errors: [`Error::Unsupported`] for more than `max` parts.
+pub(super) fn segments(c: &Circuit, run: &SwitchingResult, max: usize) -> Result<Vec<Segment>> {
+    let state = |k: usize| -> Vec<bool> {
+        run.on_states
+            .iter()
+            .map(|s| s.get(k).copied().unwrap_or(false))
+            .collect()
+    };
+    // Non-linear elements: (state index, characteristic, waveform of the state).
+    let curves: Vec<(usize, &ReactiveCurve, Vec<f64>)> = run
+        .state_elements
+        .iter()
+        .enumerate()
+        .filter_map(|(q, &j)| {
+            let kind = &c.elements[j].kind;
+            let x = if kind.is_capacitor() {
+                run.element_voltage(c, j)
+            } else {
+                run.element_currents[j].clone()
+            };
+            Some((q, kind.curve()?, x))
+        })
+        .collect();
+    let mut segments: Vec<Segment> = Vec::new();
+    for k in 1..run.times.len() {
+        let t = run.times[k - 1];
+        let dt = run.times[k] - t;
+        if dt <= 0.0 {
+            continue;
+        }
+        // Points of the characteristics that the step crosses, on the straight line between its
+        // ends: (fraction of the step, element, segment after it, crossing).
+        let mut crossed = Vec::new();
+        for (q, (state, curve, x)) in curves.iter().enumerate() {
+            let (x0, x1) = (x[k - 1], x[k]);
+            let (mut s, last) = (curve.segment_at(x0), curve.segment_at(x1));
+            while s != last {
+                let next = if s < last { s + 1 } else { s - 1 };
+                let x = curve.x[s.max(next)];
+                let ratio = curve.slope(s) / curve.slope(next);
+                let f = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                let state = *state;
+                crossed.push((f, q, next, Crossing { state, x, ratio }));
+                s = next;
+            }
+        }
+        crossed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut piece: Piece = (
+            state(k),
+            curves.iter().map(|c| c.1.segment_at(c.2[k - 1])).collect(),
+        );
+        let mut from = 0.0;
+        for (f, q, next, crossing) in crossed {
+            segments.push(Segment {
+                piece: piece.clone(),
+                t: t + from * dt,
+                dt: (f - from) * dt,
+                crossing: Some(crossing),
+            });
+            piece.1[q] = next;
+            from = f;
+        }
+        let rest = (1.0 - from) * dt;
+        match segments.last_mut() {
+            Some(last) if last.crossing.is_none() && last.piece == piece => last.dt += rest,
+            _ => segments.push(Segment {
+                piece,
+                t: t + from * dt,
+                dt: rest,
+                crossing: None,
+            }),
+        }
+        if segments.len() > max {
+            return Err(Error::Unsupported(format!(
+                "more than {max} switching states in a period"
+            )));
+        }
+    }
+    Ok(segments)
 }
 
 /// State matrices \[A b; 0 0\] of the switching states and segments of the non-linear elements that have
@@ -315,77 +409,25 @@ impl<'a> MapBuilder<'a> {
     /// [`Error::SingularMatrix`] from the state equations.
     fn add(&mut self, run: &SwitchingResult) -> Result<()> {
         let n = run.state_elements.len();
-        let state = |k: usize| -> Vec<bool> {
-            run.on_states
-                .iter()
-                .map(|s| s.get(k).copied().unwrap_or(false))
-                .collect()
-        };
-        // Non-linear elements: (state index, characteristic, waveform of the state).
-        let c = self.c;
-        let curves: Vec<(usize, &ReactiveCurve, Vec<f64>)> = run
-            .state_elements
-            .iter()
-            .enumerate()
-            .filter_map(|(q, &j)| {
-                let kind = &c.elements[j].kind;
-                let x = if kind.is_capacitor() {
-                    run.element_voltage(c, j)
-                } else {
-                    run.element_currents[j].clone()
-                };
-                Some((q, kind.curve()?, x))
-            })
-            .collect();
-        let mut segments: Vec<(Piece, f64, Option<Crossing>)> = Vec::new();
-        for k in 1..run.times.len() {
-            let dt = run.times[k] - run.times[k - 1];
-            if dt <= 0.0 {
-                continue;
-            }
-            // Points of the characteristics that the step crosses, on the straight line between its
-            // ends: (fraction of the step, element, segment after it, crossing).
-            let mut crossed = Vec::new();
-            for (q, (state, curve, x)) in curves.iter().enumerate() {
-                let (x0, x1) = (x[k - 1], x[k]);
-                let (mut s, last) = (curve.segment_at(x0), curve.segment_at(x1));
-                while s != last {
-                    let next = if s < last { s + 1 } else { s - 1 };
-                    let x = curve.x[s.max(next)];
-                    let ratio = curve.slope(s) / curve.slope(next);
-                    let f = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-                    let state = *state;
-                    crossed.push((f, q, next, Crossing { state, x, ratio }));
-                    s = next;
-                }
-            }
-            crossed.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut piece: Piece = (
-                state(k),
-                curves.iter().map(|c| c.1.segment_at(c.2[k - 1])).collect(),
-            );
-            let mut from = 0.0;
-            for (f, q, next, crossing) in crossed {
-                segments.push((piece.clone(), (f - from) * dt, Some(crossing)));
-                piece.1[q] = next;
-                from = f;
-            }
-            let rest = (1.0 - from) * dt;
-            match segments.last_mut() {
-                Some((last, t, None)) if *last == piece => *t += rest,
-                _ => segments.push((piece, rest, None)),
-            }
-            if self.segments + segments.len() > self.max_segments {
-                return Err(Error::Unsupported(format!(
-                    "more than {} switching states in a period",
-                    self.max_segments
-                )));
-            }
-        }
+        // More are an error with the number for the whole period.
+        let left = self.max_segments - self.segments;
+        let segments = segments(self.c, run, left).map_err(|e| match e {
+            Error::Unsupported(_) => Error::Unsupported(format!(
+                "more than {} switching states in a period",
+                self.max_segments
+            )),
+            e => e,
+        })?;
         self.segments += segments.len();
         let mut m = self.m.take().unwrap_or_else(|| Matrix::identity(n + 1));
         self.end.clone_from(&run.final_state);
-        for (piece, dt, crossing) in segments {
+        for Segment {
+            piece,
+            dt,
+            crossing,
+            ..
+        } in segments
+        {
             let k = match self.matrices.known.iter().position(|(o, _)| *o == piece) {
                 Some(k) => k,
                 None => {

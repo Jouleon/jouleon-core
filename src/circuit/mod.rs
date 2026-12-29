@@ -28,8 +28,11 @@
 //!   losses. [`ElementKind::Igbt`] is a forward-only gated switch; [`Pwm::sine`] gives
 //!   regular-sampled sine PWM.
 //! - [`Circuit::switching_transient_controlled`]: the switching transient in closed loop. The
-//!   caller's [`Controller`] reads voltages and currents at sampling instants and sets the duty
-//!   cycles of the gates (module [`control`]: sampling, computation delay, PWM).
+//!   caller's [`Controller`] reads voltages and currents at sampling instants and when a comparator
+//!   changes, and sets duty cycles, frequencies, phase shifts or switch states (module [`control`]:
+//!   sampling, computation delay, PWM).
+//! - [`ElementKind::Thyristor`] with the firing pulses of [`Pwm::firing`] and the check of its turn-off
+//!   time (module [`thyristor`]).
 //! - [`periodic_steady_state`]: periodic steady state of a switched circuit by brute-force
 //!   period integration or Newton shooting (module `shooting`); [`templates`] builds buck,
 //!   half-bridge and B6 circuits and [`templates::simulate_periodic`] returns their losses
@@ -81,6 +84,7 @@ pub mod coupled;
 mod cutset;
 pub mod detailed;
 pub mod electro_thermal;
+pub mod frequency_response;
 pub mod losses;
 pub(crate) mod lu;
 pub(crate) mod monodromy;
@@ -97,6 +101,7 @@ pub mod step_response;
 mod switching;
 pub mod templates;
 pub mod thermal_run;
+pub mod thyristor;
 pub mod transformer;
 pub mod waveform;
 
@@ -111,8 +116,9 @@ pub use analysis::{
     InitialCondition, IntegrationMethod, OperatingPoint, TransientOptions, TransientResult,
 };
 pub use control::{
-    ControlLoop, ControlSample, ControlSignal, ControlTrace, ControlledResult, Controller,
-    DutyOutput,
+    Comparator, ComparatorEdge, ComparatorLevel, ControlLoop, ControlSample, ControlSignal,
+    ControlTrace, ControlledResult, Controller, DriveKind, DriveOutput, DutyOutput,
+    MAX_PERIODS_PER_SAMPLE,
 };
 pub use control_design::{
     ControlDesign, ControlGains, ControlLaw, ControlPlant, DesignTarget, LoopFigures, PlantKind,
@@ -231,6 +237,30 @@ pub enum ElementKind {
         r_off: f64,
         /// On-state threshold voltage V_CE0 in V.
         v_ce0: f64,
+        /// Gate signal.
+        gate: Pwm,
+    },
+    /// Thyristor, anode `a`, cathode `b`, piecewise linear: on v_ak = `v_t0` + `r_on`·i (V, finite,
+    /// ≥ 0; Ω, finite, ≥ 0, 0 is ideal), off i = v_ak / `r_off` (Ω, finite, > `r_on`). With the gate
+    /// high it turns on when v_ak exceeds `v_t0`; from then on it conducts without the gate until its
+    /// current becomes negative, and blocks. [`Pwm::firing`] gives the gate signal of a line-commutated
+    /// converter.
+    ///
+    /// Limits: no latching and holding current, no recovery charge. A thyristor that gets forward
+    /// voltage again before its turn-off time stays off here, a real one would conduct again:
+    /// [`thyristor::turn_offs`] finds these cases. A run that starts from given states starts with
+    /// blocked thyristors; [`periodic_steady_state`] carries the conducting ones over from period to
+    /// period. Only [`Circuit::switching_transient`] simulates it.
+    Thyristor {
+        /// On-state slope resistance r_T in Ω.
+        r_on: f64,
+        /// Off-state resistance in Ω.
+        r_off: f64,
+        /// On-state threshold voltage V_T0 in V.
+        v_t0: f64,
+        /// Turn-off time t_q in s (finite, ≥ 0): shortest time from the end of the current until forward
+        /// voltage may return. 0: not known.
+        t_q: f64,
         /// Gate signal.
         gate: Pwm,
     },
@@ -529,6 +559,23 @@ impl Element {
                 }
                 gate.validate(name)
             }
+            ElementKind::Thyristor {
+                r_on,
+                r_off,
+                v_t0,
+                t_q,
+                gate,
+            } => {
+                check_switched(name, *r_on, *r_off)?;
+                for (p, v, unit) in [("v_t0", v_t0, "V"), ("t_q", t_q, "s")] {
+                    if !(v.is_finite() && *v >= 0.0) {
+                        return Err(Error::InvalidParameter(format!(
+                            "{name}.{p} must be finite and >= 0 {unit}"
+                        )));
+                    }
+                }
+                gate.validate(name)
+            }
             ElementKind::Transformer {
                 turns,
                 l_m,
@@ -572,18 +619,24 @@ impl Element {
         }
     }
 
-    /// True for switches, IGBTs and diodes (elements with a discrete on/off state).
+    /// True for switches, IGBTs, thyristors and diodes (elements with a discrete on/off state).
     pub fn is_switched(&self) -> bool {
         matches!(
             self.kind,
-            ElementKind::Switch { .. } | ElementKind::Diode { .. } | ElementKind::Igbt { .. }
+            ElementKind::Switch { .. }
+                | ElementKind::Diode { .. }
+                | ElementKind::Igbt { .. }
+                | ElementKind::Thyristor { .. }
         )
     }
 
-    /// The gate signal of a [`ElementKind::Switch`] or [`ElementKind::Igbt`].
+    /// The gate signal of a [`ElementKind::Switch`], [`ElementKind::Igbt`] or
+    /// [`ElementKind::Thyristor`].
     pub fn gate(&self) -> Option<&Pwm> {
         match &self.kind {
-            ElementKind::Switch { gate, .. } | ElementKind::Igbt { gate, .. } => Some(gate),
+            ElementKind::Switch { gate, .. }
+            | ElementKind::Igbt { gate, .. }
+            | ElementKind::Thyristor { gate, .. } => Some(gate),
             _ => None,
         }
     }
@@ -980,6 +1033,36 @@ impl Circuit {
         );
         let d = format!("{name}.diode");
         self.diode(&d, emitter, collector, diode_r_on, r_off, diode_v_f0)
+    }
+
+    /// Adds a thyristor `name` from `anode` to `cathode` ([`ElementKind::Thyristor`]: `v_t0` in V,
+    /// `r_on`, `r_off` in Ω, turn-off time `t_q` in s, gate `gate`).
+    /// Antiparallel thyristors (AC controller) need `v_t0` or `r_on` above 0: two ideal ones that conduct at
+    /// once leave the split of their current open ([`Error::SingularMatrix`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn thyristor(
+        &mut self,
+        name: &str,
+        anode: NodeId,
+        cathode: NodeId,
+        v_t0: f64,
+        r_on: f64,
+        r_off: f64,
+        t_q: f64,
+        gate: Pwm,
+    ) -> &mut Self {
+        self.add(
+            name,
+            anode,
+            cathode,
+            ElementKind::Thyristor {
+                r_on,
+                r_off,
+                v_t0,
+                t_q,
+                gate,
+            },
+        )
     }
 
     /// Adds a transformer `name` with magnetizing inductance `l_m` (H, referred to winding 1)

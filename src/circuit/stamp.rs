@@ -393,7 +393,7 @@ impl Element {
 
     /// Matrix and right-hand side of a switch or diode with branch `br` in state `on`
     /// (piecewise-linear model, branch current a → b):
-    /// - on: v_a − v_b − r_on·i = v_f0 (v_f0 = 0 for a switch, v_ce0 for an IGBT); r_on = 0 is an exact short;
+    /// - on: v_a − v_b − r_on·i = v_f0 (v_f0 = 0 for a switch, v_ce0 for an IGBT, v_t0 for a thyristor); r_on = 0 is an exact short;
     /// - off: (v_a − v_b)/r_off − i = 0.
     ///
     /// Does nothing for other kinds. `on_state` (r_on in Ω, v_f0 in V) replaces the on-state
@@ -411,6 +411,9 @@ impl Element {
             ElementKind::Igbt {
                 r_on, r_off, v_ce0, ..
             } => (*r_on, *r_off, *v_ce0),
+            ElementKind::Thyristor {
+                r_on, r_off, v_t0, ..
+            } => (*r_on, *r_off, *v_t0),
             _ => return,
         };
         let (r_on, v_f0) = on_state.unwrap_or((r_on, v_f0));
@@ -456,7 +459,10 @@ impl Element {
                 Some(br),
             ) => sys.fixed_current(br, a, b, state),
             (
-                ElementKind::Switch { .. } | ElementKind::Diode { .. } | ElementKind::Igbt { .. },
+                ElementKind::Switch { .. }
+                | ElementKind::Diode { .. }
+                | ElementKind::Igbt { .. }
+                | ElementKind::Thyristor { .. },
                 Some(br),
             ) => self.stamp_switched(sys, br, on, on_state),
             _ => self.stamp_dc(sys, br, t, DcMode::OperatingPoint),
@@ -490,7 +496,10 @@ impl Element {
                 sys.resistive_branch(br, a, b, r);
             }
             (
-                ElementKind::Switch { .. } | ElementKind::Diode { .. } | ElementKind::Igbt { .. },
+                ElementKind::Switch { .. }
+                | ElementKind::Diode { .. }
+                | ElementKind::Igbt { .. }
+                | ElementKind::Thyristor { .. },
                 Some(br),
             ) => self.stamp_switched(sys, br, on, None),
             _ => self.stamp_dc(sys, br, t, DcMode::OperatingPoint),

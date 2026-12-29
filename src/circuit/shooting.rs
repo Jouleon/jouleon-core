@@ -251,6 +251,8 @@ struct Integrator<'c, 'o> {
     newton: usize,
     /// Factors that the periods share.
     cache: RunCache,
+    /// Switch states at the end of the last period: the thyristors that conduct into the next one.
+    on: Option<Vec<bool>>,
     /// Steps and solver work of all periods (counts): accepted, rejected and SDIRK4 steps,
     /// factorisations, linear solves.
     work: [usize; 5],
@@ -309,12 +311,14 @@ impl Integrator<'_, '_> {
         let setup = RunSetup {
             cache: Some(&mut self.cache),
             after: after.map(|a| a.0),
+            before: self.on.as_deref(),
             ..RunSetup::default()
         };
         let run = self
             .c
             .run_switching(&opts, Some(x0), setup, &mut wrap, MAX_RECORDED_VALUES)?;
         self.count += 1;
+        self.on = Some(run.end.on.clone());
         let w = &run.waveforms;
         let work = [
             w.steps_accepted,
@@ -458,6 +462,7 @@ pub fn periodic_steady_state_observed(
         count: 0,
         newton: 0,
         cache: RunCache::default(),
+        on: None,
         work: [0; 5],
         observer,
     };
@@ -908,6 +913,7 @@ mod tests {
                 count: 0,
                 newton: 0,
                 cache: RunCache::default(),
+                on: None,
                 work: [0; 5],
                 observer: &mut |_| Control::Continue,
             };
