@@ -138,7 +138,8 @@ impl Default for FixedPointOptions {
 pub struct NetworkCoupledResult {
     /// Junction temperature per device in °C (same order as `device_nodes`).
     pub t_j: Vec<f64>,
-    /// Loss per device in W, evaluated at the final iterate (within `tol` of `t_j`).
+    /// Loss per device in W, evaluated by the last call of the loss function (at temperatures
+    /// within `tol` of `t_j`); `t_j` are the temperatures of exactly these losses.
     pub losses: Vec<f64>,
     /// Temperature of every network node in °C for these losses.
     pub node_temperatures: Vec<f64>,
@@ -162,6 +163,11 @@ const RUNAWAY_GROWTH_ITERATIONS: usize = 5;
 /// It converges when the loop gain `ρ(Z · ∂P/∂T_j) < 1` (Banach fixed-point theorem); for a
 /// single device with `P = P_0·(1 + α·(T − 25 °C))` that is the classic stability condition
 /// `R_th·P_0·α < 1`.
+///
+/// With λ = 1 and a residual that at least halves from one iteration to the next, the steps are
+/// Anderson-accelerated (secant steps for one device), which saves loss evaluations: each can
+/// be a whole circuit simulation. A slower iteration is never accelerated, so that near a runaway the
+/// steps are plain ones.
 ///
 /// # Runaway detection
 ///
@@ -259,6 +265,7 @@ pub fn solve_network_coupled(
     let mut t_j: Vec<f64> = device_nodes.iter().map(|&n| idle[n]).collect();
     let mut prev: Option<(Vec<f64>, Vec<f64>)> = None; // (iterate, target) of the last iteration
     let mut growth = 0usize;
+    let mut acceleration = Acceleration::default();
     for iterations in 1..=o.max_iter {
         let p = eval(&t_j)?;
         let all = node_t(&p);
@@ -273,14 +280,12 @@ pub fn solve_network_coupled(
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f64::max);
         if residual < o.tol {
-            let losses = eval(&target)?;
-            let node_temperatures = node_t(&losses);
-            let t_j: Vec<f64> = device_nodes.iter().map(|&n| node_temperatures[n]).collect();
-            bounds(&t_j, &rising, iterations)?;
+            // `target` belongs to the losses `p`; another evaluation at `target` would move it by
+            // less than the loop gain times `tol` and can cost a whole circuit simulation.
             return Ok(NetworkCoupledResult {
-                t_j,
-                losses,
-                node_temperatures,
+                t_j: target,
+                losses: p,
+                node_temperatures: all,
                 iterations,
             });
         }
@@ -301,16 +306,89 @@ pub fn solve_network_coupled(
                 return Err(Error::ThermalRunaway { device, t_j: t });
             }
         }
-        let t_next: Vec<f64> = t_j
-            .iter()
-            .zip(&target)
-            .map(|(t, tg)| t + o.damping * (tg - t))
-            .collect();
+        let accelerated = (o.damping == 1.0)
+            .then(|| acceleration.next(&t_j, &target, residual))
+            .flatten()
+            .filter(|t| t.iter().all(|&x| x > -273.15 && x <= o.t_j_max));
+        let t_next: Vec<f64> = accelerated.unwrap_or_else(|| {
+            t_j.iter()
+                .zip(&target)
+                .map(|(t, tg)| t + o.damping * (tg - t))
+                .collect()
+        });
         prev = Some((std::mem::replace(&mut t_j, t_next), target));
     }
     Err(Error::NoConvergence {
         iterations: o.max_iter,
     })
+}
+
+/// Number of earlier iterations [`Acceleration`] uses at most.
+const ACCELERATION_DEPTH: usize = 3;
+
+/// Largest ratio of two successive residuals with which [`Acceleration`] acts. A slower
+/// iteration (loop gain near 1) stays the plain one. The growth test of [`solve_network_coupled`] holds
+/// for any two iterates; and since it means residuals that do not fall while the devices heat up, the
+/// steps between the five in a row that it needs are plain ones.
+const ACCELERATION_MAX_RATIO: f64 = 0.5;
+
+/// Anderson acceleration of the fixed-point iteration T ← F(T) (type II; D. G. Anderson,
+/// "Iterative Procedures for Nonlinear Integral Equations", J. ACM 12 (1965) 547; H. F. Walker,
+/// P. Ni, "Anderson Acceleration for Fixed-Point Iterations", SIAM J. Numer. Anal. 49 (2011)
+/// 1715, eq. (2.2)): with r = F(T) − T and the differences ΔR, ΔF to the earlier iterations,
+/// γ minimises ‖r − ΔR·γ‖₂ and the next iterate is F(T) − ΔF·γ. For one device this is the
+/// secant method. The fixed point stays the same; only the way to it is shorter.
+#[derive(Default)]
+struct Acceleration {
+    /// (target F(T), residual F(T) − T) of the earlier iterations, oldest first, in °C and K.
+    history: Vec<(Vec<f64>, Vec<f64>)>,
+    /// max|F(T) − T| of the last iteration in K.
+    residual: f64,
+}
+
+impl Acceleration {
+    /// Next iterate in °C from the iterate `t` and its target `f` (°C) with max|f − t| =
+    /// `residual` (K), or `None` for the plain step: at the start, when the residual has not
+    /// fallen enough ([`ACCELERATION_MAX_RATIO`]; the history starts again) and when the
+    /// correction of the plain step is larger than the residual (the geometric series of a
+    /// loop gain ≤ 0.5 adds at most that).
+    fn next(&mut self, t: &[f64], f: &[f64], residual: f64) -> Option<Vec<f64>> {
+        let r: Vec<f64> = f.iter().zip(t).map(|(a, b)| a - b).collect();
+        if residual > ACCELERATION_MAX_RATIO * self.residual {
+            self.history.clear();
+        }
+        self.residual = residual;
+        let norm2 = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>();
+        // Gram–Schmidt on the columns of ΔR, newest first, with the same operations on ΔF.
+        let mut basis: Vec<(Vec<f64>, Vec<f64>, f64)> = Vec::new();
+        let (mut rest, mut step) = (r.clone(), vec![0.0; f.len()]);
+        for (f_old, r_old) in self.history.iter().rev() {
+            let mut dr: Vec<f64> = r.iter().zip(r_old).map(|(a, b)| a - b).collect();
+            let mut df: Vec<f64> = f.iter().zip(f_old).map(|(a, b)| a - b).collect();
+            let before = norm2(&dr);
+            for (q, g, qq) in &basis {
+                let c = dr.iter().zip(q).map(|(a, b)| a * b).sum::<f64>() / qq;
+                dr.iter_mut().zip(q).for_each(|(x, y)| *x -= c * y);
+                df.iter_mut().zip(g).for_each(|(x, y)| *x -= c * y);
+            }
+            let qq = norm2(&dr);
+            // Dependent on the newer ones (devices that behave alike): no new information.
+            if qq.is_nan() || qq <= 1e-8 * before {
+                continue;
+            }
+            let c = rest.iter().zip(&dr).map(|(a, b)| a * b).sum::<f64>() / qq;
+            rest.iter_mut().zip(&dr).for_each(|(x, y)| *x -= c * y);
+            step.iter_mut().zip(&df).for_each(|(x, y)| *x -= c * y);
+            basis.push((dr, df, qq));
+        }
+        if self.history.len() == ACCELERATION_DEPTH {
+            self.history.remove(0);
+        }
+        self.history.push((f.to_vec(), r));
+        let size = step.iter().fold(0.0, |m: f64, x| m.max(x.abs()));
+        (!basis.is_empty() && size <= residual)
+            .then(|| f.iter().zip(&step).map(|(a, b)| a + b).collect())
+    }
 }
 
 /// True when the step `d = t − t_prev` is non-negative and non-zero and every component with
@@ -366,6 +444,84 @@ mod tests {
         let dt = r * p0 / (1.0 + r * c);
         assert!((res.t_j - (t_a + dt)).abs() < 1e-8, "{res:?}");
         assert!(res.iterations > 210, "{res:?}");
+    }
+
+    /// Two devices that heat each other, P_k = P_0,k·(1 + α_k·(T_k − 25)): the exact fixed point
+    /// is a linear system of two equations (Cramer's rule). The accelerated iteration needs
+    /// about half of the ≥ 9 plain ones (loop gain about 0.17: 50 K·0.17^n < 1e-6 K gives
+    /// n ≥ 10), ends with temperatures that belong to its losses and calls the loss function
+    /// once per iteration.
+    #[test]
+    fn accelerated_network_iteration_hits_the_linear_solution() {
+        let (p0, a, t_a) = ([20.0, 35.0], [0.006, 0.004], 40.0);
+        let (r_jc, r_sa) = ([0.6, 0.4], 0.5);
+        let mut net = ThermalNetwork::new(3);
+        net.add_resistance(Some(0), Some(2), r_jc[0]).unwrap();
+        net.add_resistance(Some(1), Some(2), r_jc[1]).unwrap();
+        net.add_resistance(Some(2), None, r_sa).unwrap();
+        let mut calls = 0;
+        let r = solve_network_coupled(
+            &net,
+            &[0, 1],
+            |t| {
+                calls += 1;
+                Ok((0..2)
+                    .map(|k| p0[k] * (1.0 + a[k] * (t[k] - 25.0)))
+                    .collect())
+            },
+            t_a,
+            &FixedPointOptions::default(),
+        )
+        .unwrap();
+        // T_k − Σ_m z_km·P_0m·α_m·T_m = T_a + Σ_m z_km·P_0m·(1 − 25·α_m).
+        let z = |k: usize, m: usize| r_sa + if k == m { r_jc[k] } else { 0.0 };
+        let g = |k: usize, m: usize| f64::from(u8::from(k == m)) - z(k, m) * p0[m] * a[m];
+        let b = |k: usize| {
+            t_a + (0..2)
+                .map(|m| z(k, m) * p0[m] * (1.0 - 25.0 * a[m]))
+                .sum::<f64>()
+        };
+        let det = g(0, 0) * g(1, 1) - g(0, 1) * g(1, 0);
+        let want = [
+            (b(0) * g(1, 1) - g(0, 1) * b(1)) / det,
+            (g(0, 0) * b(1) - g(1, 0) * b(0)) / det,
+        ];
+        for k in 0..2 {
+            assert!((r.t_j[k] - want[k]).abs() < 1e-6, "{r:?} {want:?}");
+            let own = t_a + z(k, 0) * r.losses[0] + z(k, 1) * r.losses[1];
+            assert!((r.t_j[k] - own).abs() < 1e-10, "{r:?}");
+        }
+        assert_eq!(calls, r.iterations);
+        assert!(r.iterations <= 6, "{r:?}");
+    }
+
+    /// A stable steady state above the limit `t_j_max` is still reported as runaway of the
+    /// device that rises, also with accelerated steps.
+    #[test]
+    fn acceleration_does_not_hide_the_temperature_limit() {
+        // T = 40 + 300·(1 + 0.001·(T − 25)) has the solution (40 + 292.5)/0.7 = 475 °C.
+        let mut net = ThermalNetwork::new(1);
+        net.add_resistance(Some(0), None, 3.0).unwrap();
+        let solve = |t_j_max| {
+            solve_network_coupled(
+                &net,
+                &[0],
+                |t| Ok(vec![100.0 * (1.0 + 0.001 * (t[0] - 25.0))]),
+                40.0,
+                &FixedPointOptions {
+                    t_j_max,
+                    ..FixedPointOptions::default()
+                },
+            )
+        };
+        assert!((solve(480.0).unwrap().t_j[0] - 475.0).abs() < 1e-6);
+        for limit in [474.9, 470.0, 400.0] {
+            let e = solve(limit);
+            assert!(
+                matches!(e, Err(Error::ThermalRunaway { device: 0, .. })),
+                "{limit}: {e:?}"
+            );
+        }
     }
 
     #[test]

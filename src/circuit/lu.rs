@@ -63,20 +63,25 @@ impl Lu {
 
     /// Solves A·x = b with the stored factors. Non-finite results give [`Error::NonFinite`].
     pub(crate) fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
-        #[cfg(test)]
-        {
-            let mut x = match self {
-                Self::Dense(f) => f.solve(b)?,
-                Self::Sparse(f) => f.solve(b)?,
-            };
-            roundoff::apply(&mut x);
-            Ok(x)
-        }
-        #[cfg(not(test))]
+        let (mut work, mut x) = (Vec::new(), Vec::new());
+        self.solve_into(b, &mut work, &mut x)?;
+        Ok(x)
+    }
+
+    /// [`Self::solve`] into `x`, with the buffer `work`; both keep their memory between calls.
+    pub(crate) fn solve_into(
+        &self,
+        b: &[f64],
+        work: &mut Vec<f64>,
+        x: &mut Vec<f64>,
+    ) -> Result<()> {
         match self {
-            Self::Dense(f) => f.solve(b),
-            Self::Sparse(f) => f.solve(b),
+            Self::Dense(f) => f.solve_into(b, x)?,
+            Self::Sparse(f) => f.solve_into(b, work, x)?,
         }
+        #[cfg(test)]
+        roundoff::apply(x);
+        Ok(())
     }
 }
 
@@ -102,7 +107,7 @@ pub(crate) mod roundoff {
         r
     }
 
-    pub(super) fn apply(x: &mut [f64]) {
+    pub(crate) fn apply(x: &mut [f64]) {
         STATE.with(|s| {
             let (mut st, ulps) = s.get();
             if st == 0 {
@@ -222,14 +227,19 @@ impl DenseLu {
     }
 
     /// Solves A·x = b with the stored factors. Non-finite results give [`Error::NonFinite`].
+    #[cfg(test)]
     pub(crate) fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
+        let mut x = Vec::new();
+        self.solve_into(b, &mut x)?;
+        Ok(x)
+    }
+
+    /// Solves A·x = b into `x`, whose memory is reused. Errors as [`Self::solve`].
+    fn solve_into(&self, b: &[f64], x: &mut Vec<f64>) -> Result<()> {
         let n = self.n;
         // D_r·A·D_c·y = D_r·b, x = D_c·y.
-        let mut x: Vec<f64> = self
-            .perm
-            .iter()
-            .map(|&p| b[p] * self.row_scale[p])
-            .collect();
+        x.clear();
+        x.extend(self.perm.iter().map(|&p| b[p] * self.row_scale[p]));
         for i in 0..n {
             let s: f64 = (0..i).map(|j| self.lu[i * n + j] * x[j]).sum();
             x[i] -= s;
@@ -242,7 +252,7 @@ impl DenseLu {
         if x.iter().any(|v| !v.is_finite()) {
             return Err(Error::NonFinite("MNA solution".into()));
         }
-        Ok(x)
+        Ok(())
     }
 }
 

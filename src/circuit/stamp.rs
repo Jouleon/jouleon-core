@@ -213,6 +213,23 @@ impl MnaSystem {
         self.b[k] = rhs;
     }
 
+    /// Independent source of the value `v` between a and b: a voltage source (V) with the branch `br`, a
+    /// current source (A, a → b) without one. Matrix and right-hand side.
+    pub(crate) fn source(&mut self, br: Option<usize>, a: NodeId, b: NodeId, v: f64) {
+        if let Some(br) = br {
+            self.branch(br, a, b);
+        }
+        self.source_rhs(br, a, b, v);
+    }
+
+    /// Right-hand side of [`Self::source`].
+    pub(crate) fn source_rhs(&mut self, br: Option<usize>, a: NodeId, b: NodeId, v: f64) {
+        match br {
+            Some(br) => self.branch_rhs(br, v),
+            None => self.current(a, b, v),
+        }
+    }
+
     /// Adds v to the right-hand side of branch row `br` (V or A).
     pub(crate) fn branch_rhs(&mut self, br: usize, v: f64) {
         let k = self.n_nodes + br;

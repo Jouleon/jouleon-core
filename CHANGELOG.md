@@ -4,6 +4,32 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.14.0] - 2026-12-29
+
+### Added
+
+- `Circuit::switching_transient_recorded` with `Recording`: a run that keeps only the chosen node voltages and
+  element currents. The limit `MAX_RECORDED_VALUES` counts the kept waveforms.
+
+### Changed
+
+- Transient with switches and diodes: recurring steps of a linear circuit are one matrix product (`step_map`), and
+  the step loop reuses its memory. 1.5 to 2.1 times as fast (flyback of the benchmark, `rel_tol` 1e-6: 124 ms to
+  78 ms); same steps, results within rounding.
+- Periodic steady state (shooting): the monodromy matrix comes from the state matrices for any number of states, the
+  period integrations share their factors, a Newton step that fails is replaced by a shortened transient, and the
+  second period starts from the last Newton step. Over 1500 random operating points of 15 converters it takes a
+  tenth of the time and finds the solution in 1442 instead of 1406 cases.
+- The search for a steady state goes on while the Newton step that is left is large, not only the residual, which is
+  misleading where a state decays slowly (a large capacitor at a small load). Where further steps lead no closer, the
+  residual and the losses decide as before.
+- `PeriodicSolution::waveforms` counts the steps, factorisations and linear solves of the whole search, no longer those
+  of the last two periods.
+- Electro-thermal coupling: no loss evaluation after the iteration has converged, and Anderson acceleration of a fast
+  iteration. `simulate_periodic` returns the last pass of the iteration instead of another steady state. The B6 example
+  with coupled junction temperatures takes 44 ms instead of 252 ms.
+- `MAX_FD_STATES` and `MAX_LINE_SEARCH` have no effect any more.
+
 ## [3.13.1] - 2026-12-29
 
 ### Changed

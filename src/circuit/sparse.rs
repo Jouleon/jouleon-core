@@ -653,10 +653,20 @@ impl SparseLu {
     }
 
     /// Solves A·x = b with the stored factors. Non-finite results give [`Error::NonFinite`].
+    #[cfg(test)]
     pub fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
+        let (mut y, mut x) = (Vec::new(), Vec::new());
+        self.solve_into(b, &mut y, &mut x)?;
+        Ok(x)
+    }
+
+    /// Solves A·x = b into `x` with the buffer `y`; both keep their memory between calls. Errors as
+    /// [`Self::solve`].
+    pub fn solve_into(&self, b: &[f64], y: &mut Vec<f64>, x: &mut Vec<f64>) -> Result<()> {
         let n = self.n;
         // D_r·A·D_c·y = D_r·b, x = D_c·y; P·(D_r·A·D_c)·Q = L·U.
-        let mut y: Vec<f64> = self.p.iter().map(|&i| b[i] * self.row_scale[i]).collect();
+        y.clear();
+        y.extend(self.p.iter().map(|&i| b[i] * self.row_scale[i]));
         for j in 0..n {
             let yj = y[j];
             if yj != 0.0 {
@@ -675,14 +685,14 @@ impl SparseLu {
                 }
             }
         }
-        let mut x = vec![0.0; n];
+        x.resize(n, 0.0);
         for (k, &j) in self.q.iter().enumerate() {
             x[j] = y[k] * self.col_scale[j];
         }
         if x.iter().any(|v| !v.is_finite()) {
             return Err(Error::NonFinite("MNA solution".into()));
         }
-        Ok(x)
+        Ok(())
     }
 
     /// Entries of L and U together (count; unit diagonal of L included).

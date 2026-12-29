@@ -156,13 +156,7 @@ impl DetailWindow {
         if !(self.t_dead.is_finite() && self.t_dead >= 0.0) {
             return Err(bad("detail window: t_dead must be finite and >= 0 s".into()));
         }
-        if run.node_voltages.len() != c.node_count()
-            || run.element_currents.len() != c.elements.len()
-        {
-            return Err(bad(
-                "detail window: the run does not belong to the circuit".into()
-            ));
-        }
+        run.require_all(c, "detail window")?;
         let index = |name: &str| {
             c.elements
                 .iter()
