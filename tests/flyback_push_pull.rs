@@ -48,6 +48,8 @@ fn fet() -> MosfetParams {
         e_off_ref: 10e-6,
         i_ref: 10.0,
         v_ref: 100.0,
+        e_on_tc: 0.0,
+        e_off_tc: 0.0,
     }
 }
 
@@ -74,6 +76,7 @@ fn flyback(i_out: f64, l_lk: f64) -> FlybackOperatingPoint {
         l_lk,
         v_clamp: 60.0,
         f_sw: 100e3,
+        c_oss: 0.0,
     }
 }
 
@@ -250,7 +253,8 @@ fn flyback_clamp_loss_closed_form() {
 ///   = 1e5·(20e-6·0.7 + 10e-6·2.3)/10·0.72 = 0.2664 W;
 /// rectifier: 0.4·2 + 0.01·6.568889 W; recovery f·E_rec·(n·I_v/I_ref)·(V_in/n + V_out)/V_ref
 ///   = 1e5·5e-6·0.14·0.36 = 0.0252 W.
-/// With leakage (l_lk > 0) the turn-on is at zero current and the rectifier does not recover.
+/// With the leakage 1 µH the current of the switch rises with di/dt = I_ref·(V_ref·I_ref/E_on)·√(I_v/I_ref), so
+/// 1/(1 + L_lk·di/dt/72 V) of the turn-on energy is left; the rectifier recovers from n·I_on.
 #[test]
 fn flyback_losses_closed_form() {
     let l = flyback(2.0, 0.0)
@@ -267,14 +271,18 @@ fn flyback_losses_closed_form() {
     let op = flyback(2.0, 1e-6);
     let w = op.waveforms().unwrap();
     let l = op.losses(&fet(), &diode(), (25.0, 25.0)).unwrap();
-    // Turn-off only: 1e5·10e-6·I_pk/10·108/100.
+    // Turn-off 1e5·10e-6·I_pk/10·108/100, turn-on 1e5·20e-6·I_v/10·72/100 times the part that is left.
+    let di_dt = 10.0 * (100.0 * 10.0 / 20e-6) * (w.i_valley / 10.0).sqrt();
+    let left = 1.0 / (1.0 + 1e-6 * di_dt / 72.0);
+    assert!(left > 0.3 && left < 0.4, "{left}");
     assert_close(
         l.switch.switching,
-        1e5 * 10e-6 * w.i_peak / 10.0 * 1.08,
+        w.i_peak / 10.0 * 1.08 + left * 2.0 * w.i_valley / 10.0 * 0.72,
         1e-12,
         0.0,
     );
-    assert_eq!(l.rectifier.switching, 0.0);
+    let rec = 1e5 * 5e-6 * (2.0 * w.i_m_turn_on / 10.0) * 0.36;
+    assert_close(l.rectifier.switching, rec, 1e-12, 0.0);
     assert_close(l.p_clamp, w.p_clamp, 0.0, 0.0);
     assert_close(l.total(), l.semiconductors() + l.p_clamp, 1e-15, 0.0);
 }
@@ -350,8 +358,7 @@ fn flyback_mode1_matches_mode3_in_ccm() {
     assert_close(sw.conduction, m1.switch.conduction, 2e-2, 0.0);
     assert_close(sw.switching, m1.switch.switching, 2e-2, 0.0);
     assert_close(rect.conduction, m1.rectifier.conduction, 2e-2, 0.0);
-    assert_eq!(m1.rectifier.switching, 0.0);
-    assert!(rect.switching.abs() <= 1e-6 * rect.conduction);
+    assert_close(rect.switching, m1.rectifier.switching, 2e-2, 0.0);
     // Clamp loss = average power absorbed by the clamp source V_cl.
     assert_close(r.power("V_cl").unwrap(), m1.p_clamp, 2e-2, 0.0);
     // The average rectifier current is I_out (charge balance of the current sink).
@@ -723,9 +730,13 @@ fn push_pull_mode3_conversion_ratio() {
 /// - Switch turn-off: hard in both modes, at I_p/n + ΔI_m/2 = 7.3333 + 0.0267 = 7.36 A in
 ///   mode 3: E_off part 1e5·10e-6·7.36/10·0.48 = 0.3533 W (mode 1: 0.352 W at 7.333 A),
 ///   1 %.
-/// - Switch turn-on and rectifier recovery: zero in mode 3. The leakage makes the turn-on
-///   a zero-current one and lets the outgoing rectifier's current fall to zero before it
-///   blocks; mode 1 (no leakage) charges E_on at I_v/n and E_rec at I_v/2.
+/// - Switch turn-on: E_on at I_v/n and V_in, lowered by the leakage of 16.875 nH (loop
+///   L_eff = 12.66 nH, see the clamp): t_ri = 20e-6/(10·100) = 20 ns, di/dt = 10 A/20 ns·√0.6 =
+///   0.387298 A/ns, L_c = 24/0.387298 = 61.968 nH, factor 1/(1 + 12.656/61.968) = 0.830400:
+///   0.288·0.830400 = 0.239155 W. (Until 3.15 mode 3 had no
+///   turn-on energy and no recovery, because ideal switches commutate through the leakage at zero
+///   current; real parts do not.)
+/// - Rectifier recovery at I_v/2 in both modes: 0.072 W, 1 %.
 /// - Clamp: each turn-off resets the primary half's leakage l_lk/2 in series with the two
 ///   secondary halves in parallel (n²·l_lk/(4·n²)), L_eff = 0.75·l_lk = 12.66 nH, against
 ///   V_cl − V_in (the secondary freewheels, emf ≈ 0): P = 2·f_sw·½·L_eff·I_off²·V_cl/(V_cl −
@@ -753,10 +764,11 @@ fn push_pull_mode1_matches_mode3() {
         let sw = r.losses.devices[k].losses;
         let rect = r.losses.devices[2 + k].losses;
         assert_close(sw.conduction, m1.switches[k].conduction, 1e-2, 0.0);
-        assert_close(sw.switching, 1e5 * 10e-6 * i_off / 10.0 * 0.48, 1e-2, 0.0);
+        let p_off = 1e5 * 10e-6 * i_off / 10.0 * 0.48;
+        assert_close(sw.switching, p_off + 0.239_155, 1e-2, 0.0);
         assert!(sw.switching < m1.switches[k].switching);
         assert_close(rect.conduction, m1.rectifiers[k].conduction, 1e-2, 0.0);
-        assert!(rect.switching.abs() <= 1e-6 * rect.conduction, "{rect:?}");
+        assert_close(rect.switching, 0.072, 1e-2, 0.0);
     }
     let l_eff = 0.75 * 1e-3 * 2.25 * 7.5e-6;
     let p_clamp = 2.0 * 1e5 * 0.5 * l_eff * i_off * i_off * 72.0 / 48.0;

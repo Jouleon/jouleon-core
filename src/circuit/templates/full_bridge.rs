@@ -2,8 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{check, prune_nodes, TemplateCircuit, TemplateDevice};
-use crate::circuit::{Circuit, NodeId, Pwm, TransformerWinding, Waveform};
+use super::{add_energy, check, prune_nodes, TemplateCircuit, TemplateDevice};
+use crate::circuit::losses::{CircuitLosses, ElementLosses};
+use crate::circuit::{Circuit, NodeId, Pwm, SwitchingResult, TransformerWinding, Waveform};
 use crate::topology::{FullBridgeOperatingPoint, FULL_BRIDGE_DEVICES, FULL_BRIDGE_POSITIONS};
 use crate::{Error, Result};
 
@@ -212,6 +213,33 @@ impl FullBridgeTemplate {
         };
         let b = Pwm { phase: 0.5, ..half };
         [a.clone(), a.complement(), b.clone(), b.complement()]
+    }
+
+    /// Adds the recovery of the rectifiers of one period of the waveforms `w` of `tc` at `t_j` (°C) to the
+    /// losses: every diode that turns off commutates the output-inductor current at the start of the
+    /// commutation against V_in/n ([`crate::topology::full_bridge`], "Switching losses"). The ideal diodes
+    /// turn off at zero current through the leakage, so the waveforms do not show it.
+    pub(super) fn add_recovery_losses(
+        &self,
+        tc: &TemplateCircuit,
+        w: &SwitchingResult,
+        t_j: &[f64],
+        losses: &mut CircuitLosses,
+        elements: &mut [ElementLosses],
+    ) -> Result<()> {
+        let l_out = tc.circuit.elements.iter().position(|e| e.name == "L_out");
+        let l_out = l_out.ok_or_else(|| Error::InvalidParameter("full bridge: no L_out".into()))?;
+        // +V_in at t = 0 turns D_AL and D_BU off, −V_in at T/2 turns D_AU and D_BL off.
+        for (t, off) in [(0.0, [1, 2]), (0.5 / self.f_sw, [0, 3])] {
+            let i = w.value_at(&w.element_currents[l_out], t).max(0.0);
+            for k in off.map(|k| FULL_BRIDGE_POSITIONS + k) {
+                if let Some((name, d)) = &tc.devices[k].diode {
+                    let e = d.e_rec(i, self.v_in / self.n, t_j[k])?;
+                    add_energy(losses, elements, k, name, e * self.f_sw, true)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn build(&self, t_j: &[f64]) -> Result<TemplateCircuit> {

@@ -132,8 +132,8 @@
 //! would raise D), the rectifier ringing with the transformer capacitance, DCM of the output
 //! inductor (I_out < ΔI/2 is rejected) and transformer and inductor losses. Simulation mode 3
 //! ([`crate::circuit::templates::FullBridgeTemplate`]) has no output capacitances: it agrees
-//! with this model for `c_oss = 0`, and it sees the rectifier current decay to zero during
-//! the commutation, so it charges no recovery energy.
+//! with this model for `c_oss = 0`. Its ideal diodes turn off at zero current during the commutation; the
+//! recovery energy above is added to them.
 
 use serde::{Deserialize, Serialize};
 
@@ -657,7 +657,10 @@ impl FullBridgeOperatingPoint {
             } else {
                 (w.i_lagging, w.v_residual_lagging)
             };
-            let e_off = fet.e_off_ref * (i_off / fet.i_ref) * (self.v_in / fet.v_ref);
+            let (_, e_off) = fet
+                .switching_energies(t_j[k])
+                .map_err(|e| tag("primary", k, e))?;
+            let e_off = e_off * (i_off / fet.i_ref) * (self.v_in / fet.v_ref);
             let e_on = self.c_oss * v_r * v_r;
             *l = Losses {
                 conduction: w.i_switch_rms * w.i_switch_rms * r,
@@ -836,6 +839,8 @@ mod tests {
             e_off_ref: 5e-6,
             i_ref: 15.0,
             v_ref: 400.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         }
     }
 

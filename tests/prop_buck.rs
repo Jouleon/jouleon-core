@@ -53,6 +53,8 @@ fn fet_strategy() -> impl Strategy<Value = MosfetParams> {
                 e_off_ref,
                 i_ref,
                 v_ref,
+                e_on_tc: 0.0,
+                e_off_tc: 0.0,
             },
         )
 }

@@ -112,6 +112,8 @@ fn fit_range_warning_just_outside_absent_inside() {
         e_off_ref: 0.0,
         i_ref: 1.0,
         v_ref: 1.0,
+        e_on_tc: 0.0,
+        e_off_tc: 0.0,
     };
     for (quantity, range) in [
         (
@@ -173,6 +175,8 @@ fn buck_total_loss_closed_form() {
         e_off_ref: 0.0,
         i_ref: 1.0,
         v_ref: 1.0,
+        e_on_tc: 0.0,
+        e_off_tc: 0.0,
     };
     let ind = inductor(quadratic_core(), AcResistanceFactor::None);
     let r = op
@@ -389,6 +393,8 @@ fn dcm_warning_at_ccm_boundary() {
         e_off_ref: 0.0,
         i_ref: 1.0,
         v_ref: 1.0,
+        e_on_tc: 0.0,
+        e_off_tc: 0.0,
     };
     let ind = inductor(quadratic_core(), AcResistanceFactor::None);
     let t = below

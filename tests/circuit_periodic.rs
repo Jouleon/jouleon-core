@@ -146,6 +146,8 @@ fn example_si_100v() -> MosfetParams {
         e_off_ref: 40e-6,
         i_ref: 50.0,
         v_ref: 50.0,
+        e_on_tc: 0.0,
+        e_off_tc: 0.0,
     }
 }
 
@@ -157,6 +159,8 @@ fn example_sic_1200v() -> MosfetParams {
         e_off_ref: 150e-6,
         i_ref: 40.0,
         v_ref: 800.0,
+        e_on_tc: 0.0,
+        e_off_tc: 0.0,
     }
 }
 
@@ -203,6 +207,68 @@ fn buck_mode3_losses_and_t_j_equal_mode1() {
     assert!((r.t_j[0] - 60.06561080656477).abs() <= 1e-3, "{:?}", r.t_j);
     assert!((r.t_j[1] - 43.39763823766766).abs() <= 1e-3, "{:?}", r.t_j);
     assert!(r.thermal_iterations >= 2);
+}
+
+/// The search for T_j uses long steps, the result does not: more than 100 points per period, the output
+/// ripple of the closed form ΔI/(8·f_sw·C) (R. W. Erickson, D. Maksimović, "Fundamentals of Power
+/// Electronics", 3rd ed., eq. (2.60); D = 0.25, no ESR; the ripple on the constant-current load is exact
+/// to the straightness of the inductor current), and T_j = T_a + R_th·P within 5 mK for the losses that are
+/// reported. A run at that fixed T_j, which has no search, gives the same losses.
+#[test]
+fn the_search_for_t_j_does_not_coarsen_the_result() {
+    let op = BuckOperatingPoint {
+        v_in: 48.0,
+        v_out: 12.0,
+        i_out: 20.0,
+        i_ripple: 4.0,
+        f_sw: 200e3,
+    };
+    let m = example_si_100v();
+    let t =
+        PeriodicTemplate::Buck(BuckTemplate::from_operating_point(&op, 100e-6, &m, &m).unwrap());
+    let o = opts(PeriodicMode::Shooting, 5e-8);
+    let r = simulate_periodic(&t, &coupled(2.5, 40.0), &o).unwrap();
+    assert!(r.solution.waveforms.times.len() > 100);
+    assert_rel(
+        "ripple",
+        r.capacitor("C", 0.0).unwrap().v_ripple,
+        4.0 / (8.0 * 200e3 * 100e-6),
+        2e-3,
+    );
+    for (d, t_j) in r.losses.devices.iter().zip(&r.t_j) {
+        let target = 40.0 + 2.5 * d.losses.total();
+        assert!((t_j - target).abs() <= 5e-3, "{t_j} vs {target}");
+    }
+    // Both devices close to one temperature do not exist here, so compare the first one only.
+    let f = simulate_periodic(&t, &JunctionTemperature::Fixed(r.t_j[0]), &o).unwrap();
+    let hs = |r: &PeriodicResult| r.losses.devices[0].losses.total();
+    assert_rel("hs", hs(&r), hs(&f), 1e-5);
+}
+
+/// A loop gain above one is reported as thermal runaway also after a search with long steps.
+#[test]
+fn thermal_runaway_is_reported_after_the_search() {
+    let op = BuckOperatingPoint {
+        v_in: 48.0,
+        v_out: 12.0,
+        i_out: 50.0,
+        i_ripple: 4.0,
+        f_sw: 200e3,
+    };
+    let m = MosfetParams {
+        r_ds_on_25: 20e-3,
+        r_ds_on_tc: 0.01,
+        ..example_si_100v()
+    };
+    let t =
+        PeriodicTemplate::Buck(BuckTemplate::from_operating_point(&op, 100e-6, &m, &m).unwrap());
+    // Low side alone: 0.75·50²·20 mΩ·0.01/K·10 K/W = 3.75 > 1.
+    let r = simulate_periodic(
+        &t,
+        &coupled(10.0, 40.0),
+        &opts(PeriodicMode::Shooting, 5e-8),
+    );
+    assert!(matches!(r, Err(Error::ThermalRunaway { .. })), "{r:?}");
 }
 
 /// `tests/reference/transient/half-bridge-ss`: 400 V split link, R-L load 0.5 Ω / 498.75 µH

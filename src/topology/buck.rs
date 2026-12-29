@@ -140,7 +140,7 @@ impl BuckOperatingPoint {
         let i_valley = self.i_out - self.i_ripple / 2.0;
         let i_peak = self.i_out + self.i_ripple / 2.0;
         let (sw_hs, sw_ls) = HardSwitchedCurrents::from_commutation_currents(i_valley, i_peak)?
-            .mosfet_switching_losses(hs, ls, self.v_in, self.f_sw)?;
+            .mosfet_switching_losses(hs, ls, self.v_in, self.f_sw, t_j)?;
         Ok(BuckLosses {
             high_side: Losses {
                 conduction: hs.conduction_loss(i_hs, t_j.0),
@@ -181,6 +181,8 @@ mod tests {
             e_off_ref: 10e-6,
             i_ref: 10.0,
             v_ref: 48.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         }
     }
 
@@ -225,6 +227,8 @@ mod tests {
             e_off_ref: 40e-6,
             i_ref: 50.0,
             v_ref: 50.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         }
     }
 
@@ -488,6 +492,8 @@ mod coupled_tests {
             e_off_ref: 10e-6,
             i_ref: 10.0,
             v_ref: 48.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         };
         let op = BuckOperatingPoint {
             v_in: 48.0,
@@ -511,6 +517,8 @@ mod coupled_tests {
             e_off_ref: 10e-6,
             i_ref: 10.0,
             v_ref: 48.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         };
         let op = BuckOperatingPoint {
             v_in: 48.0,

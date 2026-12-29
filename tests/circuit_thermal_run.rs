@@ -417,6 +417,8 @@ fn fet(r_25: f64, tc: f64, e: f64) -> MosfetParams {
         e_off_ref: e,
         i_ref: 20.0,
         v_ref: 400.0,
+        e_on_tc: 0.0,
+        e_off_tc: 0.0,
     }
 }
 

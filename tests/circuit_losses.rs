@@ -26,6 +26,8 @@ fn example_si_100v() -> MosfetParams {
         e_off_ref: 40e-6,
         i_ref: 50.0,
         v_ref: 50.0,
+        e_on_tc: 0.0,
+        e_off_tc: 0.0,
     }
 }
 

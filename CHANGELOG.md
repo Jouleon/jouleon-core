@@ -4,6 +4,46 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.0] - 2026-12-29
+
+### Breaking
+
+- `losses::MosfetParams` has the new fields `e_on_tc` and `e_off_tc` (1/K, 0: no temperature dependence, as before;
+  optional in files). `MosfetParams::switching_loss` and `HardSwitchedCurrents::mosfet_switching_losses` take the
+  junction temperature.
+- `topology::FlybackOperatingPoint` has the new field `c_oss` (F, 0 as before; optional in files).
+
+### Added
+
+- Switching energies of a MOSFET that depend on the junction temperature, in every converter and in mode 1 and mode 3
+  (`MosfetParams::switching_energies`). A datasheet E_on contains the recovery of the freewheeling body diode, which
+  grows with the temperature.
+- The flyback counts the energy of the output capacitance of its switch, as far as it is larger than the turn-off energy.
+
+- `topology::resonant_exact`: exact periodic steady state of the CLLC and the bidirectional CLL with the
+  on-resistances in the current path (`steady_state`, `exact_losses`, `exact_losses_coupled`,
+  `exact_losses_coupled_shared_heatsink`). The first-harmonic approximation of `losses` misses the squares of the RMS
+  currents by up to a factor of three away from the resonance; it stays as an estimate.
+- `losses::leakage_turn_on_factor`: part of the hard turn-on energy that is left when the current commutates through a
+  leakage inductance. An estimate: within 0.12 of simulated edges at 24 V, up to 0.3 too high at 48 V or with a fast
+  gate. `PushPullOperatingPoint::losses_with_leakage` and `assumed_leakage` use it in mode 1,
+  `PushPullTemplate::with_leakage` sets the leakage of the circuit template, `clamp_loss` is the loss of the drain
+  clamps.
+
+### Changed
+
+- `simulate_periodic` with coupled junction temperatures searches T_j of a buck, boost or half bridge with long steps
+  and solves the steady state once more with `h_max`: usually 1.4 to 1.7 times faster. Losses, waveforms and the output ripple
+  keep their accuracy; T_j is within 5 mK of T_a + R_th·P.
+- The junction temperatures of a simulated push-pull or full bridge settle within the noise of its rectifier losses.
+  Before, some operating points ran through all 500 passes of the thermal iteration (16 s) and failed.
+- The flyback in CCM with a leakage inductance counts the turn-on energy that the leakage leaves
+  (`leakage_turn_on_factor`) and the recovery of the rectifier. Both were zero in mode 1 and mode 3.
+- The simulated full bridge (mode 3) counts the recovery of rectifier diodes, as mode 1 does.
+- The simulated push-pull (mode 3) counts the turn-on energy of the switches, lowered by the leakage, and the recovery of
+  the rectifiers. Both were zero, because ideal switches commutate through a leakage at zero current.
+- The leakage that the push-pull template assumes no longer grows without limit for a small ripple.
+
 ## [3.15.0] - 2026-12-29
 
 ### Added

@@ -439,7 +439,7 @@ impl BoostOperatingPoint {
                 // Buck-convention current out of the switch node is −i_L: valley ↔ peak swap.
                 let (sw_hs, sw_ls) =
                     HardSwitchedCurrents::from_commutation_currents(-w.i_peak, -w.i_valley)?
-                        .mosfet_switching_losses(hs, low_side, self.v_out, f)?;
+                        .mosfet_switching_losses(hs, low_side, self.v_out, f, t_j)?;
                 BoostLosses {
                     high_side: Losses {
                         conduction: hs.conduction_loss(w.i_rms_rectifier, t_j.0),
@@ -451,7 +451,13 @@ impl BoostOperatingPoint {
             BoostRectifier::Diode(d) => {
                 // Q turns on at the valley (diode recovery) and off at the peak, hard, at V_out.
                 let hard = HardSwitchedCurrents::from_commutation_currents(-w.i_peak, -w.i_valley)?;
-                let (_, sw_ls) = hard.mosfet_switching_losses(low_side, low_side, self.v_out, f)?;
+                let (_, sw_ls) = hard.mosfet_switching_losses(
+                    low_side,
+                    low_side,
+                    self.v_out,
+                    f,
+                    (t_j.1, t_j.1),
+                )?;
                 BoostLosses {
                     high_side: Losses {
                         conduction: d.conduction_loss(
@@ -623,6 +629,8 @@ mod tests {
             e_off_ref: 40e-6,
             i_ref: 50.0,
             v_ref: 50.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         }
     }
 

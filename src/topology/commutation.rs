@@ -91,6 +91,9 @@ impl HardSwitchedCurrents {
     /// - `v_dc`: commutated DC-rail voltage in V (the buck input voltage V_in), ≥ 0.
     /// - `f_sw`: switching frequency in Hz, ≥ 0.
     ///
+    /// - `t_j`: junction temperatures of the high side and the low side in °C, for the temperature
+    ///   dependence of the energies ([`MosfetParams::switching_energies`]).
+    ///
     /// Both parts are checked with [`MosfetParams::validate`] first. Returns
     /// `Error::InvalidParameter` if a part is invalid, if `v_dc` or `f_sw` is negative or not
     /// finite, or if a result is not finite.
@@ -100,6 +103,7 @@ impl HardSwitchedCurrents {
         ls: &MosfetParams,
         v_dc: f64,
         f_sw: f64,
+        t_j: (f64, f64),
     ) -> Result<(f64, f64)> {
         hs.validate()?;
         ls.validate()?;
@@ -110,12 +114,12 @@ impl HardSwitchedCurrents {
                 )));
             }
         }
-        let p = |fet: &MosfetParams, i_on: f64, i_off: f64| {
-            f_sw * (fet.e_on_ref * i_on / fet.i_ref + fet.e_off_ref * i_off / fet.i_ref)
-                * (v_dc / fet.v_ref)
+        let p = |fet: &MosfetParams, i_on: f64, i_off: f64, t_j: f64| -> Result<f64> {
+            let (e_on, e_off) = fet.switching_energies(t_j)?;
+            Ok(f_sw * (e_on * i_on / fet.i_ref + e_off * i_off / fet.i_ref) * (v_dc / fet.v_ref))
         };
-        let p_hs = p(hs, self.hs_turn_on, self.hs_turn_off);
-        let p_ls = p(ls, self.ls_turn_on, self.ls_turn_off);
+        let p_hs = p(hs, self.hs_turn_on, self.hs_turn_off, t_j.0)?;
+        let p_ls = p(ls, self.ls_turn_on, self.ls_turn_off, t_j.1)?;
         if !(p_hs.is_finite() && p_ls.is_finite()) {
             return Err(Error::InvalidParameter(format!(
                 "switching loss is not finite (high side {p_hs} W, low side {p_ls} W); \
@@ -143,6 +147,8 @@ mod tests {
             e_off_ref: 40e-6,
             i_ref: 50.0,
             v_ref: 50.0,
+            e_on_tc: 0.0,
+            e_off_tc: 0.0,
         }
     }
 
@@ -230,7 +236,7 @@ mod tests {
         // HS: 200e3 · 40 µJ · 6/50 · 48/50 = 200e3 · 4.608e-6 = 0.9216 W.
         // LS: 200e3 · 40 µJ · 2/50 · 48/50 = 200e3 · 1.536e-6 = 0.3072 W.
         let (p_hs, p_ls) = currents(-2.0, 6.0)
-            .mosfet_switching_losses(&si(), &si(), 48.0, 200e3)
+            .mosfet_switching_losses(&si(), &si(), 48.0, 200e3, (25.0, 25.0))
             .unwrap();
         assert!((p_hs - 0.9216).abs() < 1e-12, "{p_hs}");
         assert!((p_ls - 0.3072).abs() < 1e-12, "{p_ls}");
@@ -241,7 +247,7 @@ mod tests {
         // Both events negative (valley −24 A, peak −16 A) at 50 V, 100 kHz:
         // LS: 100e3 · (60 µJ · 16/50 + 40 µJ · 24/50) · 50/50 = 100e3 · 38.4 µJ = 3.84 W.
         let (p_hs, p_ls) = currents(-24.0, -16.0)
-            .mosfet_switching_losses(&si(), &si(), 50.0, 100e3)
+            .mosfet_switching_losses(&si(), &si(), 50.0, 100e3, (25.0, 25.0))
             .unwrap();
         assert_eq!(p_hs, 0.0);
         assert!((p_ls - 3.84).abs() < 1e-12, "{p_ls}");
@@ -250,18 +256,26 @@ mod tests {
     #[test]
     fn mosfet_losses_reject_bad_input() {
         let c = currents(1.0, 2.0);
-        assert!(c.mosfet_switching_losses(&si(), &si(), -1.0, 1e3).is_err());
         assert!(c
-            .mosfet_switching_losses(&si(), &si(), 48.0, f64::NAN)
+            .mosfet_switching_losses(&si(), &si(), -1.0, 1e3, (25.0, 25.0))
+            .is_err());
+        assert!(c
+            .mosfet_switching_losses(&si(), &si(), 48.0, f64::NAN, (25.0, 25.0))
             .is_err());
         let bad = MosfetParams { i_ref: 0.0, ..si() };
-        assert!(c.mosfet_switching_losses(&bad, &si(), 48.0, 1e3).is_err());
+        assert!(c
+            .mosfet_switching_losses(&bad, &si(), 48.0, 1e3, (25.0, 25.0))
+            .is_err());
         // A negative energy would give a finite negative loss; validation must reject it.
         let neg = MosfetParams {
             e_off_ref: -1e-6,
             ..si()
         };
-        assert!(c.mosfet_switching_losses(&si(), &neg, 48.0, 1e3).is_err());
-        assert!(c.mosfet_switching_losses(&neg, &si(), 48.0, 1e3).is_err());
+        assert!(c
+            .mosfet_switching_losses(&si(), &neg, 48.0, 1e3, (25.0, 25.0))
+            .is_err());
+        assert!(c
+            .mosfet_switching_losses(&neg, &si(), 48.0, 1e3, (25.0, 25.0))
+            .is_err());
     }
 }

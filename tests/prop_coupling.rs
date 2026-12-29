@@ -34,6 +34,8 @@ fn fet_strategy() -> impl Strategy<Value = MosfetParams> {
                 e_off_ref,
                 i_ref,
                 v_ref,
+                e_on_tc: 0.0,
+                e_off_tc: 0.0,
             },
         )
 }
@@ -76,6 +78,8 @@ fn coupled_case() -> impl Strategy<Value = (BuckOperatingPoint, MosfetParams)> {
                         e_off_ref: e_off,
                         i_ref,
                         v_ref,
+                        e_on_tc: 0.0,
+                        e_off_tc: 0.0,
                     },
                 )
             },
@@ -121,14 +125,14 @@ proptest! {
         ki in 0.0f64..10.0, kv in 0.0f64..10.0, kf in 0.0f64..10.0
     ) {
         // E_sw ∝ I · V (linear scaling from the datasheet test point), P_sw ∝ f_sw.
-        let base = fet.switching_loss(i, v, f);
-        assert_close(fet.switching_loss(ki * i, kv * v, kf * f), ki * kv * kf * base, 1e-12, 1e-300);
+        let base = fet.switching_loss(i, v, f, 25.0).unwrap();
+        assert_close(fet.switching_loss(ki * i, kv * v, kf * f, 25.0).unwrap(), ki * kv * kf * base, 1e-12, 1e-300);
     }
 
     #[test]
     fn switching_loss_at_reference_point(fet in fet_strategy(), f in 1e3f64..2e6) {
         assert_close(
-            fet.switching_loss(fet.i_ref, fet.v_ref, f),
+            fet.switching_loss(fet.i_ref, fet.v_ref, f, 25.0).unwrap(),
             f * (fet.e_on_ref + fet.e_off_ref),
             1e-12,
             1e-300,
