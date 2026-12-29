@@ -134,8 +134,18 @@ pub(crate) struct DenseLu {
     col_scale: Vec<f64>,
 }
 
-/// 1/m rounded to a power of two (m > 0, finite).
+/// 1/m rounded to a power of two (m > 0, finite): 2^−round(log2 m).
 pub(crate) fn inv_pow2(m: f64) -> f64 {
+    const FRACTION: u64 = (1 << 52) - 1;
+    let bits = m.to_bits();
+    let exponent = (bits >> 52) as i64 - 1023;
+    // Every matrix entry of a circuit lies here; the calls below cost as much as a division each.
+    if (-1000..1000).contains(&exponent) {
+        // m = f·2^exponent with 1 ≤ f < 2; log2 f rounds up from √2 on.
+        let f = f64::from_bits(bits & FRACTION | 1023 << 52);
+        let k = exponent + i64::from(f > std::f64::consts::SQRT_2);
+        return f64::from_bits(((1023 - k) as u64) << 52);
+    }
     2f64.powi(-(m.log2().round() as i32))
 }
 
@@ -247,6 +257,24 @@ mod tests {
         assert_eq!(lu.solve(&[1.0, 8.0]).unwrap(), vec![2.5, 1.0]);
         // Factor reuse with a second right-hand side: [1; 2] -> x = [-0.5, 1].
         assert_eq!(lu.solve(&[1.0, 2.0]).unwrap(), vec![-0.5, 1.0]);
+    }
+
+    #[test]
+    fn scales_are_the_nearest_powers_of_two() {
+        for (m, expected) in [
+            (1.0, 1.0),
+            (1.41, 1.0),
+            (1.42, 0.5),
+            (2.0, 0.5),
+            (0.71, 1.0),
+            (0.70, 2.0),
+            (3e-9, 268_435_456.0), // log2(3e-9) = −28.31
+            (1e9, 2f64.powi(-30)), // log2(1e9) = 29.90
+            (1e305, 2f64.powi(-1013)),
+            (1e-305, 2f64.powi(1013)),
+        ] {
+            assert_eq!(inv_pow2(m), expected, "{m}");
+        }
     }
 
     #[test]
