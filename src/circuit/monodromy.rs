@@ -725,9 +725,9 @@ mod tests {
     }
 
     /// Buck converter with a diode and an input filter; two capacitors in parallel form a loop, in
-    /// which one state follows from the other. Reference: shooting with finite differences.
+    /// which one state follows from the other. Reference: integration until the state repeats.
     #[test]
-    fn start_state_equals_shooting_with_finite_differences() {
+    fn start_state_equals_brute_force() {
         let mut c = Circuit::new();
         let [q, p, sw, out, b] = ["q", "p", "sw", "out", "b"].map(|n| c.add_node(n));
         c.voltage_source("V", q, NodeId::GROUND, dc(100.0))
@@ -741,11 +741,10 @@ mod tests {
             .capacitor("C2", out, b, 10e-6, 40.0)
             .voltage_source("short", b, NodeId::GROUND, dc(0.0))
             .resistor("R", out, NodeId::GROUND, 4.0);
-        let mut o = PeriodicOptions::new(PeriodicMode::Shooting, T / 200.0);
+        let mut o = PeriodicOptions::new(PeriodicMode::BruteForce, T / 200.0);
         o.rel_tol = 1e-7;
         o.ss_tol = 1e-7;
         let want = periodic_steady_state(&c, T, None, &o).unwrap().x0;
-        assert!(want.len() <= crate::circuit::MAX_FD_STATES);
         for (got, want) in start(&c).iter().zip(&want) {
             assert!(
                 (got - want).abs() < 1e-4 * want.abs().max(1.0),
