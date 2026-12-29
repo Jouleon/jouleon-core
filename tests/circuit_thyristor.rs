@@ -249,20 +249,24 @@ fn three_phase_bridge_with_line_inductance_has_the_commutation_notch() {
 
 /// Half-wave rectifier with V_T0 on a resistor, also with an RC snubber: the current ends at V̂·sin(ω·t) = V_T0,
 /// the thyristor keeps this voltage and loses it until the zero crossing. The hold-off time ends at the
-/// next one, (π + asin(V_T0/V̂))/ω later; the snubber (time constant 0.2 µs) moves it by less than 1 µs.
+/// next one, (π + asin(V_T0/V̂))/ω later; the snubber (time constant 0.2 µs) moves it by less than 1 µs. The phase of
+/// the source puts the end of the current into the period, just before its end, or across it.
 #[test]
 fn the_rest_of_the_on_state_voltage_is_no_forward_voltage() {
     let (v_peak, v_t0) = (20.0f64, 1.0f64);
     let alpha = 1.0;
     let gamma = PI + (v_t0 / v_peak).asin();
-    for (snubber, t_q, violated) in [
-        (false, 0.95 * gamma / OMEGA, false),
-        (true, 0.95 * gamma / OMEGA, false),
-        (true, 1.05 * gamma / OMEGA, true),
+    for (snubber, phase, t_q, violated) in [
+        (false, 0.0, 0.95 * gamma / OMEGA, false),
+        (true, 0.0, 0.95 * gamma / OMEGA, false),
+        (true, 0.0, 1.05 * gamma / OMEGA, true),
+        (false, PI, 0.95 * gamma / OMEGA, false),
+        (true, PI - 0.03, 0.95 * gamma / OMEGA, false),
+        (true, PI, 1.05 * gamma / OMEGA, true),
     ] {
         let mut c = Circuit::new();
         let (s, a) = (c.add_node("s"), c.add_node("a"));
-        c.voltage_source("Vs", s, G, sine(v_peak, 0.0));
+        c.voltage_source("Vs", s, G, sine(v_peak, phase));
         c.thyristor(
             "T",
             s,
@@ -271,7 +275,7 @@ fn the_rest_of_the_on_state_voltage_is_no_forward_voltage() {
             1e-3,
             R_OFF,
             t_q,
-            Pwm::firing(F, 0.0, alpha, 0.5),
+            Pwm::firing(F, -phase, alpha, 0.5),
         );
         c.resistor("R", a, G, 1.0);
         if snubber {
@@ -280,10 +284,120 @@ fn the_rest_of_the_on_state_voltage_is_no_forward_voltage() {
         }
         let off = turn_offs(&c, &steady(&c).waveforms, true).unwrap();
         assert_eq!(off.len(), 1);
-        assert_close(off[0].t * OMEGA, PI - (v_t0 / v_peak).asin(), 1e-4, 0.0);
+        let end = (PI - phase - (v_t0 / v_peak).asin()).rem_euclid(TAU);
+        assert_close(off[0].t * OMEGA, end, 0.0, 4e-4);
         assert_close(off[0].hold_off.unwrap() * OMEGA, gamma, 0.0, 4e-4);
         assert_eq!(off[0].violated, violated);
     }
+}
+
+/// `c` with an RC snubber at every thyristor.
+fn with_snubbers(mut c: Circuit, r: f64, cap: f64) -> Circuit {
+    let thyristors: Vec<_> = (c.elements.iter())
+        .filter(|e| matches!(e.kind, ElementKind::Thyristor { .. }))
+        .map(|e| (e.name.clone(), e.a, e.b))
+        .collect();
+    for (name, a, b) in thyristors {
+        let x = c.add_node(&format!("x{name}"));
+        c.resistor(&format!("R{name}"), a, x, r)
+            .capacitor(&format!("C{name}"), x, b, cap, 0.0);
+    }
+    c
+}
+
+/// The snubber takes the last of the current, whose voltage at the snubber resistor is no forward voltage either,
+/// with or without V_T0. Hold-off times as without the snubber (smooth current I): (π − α − u)/ω with
+/// cos(α + u) = cos α − 2·ω·L_s·I/V̂ in the single-phase bridge, (4·π/3 − α − u)/ω with V̂_LL in the three-phase one.
+#[test]
+fn a_snubber_does_not_shorten_the_hold_off_time() {
+    let (v_peak, l_s, i, alpha) = (325.0f64, 5e-5, 100.0, FRAC_PI_6);
+    let l = Load {
+        r: 1.0,
+        l: 1.0,
+        e: 0.0,
+        i0: i,
+    };
+    let x = 2.0 * OMEGA * l_s * i;
+    for v_t0 in [0.0, 1.0] {
+        let scr = (v_t0, 1e-3, 1.5e-4);
+        for (three, v, half) in [
+            (false, v_peak, PI),
+            (true, 3f64.sqrt() * v_peak, 4.0 * FRAC_PI_3),
+        ] {
+            // The EMF keeps the mean current at I.
+            let v_d = if three { 3.0 } else { 2.0 } / PI * (v * alpha.cos() - 0.5 * x);
+            let l = Load {
+                e: v_d - 2.0 * (v_t0 + 1e-3 * i) - i * l.r,
+                ..l
+            };
+            let c = if three {
+                bridge_3ph(v_peak, l_s, alpha, scr, &l)
+            } else {
+                bridge_1ph(v_peak, l_s, alpha, scr, &l)
+            };
+            let u = (alpha.cos() - x / v).acos() - alpha;
+            let c = with_snubbers(c, 33.0, 1e-7);
+            let off = turn_offs(&c, &steady(&c).waveforms, true).unwrap();
+            assert_eq!(off.len(), if three { 6 } else { 4 });
+            for o in off {
+                assert!(!o.violated, "{v_t0} V, {three}: {o:?}");
+                assert_close(o.hold_off.unwrap() * OMEGA, half - alpha - u, 0.0, 0.01);
+            }
+        }
+    }
+}
+
+/// Source 10 V + 2 V·sin(ω·t) on L = 1 mH and a back EMF of 9 V: when the current ends, the source has just begun to
+/// rise again, so the thyristor (V_T0 = 1 V) never has a reverse voltage. That is a violation of every t_q, for
+/// every step length.
+#[test]
+fn a_remainder_that_rises_is_a_forward_voltage() {
+    for (deg, steps) in [(1.0f64, 200.0), (2.0, 200.0), (2.0, 5000.0)] {
+        let mut c = Circuit::new();
+        let nodes = ["s", "a", "b"].map(|n| c.add_node(n));
+        let source = Waveform::Sine {
+            offset: 10.0,
+            amplitude: 2.0,
+            f: F,
+            phase: 0.0,
+        };
+        let gate = Pwm::firing(F, 0.0, deg.to_radians(), 0.02);
+        c.voltage_source("V", nodes[0], G, source)
+            .thyristor("T", nodes[0], nodes[1], 1.0, 1e-6, R_OFF, 1.5e-4, gate)
+            .inductor("L", nodes[1], nodes[2], 1e-3, 0.0)
+            .voltage_source("E", nodes[2], G, Waveform::Dc { value: 9.0 });
+        let o = SwitchingOptions::new(0.03, 0.02 / steps);
+        let w = c.switching_transient(&o, None).unwrap();
+        let off = turn_offs(&c, &w, false).unwrap();
+        assert!(!off.is_empty());
+        assert!(off[0].violated && off[0].hold_off == Some(0.0), "{off:?}");
+    }
+}
+
+/// The snubbers ring with the line inductance at the firing and end the current for a moment while the gate pulse is
+/// still there. The thyristor conducts again, a real one as well: no violation. The turn-off at the end of
+/// the conduction has its hold-off time.
+#[test]
+fn a_thyristor_with_its_gate_pulse_may_conduct_again() {
+    let l = Load {
+        r: 10.0,
+        l: 0.03,
+        e: 0.0,
+        i0: 0.0,
+    };
+    let c = with_snubbers(
+        bridge_1ph(325.0, 1e-4, 1.0, (1.0, 1e-3, 1.5e-4), &l),
+        33.0,
+        1e-7,
+    );
+    let s = steady(&c);
+    let off = turn_offs(&c, &s.waveforms, true).unwrap();
+    assert!(
+        off.len() > 4,
+        "the ringing does not end the current: {off:?}"
+    );
+    assert!(off.iter().all(|o| !o.violated), "{off:?}");
+    assert_eq!(off.iter().filter(|o| o.hold_off.is_some()).count(), 4);
 }
 
 /// The same bridge with diodes (α = 0): V_d = V_d0 − (3/π)·ω·L_s·I_d, for off-state resistances whose
