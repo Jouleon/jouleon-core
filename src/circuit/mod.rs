@@ -84,6 +84,7 @@ pub mod coupled;
 mod cutset;
 pub mod detailed;
 pub mod electro_thermal;
+pub mod frequency_response;
 pub mod losses;
 pub(crate) mod lu;
 pub(crate) mod monodromy;

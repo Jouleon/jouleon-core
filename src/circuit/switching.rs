@@ -354,7 +354,7 @@ use super::sparse::SparseMatrix;
 use super::stamp::{alpha, beta, History, MnaSystem, StepMethod};
 use super::step_map::{FactorCache, LinearMap, LU_CACHE_ENTRIES, MAX_MAP_VALUES};
 use super::transformer::{find, union, Magnetics};
-use super::{Circuit, ElementKind, NodeId, ReactiveCurve};
+use super::{Circuit, ElementKind, NodeId, ReactiveCurve, Waveform};
 use crate::{Error, Result};
 
 /// Upper limit of accepted plus rejected steps per [`Circuit::switching_transient`] run.
@@ -574,7 +574,7 @@ impl Pwm {
 
     /// (turn-on, turn-off) offsets in s within the period starting at `t_p` (s); the
     /// on-interval is cyclic (complementary: off at the next period start, offset 0).
-    fn offsets(&self, t_p: f64) -> (f64, f64) {
+    pub(super) fn offsets(&self, t_p: f64) -> (f64, f64) {
         let t = self.period();
         let d = self.duty_at(t_p);
         if self.complementary {
@@ -1268,6 +1268,20 @@ pub(super) struct StateEquations {
     /// The capacitor loops and inductor cut sets, one row L over x each: L·x is the sum of the sources
     /// in the law, so that L·A = 0 for constant sources.
     pub laws: Vec<Vec<f64>>,
+}
+
+/// Result of [`Circuit::piece_equations`]: the parts of a consistent solution that are proportional to
+/// the states x and to a source u and its derivative, dx/dt = A·x + (b_u + b_du·d/dt)·u and z = C·x +
+/// (d_u + d_du·d/dt)·u with z the node voltages (V, node 1 first) followed by the element currents (A).
+pub(super) struct PieceEquations {
+    /// A, row-major.
+    pub a: Vec<f64>,
+    /// C by columns: the values z per unit of each state.
+    pub c: Vec<Vec<f64>>,
+    /// (b_u, b_du) per state, empty without a source.
+    pub b: Vec<(f64, f64)>,
+    /// (d_u, d_du) per value of z, empty without a source.
+    pub d: Vec<(f64, f64)>,
 }
 
 /// Precomputed layouts of one circuit.
@@ -3070,6 +3084,89 @@ impl Circuit {
             }
         }
         Ok(StateEquations { a, b, laws })
+    }
+
+    /// The linear equations of the switch states `on` and `segments` as in [`Self::state_equations`], with
+    /// the independent source `input` (element index) as u.
+    ///
+    /// Errors: those of a consistent solution of this switch state.
+    pub(super) fn piece_equations(
+        &self,
+        on: &[bool],
+        segments: &[usize],
+        abs_tol: f64,
+        input: Option<usize>,
+    ) -> Result<PieceEquations> {
+        type Solved = (Vec<f64>, Vec<f64>);
+        let solve = |c: &Circuit, unit: Option<usize>| -> Result<Solved> {
+            let (mut eng, states) = Engine::new(c, abs_tol, false);
+            eng.fixed_segments = Some(segments.to_vec());
+            let mut x = vec![0.0; states.len()];
+            if let Some(k) = unit {
+                x[k] = 1.0;
+            }
+            let sol = eng.consistent(0.0, &x, on, None)?;
+            let rates = states.iter().map(|&j| eng.derivative(&sol, j)).collect();
+            Ok((rates, sol.values))
+        };
+        // Without the sources, whose values would only add rounding.
+        let mut silent = self.clone();
+        for e in &mut silent.elements {
+            if let ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) = &mut e.kind {
+                *w = Waveform::Dc { value: 0.0 };
+            }
+        }
+        let zero = solve(&silent, None)?;
+        let less = |a: Solved| -> Solved {
+            let minus = |a: Vec<f64>, b: &[f64]| a.iter().zip(b).map(|(a, b)| a - b).collect();
+            (minus(a.0, &zero.0), minus(a.1, &zero.1))
+        };
+        let n = zero.0.len();
+        let mut a = vec![0.0; n * n];
+        let mut columns = Vec::with_capacity(n);
+        for k in 0..n {
+            let (rates, values) = less(solve(&silent, Some(k))?);
+            for (i, r) in rates.into_iter().enumerate() {
+                a[i * n + k] = r;
+            }
+            columns.push(values);
+        }
+        let (mut b, mut d) = (Vec::new(), Vec::new());
+        if let Some(j) = input {
+            let mut with = |w: Waveform| -> Result<Solved> {
+                if let ElementKind::VoltageSource(v) | ElementKind::CurrentSource(v) =
+                    &mut silent.elements[j].kind
+                {
+                    *v = w;
+                }
+                Ok(less(solve(&silent, None)?))
+            };
+            let value = with(Waveform::Dc { value: 1.0 })?;
+            let slope = with(Waveform::Pwl {
+                points: vec![(0.0, 0.0), (1.0, 1.0)],
+            })?;
+            b = value.0.into_iter().zip(slope.0).collect();
+            d = value.1.into_iter().zip(slope.1).collect();
+        }
+        Ok(PieceEquations {
+            a,
+            c: columns,
+            b,
+            d,
+        })
+    }
+
+    /// Values z (as in [`PieceEquations`]) and the derivatives dx/dt of the states at the point `k` of the
+    /// waveforms `res` of this circuit, all recorded.
+    pub(super) fn point(&self, res: &SwitchingResult, k: usize) -> (Vec<f64>, Vec<f64>) {
+        let (eng, states) = Engine::new(self, res.abs_tol, false);
+        let mut sol = Sol::new(self.node_count(), self.elements.len());
+        let waves = res.node_voltages.iter().chain(&res.element_currents);
+        for (v, w) in sol.values.iter_mut().zip(waves) {
+            *v = w[k];
+        }
+        let rates = states.iter().map(|&j| eng.derivative(&sol, j)).collect();
+        (sol.values, rates)
     }
 
     /// [`Circuit::switching_transient`] with a progress observer: `observer` is called after

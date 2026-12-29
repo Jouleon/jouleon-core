@@ -136,7 +136,7 @@ impl DetailWindow {
     /// [`Self::circuit`] with models for the IGBTs of the circuit. They follow the devices of
     /// [`Self::devices`] in the result.
     ///
-    /// Errors: as [`Self::circuit`]; [`Error::Unsupported`] for an IGBT without a model.
+    /// Errors: as [`Self::circuit`]; [`Error::Unsupported`] for an IGBT without a model and for a thyristor, which has none.
     pub fn circuit_with(
         &self,
         c: &Circuit,
@@ -238,9 +238,12 @@ impl DetailWindow {
             if replaced[j] {
                 continue;
             }
-            if matches!(e.kind, ElementKind::Igbt { .. }) {
+            if matches!(
+                e.kind,
+                ElementKind::Igbt { .. } | ElementKind::Thyristor { .. }
+            ) {
                 return Err(Error::Unsupported(format!(
-                    "{}: an IGBT without a detailed device model in a detail window",
+                    "{}: an IGBT or thyristor without a detailed device model in a detail window",
                     e.name
                 )));
             }

@@ -4,6 +4,25 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.15.0] - 2026-12-29
+
+### Added
+
+- `circuit::ControlLoop::drives`: a controller sets switching frequencies, phase shifts, switch states and comparator
+  levels as well as duty cycles. `ControlLoop::comparators` call it between the samples at the located instant
+  (hysteresis, zero-current detection, peak current with slope compensation), and
+  `ControlSignal::JunctionTemperature` feeds back a junction temperature.
+- `ElementKind::Thyristor` with `Circuit::thyristor`, firing pulses relative to a line voltage (`Pwm::firing`), its
+  conduction loss, and `circuit::thyristor::turn_offs`: hold-off times compared with the turn-off time t_q.
+- `circuit::frequency_response`: small-signal response of a switched circuit around its periodic steady state, without
+  averaging, from a source, duty cycle, phase shift or frequency to any voltage or current; input and output impedance;
+  `loop_gain` measures the loop gain with any controller, and `LoopMargins` gives crossover and margins.
+
+### Fixed
+
+- Currents that are equal by the topology while switches are off (an inductance in series with blocking diodes) no longer
+  end in `StepTooSmall`: bridge rectifiers with a line inductance run.
+
 ## [3.14.0] - 2026-12-29
 
 ### Added

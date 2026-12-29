@@ -303,6 +303,15 @@ impl ControlLoop {
         self.resolve(c, None).map(|_| ())
     }
 
+    /// Limits the values of the controller to the ranges of their outputs.
+    pub(super) fn limit_outputs(&self, values: &mut [f64]) {
+        let (duties, drives) = values.split_at_mut(self.outputs.len());
+        duties.iter_mut().for_each(|d| *d = limit(*d));
+        for (v, d) in drives.iter_mut().zip(&self.drives) {
+            *v = d.kind.limit(*v);
+        }
+    }
+
     /// Element or node indices of the inputs and gates; `devices` are the devices with a junction
     /// temperature, `None` if they are not known here.
     fn resolve(&self, c: &Circuit, devices: Option<&[String]>) -> Result<Resolved> {
@@ -347,10 +356,12 @@ impl ControlLoop {
                 },
                 ControlSignal::JunctionTemperature { device } => match devices {
                     None => Input::Temperature(0),
-                    Some([]) => return bad(format!(
+                    Some([]) => {
+                        return bad(format!(
                         "{what} T_j of {device}: only a run with junction temperatures over time \
                              has it"
-                    )),
+                    ))
+                    }
                     Some(d) => match d.iter().position(|n| n == device) {
                         Some(k) => Input::Temperature(k),
                         None => return bad(format!("{what} T_j of unknown device {device}")),
@@ -1111,11 +1122,7 @@ impl LoopState {
                 "{what} {k} of the controller at t = {t} s"
             )));
         }
-        let (duties, drives) = self.computed.split_at_mut(self.spec.outputs.len());
-        duties.iter_mut().for_each(|d| *d = limit(*d));
-        for (v, d) in drives.iter_mut().zip(&self.spec.drives) {
-            *v = d.kind.limit(*v);
-        }
+        self.spec.limit_outputs(&mut self.computed);
         self.trace.times.push(t);
         for (w, v) in self.trace.inputs.iter_mut().zip(&inputs) {
             w.push(*v);
