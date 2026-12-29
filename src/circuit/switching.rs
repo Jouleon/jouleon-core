@@ -2477,10 +2477,11 @@ impl Engine<'_> {
         laws.into_iter()
             .filter(|(l, g)| {
                 let free = l.terms.iter().filter(|t| !loops[t.0]);
-                let smallest = (free.clone())
+                let inverse: f64 = (free.clone())
                     .filter_map(|t| self.largest_inductance(t.0))
-                    .fold(f64::INFINITY, f64::min);
-                free.count() > 1 && *g > 0.0 && smallest * g <= self.tau_stiff
+                    .map(f64::recip)
+                    .sum();
+                free.count() > 1 && *g > 0.0 && *g <= self.tau_stiff * inverse
             })
             .map(|(l, _)| l)
             .collect()
@@ -3154,6 +3155,23 @@ impl Circuit {
             b,
             d,
         })
+    }
+
+    /// Values z (as in [`PieceEquations`]) and the derivatives dx/dt of the states of the consistent solution
+    /// at `t` (s) with the states `x`, the switch states `on` and the `segments` of the characteristics.
+    pub(super) fn solution(
+        &self,
+        t: f64,
+        x: &[f64],
+        on: &[bool],
+        segments: &[usize],
+        abs_tol: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>)> {
+        let (mut eng, states) = Engine::new(self, abs_tol, false);
+        eng.fixed_segments = Some(segments.to_vec());
+        let sol = eng.consistent(t, x, on, None)?;
+        let rates = states.iter().map(|&j| eng.derivative(&sol, j)).collect();
+        Ok((sol.values, rates))
     }
 
     /// Values z (as in [`PieceEquations`]) and the derivatives dx/dt of the states at the point `k` of the

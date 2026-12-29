@@ -1036,6 +1036,8 @@ impl Circuit {
 
     /// Adds a thyristor `name` from `anode` to `cathode` ([`ElementKind::Thyristor`]: `v_t0` in V,
     /// `r_on`, `r_off` in Ω, turn-off time `t_q` in s, gate `gate`).
+    /// Antiparallel thyristors (AC controller) need `v_t0` or `r_on` above 0: two ideal ones that conduct at
+    /// once leave the split of their current open ([`Error::SingularMatrix`]).
     #[allow(clippy::too_many_arguments)]
     pub fn thyristor(
         &mut self,

@@ -20,8 +20,12 @@ All notable changes to `jouleon-core` are listed here. The format follows
 
 ### Fixed
 
-- Currents that are equal by the topology while switches are off (an inductance in series with blocking diodes) no longer
-  end in `StepTooSmall`: bridge rectifiers with a line inductance run.
+- Several inductors that meet in a part of the circuit behind blocking devices no longer end in `StepTooSmall`: bridge
+  rectifiers with a line inductance run. The limit is the one of a single inductor in series with a blocking device:
+  r_off·Σ 1/L of the inductors, with r_off of the blocking devices in parallel, has to be at least 1000/h_max (36 kΩ at
+  1 mH and steps of 28 µs). Below it the steps resolve the transient in r_off, which can take very many.
+- The magnetic energy that a blocking device takes when an inductor current has no other way is part of
+  `PowerBalance::p_dissipated`.
 
 ## [3.14.0] - 2026-12-29
 

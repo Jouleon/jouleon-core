@@ -11,10 +11,12 @@ use jouleon_core::circuit::frequency_response::{
     frequency_response, input_impedance, loop_gain, output_impedance, Injection, LoopGainOptions,
     LoopMargins, PwmSampling,
 };
+use jouleon_core::circuit::losses::circuit_losses;
+use jouleon_core::circuit::transformer::TransformerWinding;
 use jouleon_core::circuit::{
     periodic_steady_state, Circuit, Control, ControlLoop, ControlSample, ControlSignal, DutyOutput,
-    NodeId, PeriodicMode, PeriodicOptions, PeriodicSolution, Progress, Pwm, SwitchingOptions,
-    Waveform,
+    NodeId, PeriodicMode, PeriodicOptions, PeriodicSolution, Progress, Pwm, ReactiveCurve,
+    SwitchingOptions, Waveform,
 };
 use jouleon_core::{Error, Result};
 
@@ -52,7 +54,7 @@ fn assert_complex(got: Complex, want: Complex, rel: f64, what: &str) {
 }
 
 fn steady(c: &Circuit, period: f64) -> PeriodicSolution {
-    let mut o = PeriodicOptions::new(PeriodicMode::Shooting, period / 100.0);
+    let mut o = PeriodicOptions::new(PeriodicMode::Shooting, period / 400.0);
     (o.rel_tol, o.ss_tol) = (1e-7, 1e-10);
     periodic_steady_state(c, period, None, &o).unwrap()
 }
@@ -550,6 +552,297 @@ fn margins_of_a_third_order_loop() {
     assert_close(m.f_crossover.unwrap(), lo / TAU, 1e-3, 0.0);
     let phase = 0.5 * PI - 2.0 * (lo * tau).atan();
     assert_close(m.phase_margin_deg.unwrap(), phase.to_degrees(), 0.0, 0.05);
+}
+
+/// Mean value of an output over the steady period.
+fn mean(c: &Circuit, s: &PeriodicSolution, o: &ControlSignal) -> f64 {
+    let w = &s.waveforms;
+    let y = match o {
+        ControlSignal::Voltage { a, .. } => w.voltage(*a),
+        ControlSignal::Current { element } => w.current(c, element).unwrap().to_vec(),
+        _ => unreachable!(),
+    };
+    w.integrate(&y, None, 0.0, s.period) / s.period
+}
+
+/// Compares the response at 1 Hz with the slope of the mean value between two steady states: `build(x)` is the
+/// circuit and its period for the change x of the input `injection`. Absolute tolerance `abs`.
+#[track_caller]
+fn assert_slope(
+    build: &dyn Fn(f64) -> (Circuit, f64),
+    injection: &Injection,
+    o: &ControlSignal,
+    dx: f64,
+    rel: f64,
+    abs: f64,
+) {
+    let at = |x: f64| {
+        let (c, period) = build(x);
+        mean(&c, &steady(&c, period), o)
+    };
+    let slope = (at(dx) - at(-dx)) / (2.0 * dx);
+    let (c, period) = build(0.0);
+    let s = steady(&c, period);
+    let r = frequency_response(&c, &s, injection, std::slice::from_ref(o), &[1.0]).unwrap();
+    assert_close(r.outputs[0][0].re, slope, rel, abs);
+}
+
+fn frequency(gates: &[&str]) -> Injection {
+    Injection::Frequency {
+        gates: names(gates),
+    }
+}
+
+/// Square wave ±V₁ from a full bridge through L into a diode bridge with the voltage V_o, in continuous
+/// conduction: at the current zero one diode pair takes over from the other, the voltage at the inductor jumps
+/// from V₁ + V_o to V₁ − V_o, and that instant moves with the state. The current is made of straight
+/// lines with the mean rectified value I = (V₁² − V_o²)/(8·V₁·L·f). So the rectifier is a source with
+/// ∂I/∂V_o = −V_o/(4·V₁·L·f), ∂I/∂f = −I/f and ∂I/∂V₁ = (V₁² + V_o²)/(8·V₁²·L·f) at the output.
+#[test]
+fn rectifier_with_commutation_at_the_current_zero() {
+    let (v1, v_o, l, f_sw, cap) = (100.0, 60.0, 20e-6, 100e3, 200e-6);
+    let i = (v1 * v1 - v_o * v_o) / (8.0 * v1 * l * f_sw);
+    let r = v_o / i;
+    let mut c = Circuit::new();
+    let (p, a, b, x, o, n) = (
+        c.add_node("p"),
+        c.add_node("a"),
+        c.add_node("b"),
+        c.add_node("x"),
+        c.add_node("o"),
+        c.add_node("n"),
+    );
+    let pwm = Pwm::new(f_sw, 0.5);
+    let (r_on, r_off) = (1e-4, 1e8);
+    c.voltage_source("V1", p, G, dc(v1))
+        .switch("S1", p, a, r_on, r_off, pwm.clone())
+        .switch("S2", a, G, r_on, r_off, pwm.complement())
+        .switch("S3", p, b, r_on, r_off, pwm.complement())
+        .switch("S4", b, G, r_on, r_off, pwm)
+        .inductor("L", a, x, l, 0.0)
+        .diode("D1", x, o, r_on, r_off, 0.0)
+        .diode("D2", n, x, r_on, r_off, 0.0)
+        .diode("D3", b, o, r_on, r_off, 0.0)
+        .diode("D4", n, b, r_on, r_off, 0.0)
+        .capacitor("C", o, n, cap, v_o)
+        .resistor("R", o, n, r);
+    let s = steady(&c, 1.0 / f_sw);
+    let f = [1.0, 30.0, 100.0, 1000.0];
+    let out = ControlSignal::Voltage { a: o, b: n };
+    let z = output_impedance(&c, &s, o, n, &f).unwrap();
+    let gates = frequency(&["S1", "S2", "S3", "S4"]);
+    let by_f = frequency_response(&c, &s, &gates, std::slice::from_ref(&out), &f).unwrap();
+    let source = Injection::Source {
+        element: "V1".into(),
+    };
+    let by_v = frequency_response(&c, &s, &source, &[out], &f).unwrap();
+    let k = 8.0 * v1 * l * f_sw;
+    for (n, &f) in f.iter().enumerate() {
+        let want = (re(1.0 / r + 2.0 * v_o / k) + jw(f) * cap).recip();
+        assert_complex(z[n], want, 2e-3, &format!("Z_out at {f} Hz"));
+        let di = -i / f_sw;
+        assert_complex(
+            by_f.outputs[0][n],
+            want * di,
+            1e-2,
+            &format!("v_o/f at {f} Hz"),
+        );
+        let di = (v1 * v1 + v_o * v_o) / (k * v1);
+        assert_complex(
+            by_v.outputs[0][n],
+            want * di,
+            1e-2,
+            &format!("v_o/v_1 at {f} Hz"),
+        );
+    }
+}
+
+/// LLC converter with leakage inductances of some nH in series with the rectifier, where the current zero of one
+/// diode pair and the turn-on of the other are two instants: slopes of neighbouring steady states above
+/// and below the resonance.
+#[test]
+fn llc_frequency_to_output() {
+    for f_sw in [115e3, 85e3] {
+        let build = |df: f64| {
+            let f_sw = f_sw + df;
+            let mut c = Circuit::new();
+            let n: Vec<NodeId> = ["i", "sw", "a", "s0", "s1", "s2", "o"]
+                .iter()
+                .map(|n| c.add_node(n))
+                .collect();
+            let (i, sw, a, s0, s1, s2, o) = (n[0], n[1], n[2], n[3], n[4], n[5], n[6]);
+            let pwm = Pwm {
+                t_dead: 1.5e-7,
+                ..Pwm::new(f_sw, 0.5)
+            };
+            c.voltage_source("Vin", i, G, dc(400.0))
+                .switch("HS", i, sw, 0.02, 1e8, pwm.clone())
+                .switch("LS", sw, G, 0.02, 1e8, pwm.complement())
+                .diode("DH", sw, i, 0.02, 1e8, 0.7)
+                .diode("DL", G, sw, 0.02, 1e8, 0.7)
+                .capacitor("Coss", sw, G, 2e-10, 0.0)
+                .inductor("Lr", sw, a, 50e-6, 0.0)
+                .capacitor("Cr", a, s0, 50e-9, 0.0);
+            let windings = [
+                TransformerWinding::new(s0, G, 16.0, 0.01, 1e-9),
+                TransformerWinding::new(s1, s2, 2.0, 0.001, 1e-10),
+            ];
+            c.transformer("T", 300e-6, &windings, None);
+            c.diode("D1", s1, o, 2e-3, 1e7, 0.5)
+                .diode("D2", G, s1, 2e-3, 1e7, 0.5)
+                .diode("D3", s2, o, 2e-3, 1e7, 0.5)
+                .diode("D4", G, s2, 2e-3, 1e7, 0.5)
+                .capacitor("C", o, G, 5e-6, 20.0)
+                .resistor("R", o, G, 2.4);
+            (c, 1.0 / f_sw)
+        };
+        let out = volt(NodeId(7));
+        assert_slope(&build, &frequency(&["HS", "LS"]), &out, 20.0, 1e-3, 0.0);
+    }
+}
+
+/// IGBT phase leg with threshold voltages at a load where the inductor current changes its sign: at the current zero
+/// the current goes over from the diode of one switch to the IGBT beside it, and the voltage jumps by
+/// twice the threshold.
+#[test]
+fn igbt_leg_with_current_reversal() {
+    let leg = |v_in: f64, d: f64, i: f64| {
+        let mut c = Circuit::new();
+        let (n, sw, o) = (c.add_node("in"), c.add_node("sw"), c.add_node("out"));
+        let pwm = Pwm {
+            phase: 0.23,
+            t_dead: 3e-7,
+            ..Pwm::new(100e3, d)
+        };
+        c.voltage_source("Vin", n, G, dc(v_in))
+            .current_source("I", G, o, dc(i));
+        c.igbt("HS", n, sw, 1.0, 1e-2, 1e8, pwm.clone(), 1.0, 1e-2);
+        c.igbt("LS", sw, G, 1.0, 1e-2, 1e8, pwm.complement(), 1.0, 1e-2);
+        c.inductor("L", sw, o, 22e-6, 0.0)
+            .capacitor("C", o, G, 22e-6, 0.0)
+            .resistor("R", o, G, 60.0);
+        (c, 1e-5)
+    };
+    let out = volt(NodeId(3));
+    let source = |name: &str| Injection::Source {
+        element: name.into(),
+    };
+    assert_slope(&|x| leg(48.0, 0.3, x), &source("I"), &out, 1e-3, 1e-4, 0.0);
+    assert_slope(
+        &|x| leg(48.0 + x, 0.3, 0.0),
+        &source("Vin"),
+        &out,
+        0.05,
+        1e-4,
+        0.0,
+    );
+    let duty = duty(&["HS", "LS"], PwmSampling::Natural);
+    assert_slope(&|x| leg(48.0, 0.3 + x, 0.0), &duty, &out, 2e-4, 1e-4, 0.0);
+}
+
+/// A saturable inductor in series with a linear one: at the corner of its characteristic both currents, which
+/// are equal, change their slope. The averaged model does not depend on the inductance: V_o/D = V_in·R/(R +
+/// r) at 0 Hz with equal switches.
+#[test]
+fn saturable_inductor_in_series_with_a_linear_one() {
+    let (r_on, r) = (0.01, 2.4);
+    let mut c = Circuit::new();
+    let (n, sw, m, o) = (
+        c.add_node("in"),
+        c.add_node("sw"),
+        c.add_node("m"),
+        c.add_node("out"),
+    );
+    let pwm = Pwm::new(100e3, 0.3);
+    let flux = ReactiveCurve::symmetric(&[6.0, 20.0], &[120e-6, 190e-6]).unwrap();
+    c.voltage_source("Vin", n, G, dc(V_IN))
+        .switch("HS", n, sw, r_on, 1e8, pwm.clone())
+        .switch("LS", sw, G, r_on, 1e8, pwm.complement())
+        .saturable_inductor("Lsat", sw, m, flux, 0.0)
+        .inductor("L", m, o, 8e-6, 0.0)
+        .capacitor("C", o, G, 22e-6, 0.0)
+        .resistor("R", o, G, r);
+    let mut opts = PeriodicOptions::new(PeriodicMode::BruteForce, 2.5e-8);
+    opts.rel_tol = 1e-7;
+    let s = periodic_steady_state(&c, 1e-5, None, &opts).unwrap();
+    // The current passes the corner.
+    let i = s.waveforms.current(&c, "L").unwrap();
+    assert!(i.iter().any(|i| *i > 6.5) && i.iter().any(|i| *i < 5.5));
+    let inj = duty(&["HS", "LS"], PwmSampling::Natural);
+    let x = frequency_response(&c, &s, &inj, &[volt(o)], &[1.0]).unwrap();
+    assert_close(x.outputs[0][0].re, V_IN * r / (r + r_on), 1e-4, 0.0);
+}
+
+/// Dead time in the IGBT leg at a load current that stays positive: the diode of the low side conducts during
+/// the dead time, so that V_sw = V_in·(D − t_dead·f_sw) without thresholds, and dV_o/df = −V_in·t_dead·R/(R +
+/// r). A frequency signal has to count the dead time from the edge of the modulator.
+#[test]
+fn frequency_with_dead_time() {
+    let (r_on, r, t_dead) = (0.01, 2.0, 3e-7);
+    let mut c = Circuit::new();
+    let (n, sw, o) = (c.add_node("in"), c.add_node("sw"), c.add_node("out"));
+    let pwm = Pwm {
+        t_dead,
+        phase: 0.4,
+        ..Pwm::new(100e3, 0.3)
+    };
+    c.voltage_source("Vin", n, G, dc(V_IN));
+    c.igbt("HS", n, sw, 0.0, r_on, 1e8, pwm.clone(), 0.0, r_on);
+    c.igbt("LS", sw, G, 0.0, r_on, 1e8, pwm.complement(), 0.0, r_on);
+    c.inductor("L", sw, o, 22e-6, 0.0)
+        .capacitor("C", o, G, 22e-6, 0.0)
+        .resistor("R", o, G, r);
+    let s = steady(&c, 1e-5);
+    let x = frequency_response(&c, &s, &frequency(&["HS", "LS"]), &[volt(o)], &[1.0]).unwrap();
+    let want = -V_IN * t_dead * r / (r + r_on);
+    assert_complex(x.outputs[0][0], re(want), 1e-3, "v_o/f");
+}
+
+/// A switch opens the node between two inductors with different currents: they take a common current at once
+/// (constant flux), and ½·(L₁·L₂/(L₁ + L₂))·Δi² per period goes into the blocking switch. The power balance
+/// contains it.
+#[test]
+fn energy_of_a_forced_current_step_is_dissipated() {
+    let (l1, l2, t) = (30e-6, 60e-6, 2e-5);
+    let mut c = Circuit::new();
+    let (i, n, x) = (c.add_node("i"), c.add_node("n"), c.add_node("x"));
+    c.voltage_source("V", i, G, dc(20.0))
+        .inductor("L1", i, n, l1, 0.0)
+        .inductor("L2", n, x, l2, 0.0)
+        .resistor("R", x, G, 4.0)
+        .switch("Q", n, G, 0.01, 1e8, Pwm::new(1.0 / t, 0.4));
+    let s = steady(&c, t);
+    let w = &s.waveforms;
+    let p = circuit_losses(&c, w, (0.0, t), &[], &[]).unwrap().power;
+    let off = w.events.iter().find(|e| !e.on).unwrap().t;
+    let k = w.times.partition_point(|&t| t < off);
+    let step = w.current(&c, "L1").unwrap()[k] - w.current(&c, "L2").unwrap()[k];
+    let lost = 0.5 * l1 * l2 / (l1 + l2) * step * step / t;
+    let rms2 = |e: &str| {
+        let i = w.current(&c, e).unwrap();
+        w.integrate(i, Some(i), 0.0, t) / t
+    };
+    let heat = 4.0 * rms2("R") + 0.01 * rms2("Q");
+    assert!(lost > 20.0, "{lost}");
+    assert_close(p.p_dissipated, heat + lost, 1e-4, 0.0);
+    assert_close(p.residual, 0.0, 0.0, 1e-3);
+}
+
+/// Twice a band-pass, L = 2·(s·ω₀/2)/(s² + s·ω₀/2 + ω₀²), has a positive real part at every frequency and never comes
+/// near −1: both crossovers are 120° away from it (|L| = 1 where L = 2·cos φ·e^(jφ), φ = ±60°).
+#[test]
+fn margin_of_a_band_pass_is_positive() {
+    let w0 = TAU * 1e3;
+    let f = log_frequencies(100.0, 1e4, 1001).unwrap();
+    let l: Vec<Complex> = (f.iter())
+        .map(|&f| {
+            let s = jw(f);
+            s * w0 / (s * s + s * (0.5 * w0) + re(w0 * w0))
+        })
+        .collect();
+    let m = LoopMargins::of(&f, &l).unwrap();
+    assert_close(m.phase_margin_deg.unwrap(), 120.0, 0.0, 0.1);
+    assert_eq!(m.gain_margin, None);
 }
 
 #[test]

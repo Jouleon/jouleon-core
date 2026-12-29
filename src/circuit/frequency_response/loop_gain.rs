@@ -78,7 +78,9 @@ pub struct LoopGain {
 pub struct LoopMargins {
     /// Highest frequency in Hz at which the magnitude is 1; `None` without one in the range.
     pub f_crossover: Option<f64>,
-    /// Smallest distance of the phase from −180° in ° over all crossovers, negative beyond it.
+    /// Smallest distance of the phase from −180° in ° over all crossovers. Where the magnitude falls through
+    /// 1 it is negative beyond −180°; where it rises (the lower end of a band-pass) only the distance
+    /// counts, because the side does not tell whether the loop is stable.
     pub phase_margin_deg: Option<f64>,
     /// Smallest factor > 1 on the loop gain (dimensionless) with which it reaches −1; `None` without a
     /// crossing of the negative real axis between −1 and 0.
@@ -122,6 +124,7 @@ impl LoopMargins {
                 let p = p0 + s * (p1 - p0);
                 // Back to −180° … 180°.
                 let p = (p - TAU * (p / TAU).round()).to_degrees();
+                let p = if g1 > g0 { p.abs() } else { p };
                 m.f_crossover = Some(at(s));
                 m.phase_margin_deg = Some(m.phase_margin_deg.map_or(p, |q: f64| q.min(p)));
             }

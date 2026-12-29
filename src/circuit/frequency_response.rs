@@ -14,9 +14,9 @@
 //! w₊ = e^(A·Δt)·e^(−jω·Δt)·(w − x̂) + x̂
 //! ```
 //!
-//! exactly. A duty cycle, a phase shift or a frequency moves switching instants. An instant that comes
-//! later by δt extends the time of the old switch states, with the derivatives dx/dt before (f₋) and
-//! after (f₊) the instant in the steady state:
+//! exactly. The instants at which the circuit changes move, too. One that comes later by δt extends the
+//! time of the old circuit, with the derivatives dx/dt before (f₋) and after (f₊) the instant in the
+//! steady state:
 //!
 //! ```text
 //! w₊ = w + (f₋ − f₊)·δt·e^(−jωt)
@@ -30,8 +30,29 @@
 //! IEEE PESC 1976, for the averaged model that it agrees with far below f_sw; D. Maksimović, R. Zane,
 //! IEEE Trans. Power Electron. 22(6), 2007, for the deviation at a moved instant.
 //!
-//! The instants at which a diode or thyristor turns off move with the state, but both switch states have the same
-//! dx/dt there, so they need no correction.
+//! A duty cycle, a phase shift or a frequency gives δt of a gate edge. All other instants move with the
+//! state: a diode, IGBT or thyristor changes where its current or forward voltage g reaches its limit, and
+//! a non-linear inductor or capacitor where it reaches a corner of its characteristic, so that
+//!
+//! ```text
+//! δt = −(∂g/∂x·w + ĝ_u)/ġ
+//! ```
+//!
+//! with the direct effect ĝ_u of the signal and the slope ġ in the steady state (saltation matrix; R. I. Leine,
+//! H. Nijmeijer, "Dynamics and Bifurcations of Non-Smooth Mechanical Systems", Springer 2004, ch. 7). A change
+//! often forces others: the current zero of one diode pair of a rectifier turns on the other pair.
+//! What follows within a millionth of a period is one change with one δt.
+//!
+//! The phase of a frequency signal is its integral, so that all edges move by −T·f̂/(jω) together. With
+//! constant sources this is a common shift of the time, which the circuit does not see. The calculation runs in
+//! the shifted time, x(t) = X(t − δt(t)) + v(t) with the steady state X, where only
+//!
+//! ```text
+//! dv/dt = A·v + Ẋ·dδt/dt = A·v − T·f̂·Ẋ·e^(jωt)
+//! ```
+//!
+//! is left: otherwise the rounding of the steady state, divided by ω, would cover the result at low
+//! frequencies.
 //!
 //! # Limits
 //!
@@ -39,16 +60,15 @@
 //!   continuous and discontinuous current the linear range is small.
 //! - The response at f says nothing about the components at n/T ± f that a sine also causes. At a multiple
 //!   of 1/(2·T) these fall together with f, and the measured value would depend on the phase of the sine.
-//! - The phase of a frequency signal is its integral. Towards 0 Hz the rounding of the steady state, which
-//!   a common time shift of all edges should not see, is divided by ω, too: with a tolerance of 1e-9
-//!   the imaginary part is unreliable below some 10 Hz.
+//! - Two devices that reach their limits at the same instant for different reasons, as in two equal
+//!   converters in parallel, have no common δt: that is an error.
 //! - A gate edge that another gate signal shares, which the signal does not move, has no
 //!   linearisation: the result would depend on the direction of the shift. That is an error.
 
 use serde::{Deserialize, Serialize};
 
 use super::ac::{Complex, MAX_AC_POINTS};
-use super::monodromy::{segments, Matrix, Piece};
+use super::monodromy::{segments, Matrix, Piece, Segment};
 use super::switching::PieceEquations;
 use super::{Circuit, ControlSignal, ElementKind, NodeId, PeriodicSolution, Pwm, Waveform};
 use crate::{Error, Result};
@@ -63,6 +83,17 @@ pub const MAX_RESPONSE_SEGMENTS: usize = 20_000;
 /// Largest distance of a switching event from a gate edge that belongs to it, in periods of the gate
 /// signal.
 const EDGE_TOL: f64 = 1e-6;
+
+/// Longest time from a change of the circuit to others that it forces, as a fraction of the period of the
+/// steady state (dimensionless): transients of leakage inductances and off-state resistances.
+const CHAIN: f64 = 1e-6;
+
+/// Largest distance in time at which a device counts as at its limit, as a fraction of the period.
+const AT_LIMIT: f64 = 1e-3;
+
+/// Largest relative difference of the shifts of two devices that change at the same instant for the
+/// same reason (dimensionless).
+const SAME_SHIFT: f64 = 1e-2;
 
 /// When a pulse-width modulator reads its small signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -204,29 +235,75 @@ impl Output {
     }
 }
 
-/// A switching instant that the signal moves.
-struct Moved {
-    /// f₋ − f₊ per state.
-    x: Vec<f64>,
-    /// y₋ − y₊ per output.
-    y: Vec<f64>,
-    /// Period of the gate signal (s): δt per unit of a duty cycle or phase shift.
-    period: f64,
-    /// Time from the instant at which the modulator reads the signal to the edge (s).
-    lag: f64,
+/// What moves an instant.
+enum Cause {
+    /// Nothing: a gate edge that the signal does not move.
+    Fixed,
+    /// The signal at a gate: δt per unit of a duty cycle or phase shift is the `period` (s) of the gate
+    /// signal; the modulator reads the signal `lag` (s) before the edge.
+    Signal { period: f64, lag: f64 },
+    /// The state: δt = `x`·w + `u`.0 + `u`.1·jω (s).
+    State { x: Vec<f64>, u: (f64, f64) },
 }
 
-/// A part of the period with constant switch states.
+/// Start of a change of the circuit.
+struct Start {
+    cause: Cause,
+    /// f₋ per state.
+    f: Vec<f64>,
+}
+
+/// End of a change of the circuit.
+struct End {
+    /// f₊ per state.
+    f: Vec<f64>,
+    /// y₋ − y₊ per output over the whole change.
+    y: Vec<f64>,
+}
+
+/// A part of the period in which the circuit is linear.
 struct Part {
     /// Index in [`Response::pieces`].
     piece: usize,
     dt: f64,
     /// e^(A·dt).
     phi: Matrix,
-    /// (state, factor) of a corner of a non-linear characteristic at the end.
-    ratio: Option<(usize, f64)>,
-    /// Moved instants at the start.
-    moved: Vec<Moved>,
+    /// Change that starts before this part.
+    start: Option<Start>,
+    /// Change that ends before this part, with that start or an earlier one.
+    end: Option<End>,
+    /// Steady state in this part, for a calculation in shifted time.
+    steady: Option<Rates>,
+}
+
+/// Derivative Ẋ of the steady state in a part.
+struct Rates {
+    /// At the end.
+    end: Vec<f64>,
+    /// ∫Ẋ·dt over the part.
+    rise: Vec<f64>,
+}
+
+impl Rates {
+    /// From the derivative at the start with Ẋ(t) = e^(A·t)·Ẋ(0), for constant sources.
+    fn new(p: &PieceEquations, phi: &Matrix, start: &[f64], dt: f64) -> Result<Self> {
+        let n = start.len();
+        let end = (phi.a.chunks_exact(n.max(1)))
+            .map(|row| row.iter().zip(start).map(|(a, b)| a * b).sum())
+            .collect();
+        // d/dt (rise, 1) = (A·rise + Ẋ(0), 0).
+        let mut m = Matrix {
+            n: n + 1,
+            a: vec![0.0; (n + 1) * (n + 1)],
+        };
+        for r in 0..n {
+            m.a[r * (n + 1)..][..n].copy_from_slice(&p.a[r * n..][..n]);
+            m.a[r * (n + 1) + n] = start[r];
+        }
+        let m = m.exp(dt)?;
+        let rise = (0..n).map(|r| m.a[r * (n + 1) + n]).collect();
+        Ok(Self { end, rise })
+    }
 }
 
 /// The linearised period of a circuit.
@@ -235,9 +312,13 @@ struct Response {
     period: f64,
     pieces: Vec<PieceEquations>,
     parts: Vec<Part>,
+    /// Derivative of the state after the period over the one at its start.
+    around: Matrix,
     outputs: Vec<Output>,
     /// The signal is a frequency: the edges move with its integral.
     integrated: bool,
+    /// Period (s) of the common shift −T·f̂/(jω) of the time in which the calculation runs, 0 without one.
+    common: f64,
 }
 
 impl Response {
@@ -310,19 +391,16 @@ impl Response {
         let mut pieces: Vec<PieceEquations> = Vec::new();
         let mut keys: Vec<Piece> = Vec::new();
         let mut parts = Vec::new();
-        let mut moves = match injection.gates() {
-            Some(_) => moved_instants(c, steady, injection, &combinations)?,
-            None => Vec::new(),
-        };
         let states = w.state_elements.len();
-        for s in segments(c, w, MAX_RESPONSE_SEGMENTS)? {
+        let segments = segments(c, w, MAX_RESPONSE_SEGMENTS)?;
+        for s in &segments {
             let piece = match keys.iter().position(|k| *k == s.piece) {
                 Some(k) => k,
                 None => {
                     let mut on = s.piece.0.clone();
                     on.resize(circuit.elements.len(), false);
                     pieces.push(circuit.piece_equations(&on, &s.piece.1, w.abs_tol, input)?);
-                    keys.push(s.piece);
+                    keys.push(s.piece.clone());
                     keys.len() - 1
                 }
             };
@@ -330,33 +408,37 @@ impl Response {
                 n: states,
                 a: pieces[piece].a.clone(),
             };
-            // The instants up to the start of this part.
-            let now = moves.partition_point(|m| m.0 <= s.t);
             parts.push(Part {
                 piece,
                 dt: s.dt,
                 phi: if states > 0 { a.exp(s.dt)? } else { a },
-                ratio: s.crossing.map(|x| (x.state, x.ratio)),
-                moved: moves.drain(..now).map(|m| m.1).collect(),
+                start: None,
+                end: None,
+                steady: None,
             });
         }
-        // An instant at the very end of the record.
-        if let (false, Some(piece)) = (moves.is_empty(), parts.last().map(|p| p.piece)) {
-            parts.push(Part {
-                piece,
-                dt: 0.0,
-                phi: Matrix::identity(states),
-                ratio: None,
-                moved: moves.into_iter().map(|m| m.1).collect(),
-            });
+        let changes = Changes::new(c, steady, injection, &combinations)?;
+        let rates = changes.find(&segments, &pieces, &mut parts)?;
+        let integrated = matches!(injection, Injection::Frequency { .. });
+        let mut common = 0.0;
+        if integrated && !changes.varying {
+            let gate = changes.gates.first().and_then(|&j| c.elements[j].gate());
+            common = gate.map_or(0.0, Pwm::period);
+            for (part, rates) in parts.iter_mut().zip(rates) {
+                let p = &pieces[part.piece];
+                part.steady = Some(Rates::new(p, &part.phi, &rates, part.dt)?);
+            }
         }
+        let around = around(&parts, states);
         Ok(Self {
             n: states,
             period: steady.period,
             pieces,
             parts,
+            around,
             outputs: combinations,
-            integrated: matches!(injection, Injection::Frequency { .. }),
+            integrated,
+            common,
         })
     }
 
@@ -377,21 +459,35 @@ impl Response {
             }
             rest.push(x);
         }
-        // Shift of a moved instant, times e^(−jωt).
-        let shift = |m: &Moved| {
-            let lag = cis(-jw.im * m.lag) * m.period;
-            if self.integrated {
-                -(lag / jw)
-            } else {
-                lag
+        // (1 − e^(−jωt))/(jω)
+        let decay = |t: f64| {
+            let half = 0.5 * jw.im * t;
+            cis(-half) * (half.sin() * 2.0 / jw.im)
+        };
+        // Shift δt of a change, times e^(−jωt), less the common one.
+        let shift = |s: &Start, w: &[Complex]| match &s.cause {
+            Cause::Fixed => real(self.common) / jw,
+            Cause::Signal { period, lag } if self.integrated => {
+                // −(T·e^(−jω·lag) − T_common)/(jω)
+                decay(*lag) * *period - real(period - self.common) / jw
+            }
+            Cause::Signal { period, lag } => cis(-jw.im * lag) * *period,
+            Cause::State { x, u } => {
+                let own = real(u.0) + jw * u.1;
+                x.iter().zip(w).fold(own, |s, (x, w)| s + *w * *x)
             }
         };
-        // w after the shifted instants at the start of the part.
-        let enter = |part: &Part, w: &mut [Complex]| {
-            for m in &part.moved {
-                let dt = shift(m);
-                for (w, x) in w.iter_mut().zip(&m.x) {
-                    *w = *w + dt * *x;
+        // w after the changes before the part, with the shift of the change that has not ended.
+        let enter = |part: &Part, w: &mut [Complex], dt: &mut Complex| {
+            if let Some(s) = &part.start {
+                *dt = shift(s, w);
+                for (w, f) in w.iter_mut().zip(&s.f) {
+                    *w = *w + *dt * *f;
+                }
+            }
+            if let Some(e) = &part.end {
+                for (w, f) in w.iter_mut().zip(&e.f) {
+                    *w = *w - *dt * *f;
                 }
             }
         };
@@ -411,25 +507,26 @@ impl Response {
                 })
                 .collect();
             let mut end: Vec<Complex> = free.iter().zip(x).map(|(e, x)| *e + *x).collect();
-            if let Some((k, r)) = part.ratio {
-                end[k] = end[k] * r;
+            if let Some(s) = &part.steady {
+                // −T·∫e^((A − jω)(Δt − t))·e^(A·t)·Ẋ(0)·dt
+                let by = decay(part.dt) * -self.common;
+                end.iter_mut()
+                    .zip(&s.end)
+                    .for_each(|(e, x)| *e = *e + by * *x);
             }
             (end, free)
         };
 
-        // w(T) for w(0) = 0, and the matrix of w(T) − w(T; 0) over w(0).
+        // w(T) for w(0) = 0; self.around is the matrix of w(T) − w(T; 0) over w(0), without e^(−jωT).
         let mut g = vec![Complex::ZERO; n];
-        let mut m = Matrix::identity(n);
+        let mut dt = Complex::ZERO;
         for part in &self.parts {
-            enter(part, &mut g);
+            enter(part, &mut g, &mut dt);
             g = through(part, &g).0;
-            m = part.phi.times(&m);
-            if let Some((k, r)) = part.ratio {
-                m.a[k * n..(k + 1) * n].iter_mut().for_each(|v| *v *= r);
-            }
+            dt = dt * turn(part);
         }
         let around = cis(-jw.im * self.period);
-        let mut a: Vec<Complex> = m.a.iter().map(|v| -(around * *v)).collect();
+        let mut a: Vec<Complex> = self.around.a.iter().map(|v| -(around * *v)).collect();
         for k in 0..n {
             a[k * n + k] = a[k * n + k] + Complex::ONE;
         }
@@ -442,10 +539,9 @@ impl Response {
         let mut sums = vec![vec![Complex::ZERO; n]; self.pieces.len()];
         let mut time = vec![0.0; self.pieces.len()];
         for part in &self.parts {
-            enter(part, &mut w);
-            for m in &part.moved {
-                let dt = shift(m);
-                for (y, jump) in y.iter_mut().zip(&m.y) {
+            enter(part, &mut w, &mut dt);
+            if let Some(e) = &part.end {
+                for (y, jump) in y.iter_mut().zip(&e.y) {
                     *y = *y + dt * *jump;
                 }
             }
@@ -454,10 +550,19 @@ impl Response {
             for (((s, e), w), x) in sums[part.piece].iter_mut().zip(&free).zip(&w).zip(x) {
                 *s = *s + (*w - *x) - *e;
             }
+            if let Some(r) = &part.steady {
+                // The integral over dv/dt = (A − jω)·v − T·Ẋ from v = 0.
+                let decay = decay(part.dt);
+                for (k, s) in sums[part.piece].iter_mut().enumerate() {
+                    *s = *s + (decay * r.end[k] - real(r.rise[k])) * self.common;
+                }
+            }
             time[part.piece] += part.dt;
             w = end;
+            dt = dt * turn(part);
         }
-        for (((p, mut s), t), x) in self.pieces.iter().zip(sums).zip(time).zip(&rest) {
+        let pieces = self.pieces.iter().zip(sums).zip(time).zip(&rest);
+        for (((p, mut s), t), x) in pieces {
             if n > 0 {
                 let mut m = self.resolvent(p, jw);
                 solve_complex(&mut m, &mut s, n, 1)?;
@@ -496,33 +601,103 @@ impl Response {
     }
 }
 
-/// The switching instants (s) that a signal at the gates of `injection` moves, in time order.
-fn moved_instants(
-    c: &Circuit,
-    steady: &PeriodicSolution,
-    injection: &Injection,
-    outputs: &[Output],
-) -> Result<Vec<(f64, Moved)>> {
-    let bad = |m: String| Err(Error::InvalidParameter(format!("frequency response: {m}")));
-    let Some((names, sampling)) = injection.gates() else {
-        return Ok(Vec::new());
-    };
-    let mut gates: Vec<(usize, &Pwm)> = Vec::new();
-    for name in names {
-        let j = c.elements.iter().position(|e| e.name == *name);
-        match j.and_then(|j| Some((j, c.elements[j].gate()?))) {
-            Some(g) => gates.push(g),
-            None => return bad(format!("{name} is no element with a gate signal")),
+/// The matrix of the state after all `parts` over the one before them.
+fn around(parts: &[Part], n: usize) -> Matrix {
+    let mut m = Matrix::identity(n);
+    // Row of δt over the state at the start of the period.
+    let mut dt = vec![0.0; n];
+    let add = |m: &mut Matrix, f: &[f64], dt: &[f64], sign: f64| {
+        for (row, f) in m.a.chunks_exact_mut(n.max(1)).zip(f) {
+            row.iter_mut().zip(dt).for_each(|(m, d)| *m += sign * f * d);
         }
+    };
+    for part in parts {
+        if let Some(s) = &part.start {
+            dt.fill(0.0);
+            if let Cause::State { x, .. } = &s.cause {
+                for (row, x) in m.a.chunks_exact(n.max(1)).zip(x) {
+                    dt.iter_mut().zip(row).for_each(|(d, m)| *d += x * m);
+                }
+            }
+            add(&mut m, &s.f, &dt, 1.0);
+        }
+        if let Some(e) = &part.end {
+            add(&mut m, &e.f, &dt, -1.0);
+        }
+        m = part.phi.times(&m);
     }
-    if gates.is_empty() {
-        return bad("no gate for the signal".into());
+    m
+}
+
+/// Values z (as in [`PieceEquations`]) and dx/dt at one side of an instant.
+type Side = (Vec<f64>, Vec<f64>);
+
+/// The gate edge at which an element changes.
+struct Edge {
+    /// The signal moves it.
+    moves: bool,
+    /// Period of the gate signal and time from reading the signal to the edge (s).
+    period: f64,
+    lag: f64,
+}
+
+/// Finds the changes of the circuit and what moves them.
+struct Changes<'a> {
+    c: &'a Circuit,
+    steady: &'a PeriodicSolution,
+    outputs: &'a [Output],
+    /// Elements whose gate signals the signal moves, and when the modulator reads it.
+    gates: Vec<usize>,
+    sampling: PwmSampling,
+    only_duty: bool,
+    /// Some source is not constant.
+    varying: bool,
+}
+
+impl<'a> Changes<'a> {
+    fn new(
+        c: &'a Circuit,
+        steady: &'a PeriodicSolution,
+        injection: &Injection,
+        outputs: &'a [Output],
+    ) -> Result<Self> {
+        let bad = |m: String| Err(Error::InvalidParameter(format!("frequency response: {m}")));
+        let mut gates = Vec::new();
+        let mut sampling = PwmSampling::Natural;
+        if let Some((names, s)) = injection.gates() {
+            sampling = s;
+            for name in names {
+                let j = c.elements.iter().position(|e| e.name == *name);
+                match j.filter(|&j| c.elements[j].gate().is_some()) {
+                    Some(j) => gates.push(j),
+                    None => return bad(format!("{name} is no element with a gate signal")),
+                }
+            }
+            if gates.is_empty() {
+                return bad("no gate for the signal".into());
+            }
+        }
+        let varying = c.elements.iter().any(|e| match &e.kind {
+            ElementKind::VoltageSource(w) | ElementKind::CurrentSource(w) => {
+                !matches!(w, Waveform::Dc { .. })
+            }
+            _ => false,
+        });
+        Ok(Self {
+            c,
+            steady,
+            outputs,
+            gates,
+            sampling,
+            only_duty: matches!(injection, Injection::Duty { .. }),
+            varying,
+        })
     }
-    let only_duty = matches!(injection, Injection::Duty { .. });
-    // Whether the signal moves the event of the element `j` at `t`, with the time (s) since the start of
-    // the period of its gate signal; `None` for an event that is not at an edge of the gate signal.
-    let edge = |j: usize, on: bool, t: f64| -> Option<(bool, f64, f64)> {
-        let pwm = c.elements[j].gate()?;
+
+    /// The edge of the gate signal of the element `j` at `t` (s) that turns it `on` or off; `None` if there
+    /// is none.
+    fn edge(&self, j: usize, on: bool, t: f64) -> Option<Edge> {
+        let pwm: &Pwm = self.c.elements[j].gate()?;
         let period = pwm.period();
         let t_0 = pwm.phase * period;
         let k = ((t - t_0) / period + EDGE_TOL).floor();
@@ -533,62 +708,256 @@ fn moved_instants(
         if (rel - at).abs() > EDGE_TOL * period {
             return None;
         }
-        let listed = gates.iter().any(|g| g.0 == j);
         // The duty cycle sets the end of the high time.
-        let moves = !only_duty || on == pwm.complementary;
-        Some((listed && moves, rel.max(0.0), period))
-    };
-    let w = &steady.waveforms;
-    let mut out: Vec<(f64, Moved)> = Vec::new();
-    let mut k = 0;
-    while k < w.events.len() {
-        let t = w.events[k].t;
-        let same = w.events[k..].iter().take_while(|e| e.t == t).count();
-        let mut moved: Option<(f64, f64)> = None;
-        let mut fixed = None;
-        for e in &w.events[k..k + same] {
-            match edge(e.element, e.on, t) {
-                Some((true, rel, period)) => moved = Some((rel, period)),
-                Some((false, ..)) => fixed = Some(e.element),
-                None => {}
+        let moves = !self.only_duty || on == pwm.complementary;
+        Some(Edge {
+            moves: self.gates.contains(&j) && moves,
+            period,
+            lag: match self.sampling {
+                // The dead time runs from the instant at which the modulator switches.
+                PwmSampling::Natural if on => pwm.t_dead,
+                PwmSampling::Natural => 0.0,
+                PwmSampling::PeriodStart => rel.max(0.0),
+            },
+        })
+    }
+
+    /// The solutions before and after the boundary between the parts `a` and `b`, which is at `t` (s).
+    fn sides(&self, a: &Segment, b: &Segment, t: f64) -> Result<(Side, Side)> {
+        let w = &self.steady.waveforms;
+        if a.crossing.is_some() {
+            // Between two points of the waveforms.
+            let x = self.states(&|wave| w.value_at(wave, t));
+            let side = |s: &Segment| self.c.solution(t, &x, &s.piece.0, &s.piece.1, w.abs_tol);
+            return Ok((side(a)?, side(b)?));
+        }
+        // The first and the last point at this time: before and after everything that switches. The
+        // period starts after its end.
+        let (first, last) = if t == w.times[0] {
+            let end = w.times[w.times.len() - 1];
+            (
+                w.times.partition_point(|&x| x < end),
+                w.times.partition_point(|&x| x <= t) - 1,
+            )
+        } else {
+            (
+                w.times.partition_point(|&x| x < t),
+                w.times.partition_point(|&x| x <= t) - 1,
+            )
+        };
+        Ok((self.c.point(w, first), self.c.point(w, last)))
+    }
+
+    /// The states, with `read` for the value of a waveform.
+    fn states(&self, read: &dyn Fn(&[f64]) -> f64) -> Vec<f64> {
+        let w = &self.steady.waveforms;
+        let of = |&j: &usize| {
+            if self.c.elements[j].kind.is_capacitor() {
+                read(&w.element_voltage(self.c, j))
+            } else {
+                read(&w.element_currents[j])
+            }
+        };
+        w.state_elements.iter().map(of).collect()
+    }
+
+    /// Writes the changes at the boundaries of the `segments` into their `parts`. Returns the derivative
+    /// dx/dt of the steady state at the start of each part.
+    fn find(
+        &self,
+        segments: &[Segment],
+        pieces: &[PieceEquations],
+        parts: &mut [Part],
+    ) -> Result<Vec<Vec<f64>>> {
+        let n = segments.len();
+        let mut rates = Vec::with_capacity(n);
+        let near = CHAIN * self.steady.period;
+        // Time of the last boundary and z₋ of the change that it belongs to.
+        let mut open: Option<(f64, Vec<f64>)> = None;
+        let mut last_end: Option<usize> = None;
+        for i in 0..n {
+            let (a, b) = (&segments[(i + n - 1) % n], &segments[i]);
+            let t = b.t;
+            if a.piece == b.piece {
+                // Only at the start of the period.
+                rates.push(self.sides(a, b, t)?.1 .1);
+                continue;
+            }
+            let flips: Vec<(usize, bool)> = (a.piece.0.iter().zip(&b.piece.0).enumerate())
+                .filter(|(_, (a, b))| a != b)
+                .map(|(j, (_, &on))| (j, on))
+                .collect();
+            let edges: Vec<(usize, Edge)> = flips
+                .iter()
+                .filter_map(|&(j, on)| Some((j, self.edge(j, on, t)?)))
+                .collect();
+            let (before, after) = self.sides(a, b, t)?;
+            let chain = open.take().filter(|o| edges.is_empty() && t - o.0 <= near);
+            let z = match chain {
+                Some((_, z)) => {
+                    // Part of the change before.
+                    if let Some(k) = last_end {
+                        parts[k].end = None;
+                    }
+                    z
+                }
+                None => {
+                    let cause = match self.gate_cause(&edges, t)? {
+                        Some(cause) => cause,
+                        None => {
+                            let q = &pieces[parts[(i + n - 1) % n].piece];
+                            self.state_cause(a, q, &flips, &before, t)?
+                        }
+                    };
+                    parts[i].start = Some(Start { cause, f: before.1 });
+                    before.0
+                }
+            };
+            rates.push(after.1.clone());
+            parts[i].end = Some(End {
+                f: after.1,
+                y: (self.outputs.iter())
+                    .map(|o| o.of(&z) - o.of(&after.0))
+                    .collect(),
+            });
+            last_end = Some(i);
+            open = Some((t, z));
+        }
+        Ok(rates)
+    }
+
+    /// What moves a change with the gate `edges` at `t` (s); `None` without one.
+    fn gate_cause(&self, edges: &[(usize, Edge)], t: f64) -> Result<Option<Cause>> {
+        let Some(moved) = edges.iter().find(|e| e.1.moves) else {
+            return Ok((!edges.is_empty()).then_some(Cause::Fixed));
+        };
+        if let Some(fixed) = edges.iter().find(|e| !e.1.moves) {
+            return Err(Error::InvalidParameter(format!(
+                "frequency response: {} switches at the same instant ({t} s) as a gate signal that moves, but does \
+                 not move with it: add it to the gates of the signal, or choose an operating point where \
+                 the edges do not coincide",
+                self.c.elements[fixed.0].name
+            )));
+        }
+        Ok(Some(Cause::Signal {
+            period: moved.1.period,
+            lag: moved.1.lag,
+        }))
+    }
+
+    /// How the state moves a change at `t` (s) after the part `a` with the equations `q`.
+    fn state_cause(
+        &self,
+        a: &Segment,
+        q: &PieceEquations,
+        flips: &[(usize, bool)],
+        before: &Side,
+        t: f64,
+    ) -> Result<Cause> {
+        let (z, f) = before;
+        if let Some(x) = &a.crossing {
+            // The state itself reaches the corner.
+            let mut row = vec![0.0; f.len()];
+            row[x.state] = -1.0 / f[x.state];
+            if !row[x.state].is_finite() {
+                return Err(self.unclear(t));
+            }
+            return Ok(Cause::State {
+                x: row,
+                u: (0.0, 0.0),
+            });
+        }
+        // The solution a moment earlier with the same states, for the effect of varying sources.
+        let h = 1e-7 * self.steady.period;
+        let w = &self.steady.waveforms;
+        let earlier = if self.varying {
+            let k = w.times.partition_point(|&x| x < t).min(w.times.len() - 1);
+            let x = self.states(&|wave| wave[k]);
+            let at = |t| self.c.solution(t, &x, &a.piece.0, &a.piece.1, w.abs_tol);
+            Some((at(t - 0.5 * h)?.0, at(t - 1.5 * h)?.0))
+        } else {
+            None
+        };
+        // Per device its distance from the limit in time (s), and δt.
+        let mut found: Vec<(f64, Vec<f64>, (f64, f64))> = Vec::new();
+        for &(j, on) in flips {
+            let e = &self.c.elements[j];
+            let v_0 = match e.kind {
+                ElementKind::Diode { v_f0, .. } => v_f0,
+                ElementKind::Igbt { v_ce0, .. } => v_ce0,
+                ElementKind::Thyristor { v_t0, .. } => v_t0,
+                _ => continue,
+            };
+            // Current of a conducting, forward voltage of a blocking device.
+            let nodes = self.c.node_count();
+            let volt = |z: &dyn Fn(usize) -> f64, n: NodeId| n.0.checked_sub(1).map_or(0.0, z);
+            let read = |z: &dyn Fn(usize) -> f64| {
+                if on {
+                    volt(z, e.a) - volt(z, e.b)
+                } else {
+                    z(nodes + j)
+                }
+            };
+            let g = read(&|k| z[k]) - if on { v_0 } else { 0.0 };
+            let x: Vec<f64> = q.c.iter().map(|column| read(&|k| column[k])).collect();
+            let mut rate: f64 = x.iter().zip(f).map(|(x, f)| x * f).sum();
+            if let Some((late, early)) = &earlier {
+                rate += (read(&|k| late[k]) - read(&|k| early[k])) / h;
+            }
+            let u = if q.d.is_empty() {
+                (0.0, 0.0)
+            } else {
+                (read(&|k| q.d[k].0), read(&|k| q.d[k].1))
+            };
+            let distance = (g / rate).abs();
+            if distance.is_finite() {
+                found.push((
+                    distance,
+                    x.iter().map(|x| -x / rate).collect(),
+                    (-u.0 / rate, -u.1 / rate),
+                ));
             }
         }
-        k += same;
-        let Some((rel, period)) = moved else {
-            continue;
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let first = found
+            .first()
+            .filter(|f| f.0 <= AT_LIMIT * self.steady.period);
+        let Some((distance, x, u)) = first else {
+            return Err(self.unclear(t));
         };
-        if let Some(j) = fixed {
-            return bad(format!(
-                "{} switches at the same instant ({t} s) as a gate signal that moves, but does not move with \
-                 it: add it to the gates of the signal, or choose an operating point where the edges \
-                 do not coincide",
-                c.elements[j].name
-            ));
+        // Others that are at their limit, too, must give the same shift.
+        let span = |wave: &[f64]| {
+            let (lo, hi) =
+                (wave.iter()).fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+            hi - lo
+        };
+        let sizes = self.states(&span);
+        for other in &found[1..] {
+            if other.0 > distance + 1e-9 * self.steady.period {
+                break;
+            }
+            let apart = (x.iter().zip(&other.1).zip(&sizes))
+                .map(|((a, b), s)| (a - b).abs() * s)
+                .fold(0.0, f64::max);
+            if apart > SAME_SHIFT * self.steady.period {
+                return Err(Error::Unsupported(format!(
+                    "frequency response: two devices reach their limits at the same instant ({t} s) \
+                     independently of each other"
+                )));
+            }
         }
-        // The first and the last point at this time: before and after everything that switches.
-        let first = w.times.partition_point(|&x| x < t);
-        let last = w.times.partition_point(|&x| x <= t);
-        if last < first + 2 {
-            return bad(format!(
-                "the waveforms have no two points at the event at {t} s"
-            ));
-        }
-        let (z0, f0) = c.point(w, first);
-        let (z1, f1) = c.point(w, last - 1);
-        out.push((
-            t,
-            Moved {
-                x: f0.iter().zip(&f1).map(|(a, b)| a - b).collect(),
-                y: outputs.iter().map(|o| o.of(&z0) - o.of(&z1)).collect(),
-                period,
-                lag: match sampling {
-                    PwmSampling::Natural => 0.0,
-                    PwmSampling::PeriodStart => rel,
-                },
-            },
-        ));
+        Ok(Cause::State {
+            x: x.clone(),
+            u: *u,
+        })
     }
-    Ok(out)
+
+    fn unclear(&self, t: f64) -> Error {
+        Error::Unsupported(format!(
+            "frequency response: nothing reaches its limit where the circuit changes at t = {t} s; a finer \
+             steady state (h_max, rel_tol) may help"
+        ))
+    }
 }
 
 /// Response of the `outputs` (V or A) to a small sine at `injection`, per unit of it, at the frequencies
@@ -599,7 +968,8 @@ fn moved_instants(
 /// Errors: [`Error::InvalidParameter`] for an unknown source, gate, node or element, a junction temperature
 /// as output, a frequency out of range, more than [`MAX_AC_POINTS`] frequencies, or gate edges
 /// that coincide with others that do not move; [`Error::Unsupported`] for more than
-/// [`MAX_RESPONSE_SEGMENTS`] switch states in the period; [`Error::SingularMatrix`] at a resonance
+/// [`MAX_RESPONSE_SEGMENTS`] switch states in the period and where the cause of a change is not
+/// clear (module docs); [`Error::SingularMatrix`] at a resonance
 /// without damping, or at a multiple of 1/T for a state that nothing damps; [`Error::NonFinite`].
 pub fn frequency_response(
     c: &Circuit,

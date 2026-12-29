@@ -107,7 +107,10 @@ pub struct PowerBalance {
     /// elements are active: their power comes from a supply that is not part of the circuit.
     pub p_sources: f64,
     /// Power dissipated in resistors, switches, diodes and transformer winding resistances
-    /// of the circuit in W (not the core loss of [`super::transformer_losses`]).
+    /// of the circuit in W (not the core loss of [`super::transformer_losses`]). It contains the magnetic
+    /// energy that is lost where an inductor current has no other way than a blocking device: the
+    /// current changes at once then (`switching` module docs, "Stiff off-state loops"), and no device
+    /// loss shows this energy, which a real part takes in avalanche.
     pub p_dissipated: f64,
     /// Stored-energy change per time in W: (E(t_b) − E(t_a))/T with E = Σ ½Cv² + Σ ½Li²
     /// + Σ ½·iᵀ·L·i (transformers, inductance matrix L).
@@ -359,6 +362,37 @@ pub(super) fn power_balance(
 ) -> Result<PowerBalance> {
     let period = t_b - t_a;
     let (mut p_src, mut p_diss, mut e_a, mut e_b) = (0.0, 0.0, 0.0, 0.0);
+    // Points of the switching instants in the window (with its start, without its end), and at its end.
+    let ts = &res.times;
+    let instants = |from: f64, to: f64| {
+        let first = ts.partition_point(|&t| t < from).max(1);
+        let last = ts.partition_point(|&t| t < to);
+        (first..last.max(first)).filter(|&k| ts[k] == ts[k - 1])
+    };
+    // Magnetic energy `energy(k)` at the points of the record: what is lost at the instants in the window, and
+    // the values before those at its ends, where the values below are those after them.
+    let mut magnetic = |energy: &dyn Fn(usize) -> f64| {
+        let lost = |from: f64, to: f64| -> f64 {
+            instants(from, to).map(|k| energy(k - 1) - energy(k)).sum()
+        };
+        p_diss += lost(t_a, t_b) / period;
+        e_a += lost(t_a, t_a.next_up());
+        e_b += lost(t_b, t_b.next_up());
+    };
+    let groups = Magnetics::new(c, &[]).groups;
+    for (j, e) in c.elements.iter().enumerate() {
+        if e.kind.is_inductor() {
+            let i = &res.element_currents[j];
+            magnetic(&|k| e.kind.stored_energy(i[k]).unwrap_or(0.0));
+        }
+    }
+    for g in &groups {
+        let currents = |k: usize| -> Vec<f64> {
+            let of = |&j: &usize| res.element_currents[j][k];
+            g.elements.iter().map(of).collect()
+        };
+        magnetic(&|k| g.energy(&currents(k)));
+    }
     for (j, e) in c.elements.iter().enumerate() {
         let v = res.element_voltage(c, j);
         let i = &res.element_currents[j];
@@ -392,7 +426,7 @@ pub(super) fn power_balance(
         }
     }
     // Magnetic energy ½·iᵀ·L·i of every transformer (module `transformer`).
-    for g in &Magnetics::new(c, &[]).groups {
+    for g in &groups {
         let at = |t: f64| -> Vec<f64> {
             g.elements
                 .iter()
