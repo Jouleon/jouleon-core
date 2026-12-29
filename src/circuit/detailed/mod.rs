@@ -722,7 +722,7 @@ pub struct DetailedResult {
     pub steps_accepted: usize,
     /// Rejected steps (count).
     pub steps_rejected: usize,
-    /// Newton iterations of the run, one LU factorisation each (count).
+    /// Newton iterations of the run (count). The circuit is factorised about once per step.
     pub newton_iterations: usize,
 }
 

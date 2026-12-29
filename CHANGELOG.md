@@ -10,7 +10,7 @@ All notable changes to `jouleon-core` are listed here. The format follows
 
 - Detailed transient (double pulse, conducted and radiated emission with real edges): Newton runs on the ports of
   the devices, and the circuit is factorised once per step. Conducted emission 1.49 s to 0.76 s, double pulse
-  56 ms to 32 ms on the reference cases; the results agree within 1e-9.
+  56 ms to 32 ms on the reference cases. There the results agree within 1e-9, elsewhere within the error tolerance of the run.
 
 ## [3.12.0] - 2026-12-28
 
