@@ -450,6 +450,7 @@ fn simulated_dcm_buck_has_no_spurious_warning() {
             r_f_ref: 0.0,
             r_f_tc: 0.0,
             e_rec_ref: 0.0,
+            recovery: None,
             e_scaling: EnergyScaling::linear(1.0, 1.0, 25.0),
         }),
     });

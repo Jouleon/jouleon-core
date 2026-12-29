@@ -52,6 +52,7 @@ fn push_pull_run() -> crate::Result<PeriodicResult> {
             v_ref: 100.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         },
         body_diode: None,
     };
@@ -62,6 +63,7 @@ fn push_pull_run() -> crate::Result<PeriodicResult> {
         r_f_ref: 0.01,
         r_f_tc: 0.0,
         e_rec_ref: 5e-6,
+        recovery: None,
         e_scaling: EnergyScaling::linear(10.0, 100.0, 25.0),
     });
     let t = PeriodicTemplate::PushPull(PushPullTemplate::from_operating_point(

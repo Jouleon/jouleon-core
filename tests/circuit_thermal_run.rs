@@ -31,6 +31,7 @@ fn diode(v_f0: f64, r_f: f64, r_f_tc: f64, e_rec: f64) -> DiodeParams {
         r_f_ref: r_f,
         r_f_tc,
         e_rec_ref: e_rec,
+        recovery: None,
         e_scaling: EnergyScaling {
             k_i: 0.6,
             ..EnergyScaling::linear(100.0, 600.0, 25.0)
@@ -419,6 +420,7 @@ fn fet(r_25: f64, tc: f64, e: f64) -> MosfetParams {
         v_ref: 400.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     }
 }
 

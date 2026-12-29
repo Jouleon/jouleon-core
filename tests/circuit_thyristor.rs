@@ -452,6 +452,7 @@ fn conduction_loss_of_the_three_phase_bridge() {
         r_f_ref: r_t,
         r_f_tc: 0.0,
         e_rec_ref: 0.0,
+        recovery: None,
         e_scaling: EnergyScaling::linear(100.0, 600.0, 125.0),
     };
     let devices: Vec<DeviceSpec> = (1..=6)

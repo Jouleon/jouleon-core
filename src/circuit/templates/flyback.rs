@@ -187,13 +187,15 @@ impl FlybackTemplate {
         let i_on = i_rect / op.n / (1.0 + v_r * op.l_lk / (op.l_m * (op.v_in + v_r)));
         if let Some((name, model)) = &tc.devices[0].switch {
             let i_off = current(name)?.iter().copied().fold(0.0, f64::max);
-            let e_off = model.switching_energy(false, i_off, op.v_in + op.v_clamp, t_j[0])?;
+            let e_off = model.turn_off_energy(i_off, op.v_in + op.v_clamp, t_j[0])?;
             let mut e = op.capacitive_energy(ccm, e_off);
             if ccm {
                 let (i_ref, v_ref) = model.reference_point();
-                let e_ref = model.switching_energy(true, i_ref, v_ref, T_J_RISE)?;
+                let kind = tc.devices[1].freewheel_kind();
+                let e_ref = model.turn_on_energy(i_ref, v_ref, T_J_RISE, kind)?;
+                losses.devices[0].turn_on = model.turn_on_basis(kind);
                 e += op.turn_on_factor(e_ref, i_ref, v_ref, i_on)?
-                    * model.switching_energy(true, i_on, op.v_turn_on(true), t_j[0])?;
+                    * model.turn_on_energy(i_on, op.v_turn_on(true), t_j[0], kind)?;
             }
             add_energy(losses, elements, 0, name, e * op.f_sw, false)?;
         }

@@ -148,6 +148,7 @@ fn example_si_100v() -> MosfetParams {
         v_ref: 50.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     }
 }
 
@@ -161,6 +162,7 @@ fn example_sic_1200v() -> MosfetParams {
         v_ref: 800.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     }
 }
 
@@ -349,6 +351,7 @@ fn ideal_diode() -> DiodeParams {
         r_f_ref: 0.0,
         r_f_tc: 0.0,
         e_rec_ref: 0.0,
+        recovery: None,
         e_scaling: EnergyScaling::linear(1.0, 1.0, 25.0),
     }
 }
@@ -431,6 +434,7 @@ fn example_igbt() -> (IgbtParams, DiodeParams) {
             r_f_ref: 0.006,
             r_f_tc: 0.0,
             e_rec_ref: 0.004,
+            recovery: None,
             e_scaling: s,
         },
     )

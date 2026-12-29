@@ -114,6 +114,7 @@ fn fit_range_warning_just_outside_absent_inside() {
         v_ref: 1.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     };
     for (quantity, range) in [
         (
@@ -177,6 +178,7 @@ fn buck_total_loss_closed_form() {
         v_ref: 1.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     };
     let ind = inductor(quadratic_core(), AcResistanceFactor::None);
     let r = op
@@ -327,6 +329,7 @@ fn mode3_dcm_inductor_losses_differ_from_ccm_model() {
         r_f_ref: 0.0,
         r_f_tc: 0.0,
         e_rec_ref: 0.0,
+        recovery: None,
         e_scaling: EnergyScaling::linear(1.0, 1.0, 25.0),
     };
     let tpl = PeriodicTemplate::Buck(BuckTemplate {
@@ -395,6 +398,7 @@ fn dcm_warning_at_ccm_boundary() {
         v_ref: 1.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     };
     let ind = inductor(quadratic_core(), AcResistanceFactor::None);
     let t = below

@@ -36,6 +36,7 @@ fn fet_strategy() -> impl Strategy<Value = MosfetParams> {
                 v_ref,
                 e_on_tc: 0.0,
                 e_off_tc: 0.0,
+                freewheel: Default::default(),
             },
         )
 }
@@ -80,6 +81,7 @@ fn coupled_case() -> impl Strategy<Value = (BuckOperatingPoint, MosfetParams)> {
                         v_ref,
                         e_on_tc: 0.0,
                         e_off_tc: 0.0,
+                        freewheel: Default::default(),
                     },
                 )
             },

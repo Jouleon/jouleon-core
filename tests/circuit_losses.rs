@@ -28,6 +28,7 @@ fn example_si_100v() -> MosfetParams {
         v_ref: 50.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     }
 }
 
@@ -40,6 +41,7 @@ fn example_diode() -> DiodeParams {
         r_f_ref: 5e-3,
         r_f_tc: 0.004,
         e_rec_ref: 20e-6,
+        recovery: None,
         e_scaling: EnergyScaling::linear(50.0, 50.0, 25.0),
     }
 }

@@ -47,7 +47,8 @@
 //! (energies scaled at V_out); a synchronous rectifier turns on at zero voltage (its body
 //! diode conducts) and turns off hard only when the valley is negative (forced CCM, at
 //! |I_v|). A diode rectifier adds its reverse-recovery loss f_sw·E_rec(I_v, V_out) at the
-//! valley (CCM); in DCM Q turns on at 0 A and the diode turns off at 0 A, so only the turn-off
+//! valley (CCM), and E_on of Q is the energy measured with a device of the same kind
+//! ([`crate::losses::turn_on`]); in DCM Q turns on at 0 A and the diode turns off at 0 A, so only the turn-off
 //! of Q at i_pk is counted. Energies scale linearly from the datasheet point
 //! (MOSFET, [`MosfetParams`]) or by the diode's [`crate::losses::EnergyScaling`].
 //! Commutation energies of the output capacitances and dead-time conduction are outside the
@@ -57,7 +58,7 @@ use serde::{Deserialize, Serialize};
 
 use super::commutation::HardSwitchedCurrents;
 use crate::coupling::{check_thermal_inputs, solve_junction_temperature, FixedPointOptions};
-use crate::losses::{DiodeParams, Losses, MosfetParams};
+use crate::losses::{DiodeParams, Losses, MosfetParams, TurnOnBasis};
 use crate::thermal::{SharedHeatsink, SharedHeatsinkTemperatures};
 use crate::{Error, Result};
 
@@ -451,9 +452,10 @@ impl BoostOperatingPoint {
             BoostRectifier::Diode(d) => {
                 // Q turns on at the valley (diode recovery) and off at the peak, hard, at V_out.
                 let hard = HardSwitchedCurrents::from_commutation_currents(-w.i_peak, -w.i_valley)?;
-                let (_, sw_ls) = hard.mosfet_switching_losses(
+                let (_, sw_ls) = hard.switching_losses(
                     low_side,
                     low_side,
+                    (d.freewheel_kind(), None),
                     self.v_out,
                     f,
                     (t_j.1, t_j.1),
@@ -484,6 +486,24 @@ impl BoostOperatingPoint {
                 "boost losses are not finite (overflow) for {self:?}: {res:?}"
             )))
         }
+    }
+
+    /// How the turn-on energies of (rectifier, low side) fit the freewheeling device; `None` for a diode and
+    /// for a switch without a hard turn-on. Errors as [`Self::waveform`].
+    pub fn turn_on_basis(
+        &self,
+        rectifier: &BoostRectifier,
+        low_side: &MosfetParams,
+    ) -> Result<(Option<TurnOnBasis>, Option<TurnOnBasis>)> {
+        let w = self.waveform(matches!(rectifier, BoostRectifier::Synchronous(_)))?;
+        let i = HardSwitchedCurrents::from_commutation_currents(-w.i_peak, -w.i_valley)?;
+        Ok(match rectifier {
+            BoostRectifier::Synchronous(hs) => i.turn_on_basis(hs, low_side),
+            BoostRectifier::Diode(d) => {
+                let basis = || low_side.turn_on_basis(d.freewheel_kind());
+                (None, (i.ls_turn_on > 0.0).then(basis))
+            }
+        })
     }
 
     /// Losses and junction temperatures with electro-thermal coupling: each device has its
@@ -631,6 +651,7 @@ mod tests {
             v_ref: 50.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         }
     }
 
@@ -643,6 +664,7 @@ mod tests {
             r_f_ref: 5e-3,
             r_f_tc: 0.0,
             e_rec_ref: 20e-6,
+            recovery: None,
             e_scaling: EnergyScaling::linear(10.0, 50.0, 25.0),
         }
     }

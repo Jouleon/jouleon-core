@@ -231,6 +231,7 @@ impl PushPullTemplate {
         let names = tc.circuit.elements.iter().map(|e| e.name.as_str());
         let l_out = names.clone().position(|n| n == "L_out");
         let l_out = &w.element_currents[l_out.ok_or_else(|| missing("L_out"))?];
+        let mut turn_on = [None; 2];
         let mut add = |device: usize, element: &str, e: f64, recovery: bool| {
             add_energy(losses, elements, device, element, e * self.f_sw, recovery)
         };
@@ -239,11 +240,13 @@ impl PushPullTemplate {
             let i_l = w.value_at(l_out, t).max(0.0);
             if let Some((name, model)) = &tc.devices[k].switch {
                 let (i_ref, v_ref) = model.reference_point();
-                let e_ref = model.switching_energy(true, i_ref, v_ref, T_J_RISE)?;
+                let kind = tc.devices[3 - k].freewheel_kind();
+                turn_on[k] = model.turn_on_basis(kind).filter(|_| i_l > 0.0);
+                let e_ref = model.turn_on_energy(i_ref, v_ref, T_J_RISE, kind)?;
                 let (i, v) = (i_l / self.n, self.v_in);
                 let l_loop = push_pull_loop_inductance(self.l_lk);
                 let factor = leakage_turn_on_factor(e_ref, i_ref, v_ref, i, v, l_loop)?;
-                let e = factor * model.switching_energy(true, i, v, t_j[k])?;
+                let e = factor * model.turn_on_energy(i, v, t_j[k], kind)?;
                 add(k, name, e, false)?;
             }
             let r = 3 - k;
@@ -251,6 +254,9 @@ impl PushPullTemplate {
                 let e = d.e_rec(0.5 * i_l, 2.0 * self.v_in / self.n, t_j[r])?;
                 add(r, name, e, true)?;
             }
+        }
+        for (device, basis) in losses.devices.iter_mut().zip(turn_on) {
+            device.turn_on = basis;
         }
         Ok(())
     }

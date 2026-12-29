@@ -44,7 +44,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::losses::{leakage_turn_on_factor, DiodeParams, Losses, MosfetParams};
+use crate::losses::{
+    leakage_turn_on_factor, DiodeParams, Losses, MosfetParams, TurnOnBasis, T_J_RISE,
+};
 use crate::{Error, Result};
 
 /// Inductance in H of the loop in which the switch current commutates, for the total leakage `l_lk` (H,
@@ -310,6 +312,18 @@ impl PushPullOperatingPoint {
         }
     }
 
+    /// How the turn-on energies of the two switches fit the rectifier whose current they take over; `None`
+    /// without a current at the turn-on. Errors as [`Self::waveforms`].
+    pub fn turn_on_basis(
+        &self,
+        switches: [&MosfetParams; 2],
+        rectifiers: [&DiodeParams; 2],
+    ) -> Result<[Option<TurnOnBasis>; 2]> {
+        let on = self.waveforms()?.i_switch_on > 0.0;
+        let basis = |k: usize| switches[k].turn_on_basis(rectifiers[1 - k].freewheel_kind());
+        Ok([0, 1].map(|k| on.then(|| basis(k))))
+    }
+
     /// Mode-1 losses at the junction temperatures `t_j` (°C: switch a, switch b, rectifier a,
     /// rectifier b) with the two (equal or different) switches and rectifiers. Model in the
     /// module docs, without leakage (the full turn-on energy).
@@ -350,8 +364,12 @@ impl PushPullOperatingPoint {
             // blocking voltage 2·V_in (module docs).
             let (i, v) = (w.i_switch_on, self.v_in);
             let l_loop = push_pull_loop_inductance(l_lk);
-            let (e_on, e_off) = m.switching_energies(t_j[k])?;
-            let k_on = leakage_turn_on_factor(m.e_on_ref, m.i_ref, m.v_ref, i, v, l_loop)?;
+            // Switch a takes the current over from rectifier b, switch b from a.
+            let kind = rectifiers[1 - k].freewheel_kind();
+            let e_on = m.turn_on_energy(t_j[k], kind)?;
+            let e_on_25 = m.turn_on_energy(T_J_RISE, kind)?;
+            let (_, e_off) = m.switching_energies(t_j[k])?;
+            let k_on = leakage_turn_on_factor(e_on_25, m.i_ref, m.v_ref, i, v, l_loop)?;
             let e = (k_on * e_on * w.i_switch_on * self.v_in
                 + e_off * w.i_switch_off * w.v_switch_off)
                 / (m.i_ref * m.v_ref);

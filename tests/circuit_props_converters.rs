@@ -66,6 +66,7 @@ fn example_mosfet(r: f64) -> MosfetParams {
         v_ref: 50.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     }
 }
 
@@ -182,6 +183,7 @@ fn ideal_diode() -> DiodeParams {
         r_f_ref: 0.0,
         r_f_tc: 0.0,
         e_rec_ref: 0.0,
+        recovery: None,
         e_scaling: EnergyScaling::linear(1.0, 1.0, 25.0),
     }
 }

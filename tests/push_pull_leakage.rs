@@ -154,6 +154,7 @@ fn fet() -> MosfetParams {
         v_ref: 50.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     }
 }
 
@@ -165,6 +166,7 @@ fn diode() -> DiodeParams {
         r_f_ref: 0.01,
         r_f_tc: 0.0,
         e_rec_ref: 5e-6,
+        recovery: None,
         e_scaling: EnergyScaling::linear(10.0, 100.0, 25.0),
     }
 }

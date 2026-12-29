@@ -46,8 +46,8 @@ use serde::{Deserialize, Serialize};
 
 use super::electro_thermal::{apply_junction_temperatures, CircuitThermal};
 use super::losses::{
-    device_elements, hard_event, power_balance, zvs_oss_energies, CircuitLosses, DeviceLosses,
-    DeviceSpec, ElementLosses,
+    device_elements, freewheel_at, hard_event, power_balance, zvs_oss_energies, CircuitLosses,
+    DeviceLosses, DeviceSpec, ElementLosses, TurnOnEnergies,
 };
 use super::switching::{OnStateUpdate, Run, RunSetup, MAX_SWITCHING_STEPS};
 use super::{
@@ -240,6 +240,8 @@ struct Device<'a> {
     v_block: f64,
     /// Energies (J) in the averaging window, by [`Heat`].
     energies: [f64; 4],
+    /// Worst fit of E_on to the freewheeling device in the averaging window.
+    turn_on: TurnOnEnergies,
 }
 
 /// On-state voltage (V) and resistance (Ω) of the elements of a device at its junction temperature.
@@ -297,6 +299,7 @@ impl<'a> Integrator<'a> {
                     elements: device_elements(c, spec)?,
                     v_block: 0.0,
                     energies: [0.0; 4],
+                    turn_on: TurnOnEnergies::default(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -365,18 +368,34 @@ impl<'a> Integrator<'a> {
     /// Energies of the hard-switched events `events` of the record, at the junction temperatures `t_j`
     /// (°C).
     fn hard_pulses(
-        &self,
+        &mut self,
         res: &SwitchingResult,
         events: std::ops::Range<usize>,
         t_j: &[f64],
         out: &mut Vec<Pulse>,
     ) -> Result<()> {
-        for e in &res.events[events] {
-            for (k, d) in self.devices.iter().enumerate() {
+        let mut kinds = vec![None; self.c.elements.len()];
+        for d in &self.devices {
+            for j in [d.elements.0, d.elements.1].into_iter().flatten() {
+                kinds[j] = d.spec.freewheel_kind();
+            }
+        }
+        for n in events {
+            let e = &res.events[n];
+            for (k, d) in self.devices.iter_mut().enumerate() {
                 let hard = |diode| hard_event(e, diode, res.abs_tol, d.spec.v_commutation);
                 if d.elements.0 == Some(e.element) {
                     if let (Some((_, m)), Some((i, v))) = (&d.spec.switch, hard(false)) {
-                        let energy = m.switching_energy(e.on, i, v, t_j[k])?;
+                        let energy = if e.on {
+                            let kind = freewheel_at(&res.events, n, res.abs_tol, |j| kinds[j]);
+                            let e_on = m.turn_on_energy(i, v, t_j[k], kind)?;
+                            if e.t >= self.average_from {
+                                d.turn_on.add(m.turn_on_basis(kind), e_on);
+                            }
+                            e_on
+                        } else {
+                            m.turn_off_energy(i, v, t_j[k])?
+                        };
                         out.push((e.t, k, Heat::Switching, energy));
                     }
                 } else if d.elements.1 == Some(e.element) && !e.on {
@@ -668,6 +687,7 @@ impl<'a> Integrator<'a> {
                     conduction: conduction + diode,
                     switching: switching + recovery,
                 },
+                turn_on: d.turn_on.worst(d.energies[Heat::Switching as usize]),
             });
         }
         (devices, elements)

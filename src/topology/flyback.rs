@@ -59,7 +59,8 @@
 //!   hard turn-off at I_pk against V_in + V_cl (V_in + n·V_out without
 //!   leakage). Turn-on in CCM: the switch takes I_v against V_in + n·V_out while the current commutates
 //!   through L_lk, which leaves E_on(L)/E_on = 1/(1 + L_lk/L_c) of the hard turn-on energy
-//!   ([`crate::losses::leakage_turn_on_factor`], an estimate; 1 for L_lk = 0), and the rectifier recovers from
+//!   ([`crate::losses::leakage_turn_on_factor`], an estimate; 1 for L_lk = 0; E_on is the energy measured with a freewheeling
+//!   device of the rectifier's kind, [`crate::losses::turn_on`]), and the rectifier recovers from
 //!   n·I_on against V_in/n + V_out. The datasheet E_rec is used unchanged; it belongs to the di/dt of the
 //!   datasheet, and the leakage gives n·(V_in + n·V_out)/L_lk. DCM turns on at zero current without
 //!   recovery.
@@ -95,7 +96,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::losses::{leakage_turn_on_factor, DiodeParams, Losses, MosfetParams};
+use crate::losses::{
+    leakage_turn_on_factor, DiodeParams, Losses, MosfetParams, TurnOnBasis, T_J_RISE,
+};
 use crate::{Error, Result};
 
 /// Operating point of the flyback converter (SI units).
@@ -490,6 +493,17 @@ impl FlybackOperatingPoint {
         }
     }
 
+    /// How the turn-on energy of `switch` fits the rectifier; `None` in DCM (turn-on at zero current). Errors
+    /// as [`Self::waveforms`].
+    pub fn turn_on_basis(
+        &self,
+        switch: &MosfetParams,
+        rectifier: &DiodeParams,
+    ) -> Result<Option<TurnOnBasis>> {
+        let ccm = self.waveforms()?.mode == FlybackMode::Continuous;
+        Ok(ccm.then(|| switch.turn_on_basis(rectifier.freewheel_kind())))
+    }
+
     /// Mode-1 losses at the junction temperatures `t_j` = (switch, rectifier) in °C with the
     /// primary MOSFET `switch` and the rectifier `rectifier` (a diode, or
     /// [`DiodeParams::synchronous_rectifier`] for a MOSFET). Model in the module docs.
@@ -510,13 +524,15 @@ impl FlybackOperatingPoint {
         rectifier.validate()?;
         let f = self.f_sw;
         let ccm = w.mode == FlybackMode::Continuous;
-        let (e_on, e_off) = switch.switching_energies(t_j.0)?;
+        let kind = rectifier.freewheel_kind();
+        let e_on = switch.turn_on_energy(t_j.0, kind)?;
+        let e_on_25 = switch.turn_on_energy(T_J_RISE, kind)?;
+        let (_, e_off) = switch.switching_energies(t_j.0)?;
         let e = |e_ref: f64, i: f64, v: f64| e_ref * (i / switch.i_ref) * (v / switch.v_ref);
         let (i_on, v_on) = (w.i_valley, self.v_turn_on(ccm));
         let e_off = e(e_off, w.i_switch_off, w.v_switch_off);
         let e_sw = e_off
-            + self.turn_on_factor(switch.e_on_ref, switch.i_ref, switch.v_ref, i_on)?
-                * e(e_on, i_on, v_on)
+            + self.turn_on_factor(e_on_25, switch.i_ref, switch.v_ref, i_on)? * e(e_on, i_on, v_on)
             + self.capacitive_energy(ccm, e_off);
         let sw = Losses {
             conduction: switch.r_ds_on_checked(t_j.0)? * w.i_switch_rms.powi(2),

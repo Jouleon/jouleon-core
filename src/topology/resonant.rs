@@ -802,7 +802,10 @@ impl Tank {
             let (i_on, i_off, sw) = if driving {
                 // Turn-off loss for a forward current, hard turn-on loss for a forward
                 // current at turn-on (capacitive operation, φ < 0); module docs.
-                let (e_on, e_off) = fet.switching_energies(t)?;
+                // The other switch of the leg (positions k and k ^ 1) is the freewheeling device.
+                let other = switches.get(k ^ 1).map(MosfetParams::freewheel_kind);
+                let e_on = fet.turn_on_energy(t, other)?;
+                let (_, e_off) = fet.switching_energies(t)?;
                 let e = e_off * s.i_off.max(0.0) + e_on * s.i_on.max(0.0);
                 let hard = self.f_sw * e / fet.i_ref * (v / fet.v_ref);
                 (s.i_on, s.i_off, hard + self.f_sw * s.e_oss)

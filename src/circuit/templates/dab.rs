@@ -232,6 +232,7 @@ mod tests {
                 v_ref: 400.0,
                 e_on_tc: 0.0,
                 e_off_tc: 0.0,
+                freewheel: Default::default(),
             },
             body_diode: body.then(|| DiodeParams {
                 t_j_ref: 25.0,
@@ -240,6 +241,7 @@ mod tests {
                 r_f_ref: 0.02,
                 r_f_tc: 0.0,
                 e_rec_ref: 0.0,
+                recovery: None,
                 e_scaling: EnergyScaling::linear(1.0, 1.0, 25.0),
             }),
         }

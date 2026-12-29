@@ -8,6 +8,7 @@
 //! Further models:
 //! - [`igbt`]: IGBT and freewheeling diode (threshold voltage + slope resistance, scaled
 //!   E_on/E_off/E_rec),
+//! - [`turn_on`]: turn-on energy for the freewheeling device of a converter,
 //! - [`table`]: switching-energy lookup tables E(I, V, T_j) with trilinear interpolation,
 //! - [`magnetics`]: inductor core loss (Steinmetz / iGSE) and winding loss (R_dc(T), F_R(f)
 //!   from a table or Dowell, harmonic copper loss),
@@ -24,6 +25,7 @@ pub mod magnetics;
 pub mod magnetics_design;
 pub mod table;
 pub mod transformer_design;
+pub mod turn_on;
 pub mod validity;
 pub mod waveform;
 
@@ -57,6 +59,7 @@ pub use transformer_design::{
     LayerMmf, TransformerDesign, TransformerDesignResult, TransformerExcitation,
     TransformerOverrides, TransformerWinding, TransformerWindingResult, WindingSection,
 };
+pub use turn_on::{FreewheelData, FreewheelKind, TurnOnBasis, TurnOnEnergy};
 pub use validity::{
     dc_bias_warnings, junction_temperature_warning, saturation_warning, FitQuantity, LossBalance,
     LossTotal, LossWarning, SteinmetzFitRange, DC_BIAS_RATIO_THRESHOLD,
@@ -93,6 +96,10 @@ pub struct MosfetParams {
     /// Linear temperature coefficient of the turn-off energy in 1/K, relative to 25 °C, as `e_on_tc`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub e_off_tc: f64,
+    /// Freewheeling device of the E_on test and a second E_on for the other kind of device ([`turn_on`]). Default
+    /// (omitted in files): nothing stated.
+    #[serde(default, skip_serializing_if = "FreewheelData::is_empty")]
+    pub freewheel: FreewheelData,
     /// Reference current of the switching energies in A. Range: finite, > 0.
     pub i_ref: f64,
     /// Reference voltage of the switching energies in V. Range: finite, > 0.
@@ -137,13 +144,15 @@ impl MosfetParams {
         check_finite("e_on_tc (1/K)", self.e_on_tc)?;
         check_finite("e_off_tc (1/K)", self.e_off_tc)?;
         check_positive("i_ref (A)", self.i_ref)?;
-        check_positive("v_ref (V)", self.v_ref)
+        check_positive("v_ref (V)", self.v_ref)?;
+        self.freewheel.validate()
     }
 
     /// Turn-on and turn-off energy (E_on, E_off) in J at the reference current and voltage and the junction
     /// temperature `t_j` in °C: E_ref·(1 + TC·(T_j − 25 °C)) with `e_on_tc` and `e_off_tc`. The datasheet
     /// heats both devices of the test circuit to T_j, so the freewheeling device is taken to be as hot as
-    /// the switch.
+    /// the switch. E_on belongs to the freewheeling device of the datasheet; the energy for the device of a
+    /// converter is [`MosfetParams::turn_on_energy`].
     ///
     /// # Errors
     ///
@@ -197,6 +206,7 @@ mod tests {
             v_ref: 400.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         }
     }
 

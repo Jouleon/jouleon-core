@@ -4,6 +4,24 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.0] - 2026-12-29
+
+### Breaking
+
+- `losses::MosfetParams` has the new field `freewheel` (`FreewheelData`; the default states nothing and gives the
+  same losses as before; optional in files), `losses::DiodeParams` the new field `recovery` (optional in files) and
+  `circuit::losses::DeviceLosses` the new field `turn_on`.
+
+### Added
+
+- The turn-on energy of a MOSFET fits the freewheeling device of the converter (jouleon/jouleon#466). A part can
+  state the kind of diode its E_on was measured with and a second E_on for the other kind; `MosfetParams::turn_on_energy`
+  takes the one for the device that carried the current before. Buck, half bridge, boost, flyback in CCM, push-pull
+  and the hard-switched positions of the other converters use it in mode 1 and mode 3, circuits of their own find the
+  freewheeling device at each switching instant.
+- `losses::TurnOnBasis`: whether the turn-on energy of a position contains a recovery, none, or does not fit, with
+  the direction of the error (`turn_on_basis` of the operating points, `DeviceLosses::turn_on` of a simulation).
+
 ## [4.0.0] - 2026-12-29
 
 ### Breaking

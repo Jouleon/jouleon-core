@@ -31,7 +31,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::losses::MosfetParams;
+use crate::losses::{FreewheelKind, MosfetParams, TurnOnBasis};
 use crate::{Error, Result};
 
 /// Current magnitudes in A at which each switch of a phase leg switches hard during one
@@ -81,7 +81,8 @@ impl HardSwitchedCurrents {
     }
 
     /// Switching losses in W of (high side, low side) for MOSFETs whose datasheet energies
-    /// scale linearly with current and voltage:
+    /// scale linearly with current and voltage. Each switch is the freewheeling device of the other
+    /// ([`MosfetParams::turn_on_energy`]):
     ///
     /// P_sw = f_sw · (E_on,ref · I_on + E_off,ref · I_off) / I_ref · V_dc / V_ref
     ///
@@ -105,6 +106,22 @@ impl HardSwitchedCurrents {
         f_sw: f64,
         t_j: (f64, f64),
     ) -> Result<(f64, f64)> {
+        let kinds = (hs.freewheel_kind(), ls.freewheel_kind());
+        self.switching_losses(hs, ls, (Some(kinds.0), Some(kinds.1)), v_dc, f_sw, t_j)
+    }
+
+    /// [`Self::mosfet_switching_losses`] with the kinds `freewheel` of the freewheeling devices at the
+    /// positions of (high side, low side), `None`: unknown. The turn-on of a switch commutates with the
+    /// device at the other position.
+    pub(crate) fn switching_losses(
+        &self,
+        hs: &MosfetParams,
+        ls: &MosfetParams,
+        freewheel: (Option<FreewheelKind>, Option<FreewheelKind>),
+        v_dc: f64,
+        f_sw: f64,
+        t_j: (f64, f64),
+    ) -> Result<(f64, f64)> {
         hs.validate()?;
         ls.validate()?;
         for (name, x) in [("v_dc", v_dc), ("f_sw", f_sw)] {
@@ -114,12 +131,13 @@ impl HardSwitchedCurrents {
                 )));
             }
         }
-        let p = |fet: &MosfetParams, i_on: f64, i_off: f64, t_j: f64| -> Result<f64> {
-            let (e_on, e_off) = fet.switching_energies(t_j)?;
+        let p = |fet: &MosfetParams, other, i_on: f64, i_off: f64, t_j: f64| -> Result<f64> {
+            let e_on = fet.turn_on_energy(t_j, other)?;
+            let (_, e_off) = fet.switching_energies(t_j)?;
             Ok(f_sw * (e_on * i_on / fet.i_ref + e_off * i_off / fet.i_ref) * (v_dc / fet.v_ref))
         };
-        let p_hs = p(hs, self.hs_turn_on, self.hs_turn_off, t_j.0)?;
-        let p_ls = p(ls, self.ls_turn_on, self.ls_turn_off, t_j.1)?;
+        let p_hs = p(hs, freewheel.1, self.hs_turn_on, self.hs_turn_off, t_j.0)?;
+        let p_ls = p(ls, freewheel.0, self.ls_turn_on, self.ls_turn_off, t_j.1)?;
         if !(p_hs.is_finite() && p_ls.is_finite()) {
             return Err(Error::InvalidParameter(format!(
                 "switching loss is not finite (high side {p_hs} W, low side {p_ls} W); \
@@ -127,6 +145,22 @@ impl HardSwitchedCurrents {
             )));
         }
         Ok((p_hs, p_ls))
+    }
+
+    /// How the turn-on energies of (high side, low side) fit their freewheeling device, the switch at the
+    /// other position; `None` for a switch without a hard turn-on.
+    pub fn turn_on_basis(
+        &self,
+        hs: &MosfetParams,
+        ls: &MosfetParams,
+    ) -> (Option<TurnOnBasis>, Option<TurnOnBasis>) {
+        let basis = |fet: &MosfetParams, other: &MosfetParams, i_on: f64| {
+            (i_on > 0.0).then(|| fet.turn_on_basis(Some(other.freewheel_kind())))
+        };
+        (
+            basis(hs, ls, self.hs_turn_on),
+            basis(ls, hs, self.ls_turn_on),
+        )
     }
 }
 
@@ -149,6 +183,7 @@ mod tests {
             v_ref: 50.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         }
     }
 
