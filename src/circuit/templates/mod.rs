@@ -355,7 +355,9 @@ impl PeriodicTemplate {
     /// ([`Self::recommended_options`]), else 0. The junction temperatures cannot settle below it.
     fn loss_noise(&self, opts: &PeriodicOptions) -> f64 {
         match self {
-            PeriodicTemplate::FullBridge(_) | PeriodicTemplate::PushPull(_) => 10.0 * opts.loss_tol,
+            PeriodicTemplate::FullBridge(_) | PeriodicTemplate::PushPull(_) => {
+                (10.0 * opts.loss_tol).min(MAX_LOSS_NOISE)
+            }
             _ => 0.0,
         }
     }
@@ -666,11 +668,11 @@ impl PeriodicResult {
 /// (`SEARCH_STEPS`) and then solves the steady state at that T_j with `opts.h_max`. The waveforms and
 /// losses returned always come from `opts.h_max`; T_j is within 5 mK of T_a + R_th,ja·P for them
 /// (`SEARCH_TOL`, or the thermal tolerance if it is larger), else the whole iteration runs with
-/// `opts.h_max`.
+/// `opts.h_max`. Close to thermal runaway T_j itself is further off than this residual, by 1/(1 − loop gain).
 ///
 /// The losses of the full bridge and the push-pull carry the noise of their rectifiers. There the iteration
 /// ends when the temperatures move by less than 10·`opts.loss_tol` of the temperature rise (push-pull 1e-3, full
-/// bridge 1e-4 of it with the recommended options).
+/// bridge 1e-4 of it with the recommended options; 1e-3 at most).
 ///
 /// Errors: those of [`PeriodicTemplate::build`], [`periodic_steady_state`](super::periodic_steady_state),
 /// [`circuit_losses`](super::losses::circuit_losses) and [`solve_network_coupled`] (thermal runaway, no convergence);
@@ -683,9 +685,14 @@ pub fn simulate_periodic(
     simulate_periodic_observed(template, t_j, opts, &mut |_| Control::Continue)
 }
 
+/// Largest relative noise of the losses that ends the thermal iteration, also with a larger tolerance of the
+/// caller on the losses (dimensionless): 0.1 K for a temperature rise of 100 K.
+const MAX_LOSS_NOISE: f64 = 1e-3;
+
 /// Steps per period of the search for the junction temperatures. Between two gate edges the currents of a
-/// buck, boost or half bridge are almost straight lines, so this moves the losses by 1e-5 at most; the
-/// ripple voltage of the output capacitor, a parabola, would be up to 4 % off.
+/// buck, boost or half bridge are almost straight lines, so the losses usually move by less than 1e-5; with a
+/// very small output capacitor or a large ripple it can be 2e-3, and then the check with [`SEARCH_TOL`]
+/// repeats the iteration. The ripple voltage of the output capacitor, a parabola, would be up to 4 % off.
 const SEARCH_STEPS: f64 = 10.0;
 
 /// Largest difference in K between T_j of the search and T_a + R_th·P with the losses of the step of the

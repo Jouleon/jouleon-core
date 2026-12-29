@@ -33,7 +33,7 @@ All notable changes to `jouleon-core` are listed here. The format follows
 ### Changed
 
 - `simulate_periodic` with coupled junction temperatures searches T_j of a buck, boost or half bridge with long steps
-  and solves the steady state once more with `h_max`: 1.4 to 1.7 times faster. Losses, waveforms and the output ripple
+  and solves the steady state once more with `h_max`: usually 1.4 to 1.7 times faster. Losses, waveforms and the output ripple
   keep their accuracy; T_j is within 5 mK of T_a + R_th·P.
 - The junction temperatures of a simulated push-pull or full bridge settle within the noise of its rectifier losses.
   Before, some operating points ran through all 500 passes of the thermal iteration (16 s) and failed.

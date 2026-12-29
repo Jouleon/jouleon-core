@@ -324,7 +324,7 @@ fn junction_temperatures_settle_above_the_noise_of_the_losses() {
         let rise = r.t_j.iter().fold(0.0_f64, |m, t| m.max(t - 40.0));
         for (d, t_j) in r.losses.devices.iter().zip(&r.t_j) {
             let target = 40.0 + 2.5 * d.losses.total();
-            assert!((t_j - target).abs() <= 5e-3 * rise, "{t_j} vs {target}");
+            assert!((t_j - target).abs() <= 1e-3 * rise, "{t_j} vs {target}");
         }
     }
 }
