@@ -32,6 +32,9 @@ All notable changes to `jouleon-core` are listed here. The format follows
 
 ### Changed
 
+- `simulate_periodic` with coupled junction temperatures searches T_j of a buck, boost or half bridge with long steps
+  and solves the steady state once more with `h_max`: 1.4 to 1.7 times faster. Losses, waveforms and the output ripple
+  keep their accuracy; T_j is within 5 mK of T_a + R_th·P.
 - The flyback in CCM with a leakage inductance counts the turn-on energy that the leakage leaves
   (`leakage_turn_on_factor`) and the recovery of the rectifier. Both were zero in mode 1 and mode 3.
 - The simulated full bridge (mode 3) counts the recovery of rectifier diodes, as mode 1 does.

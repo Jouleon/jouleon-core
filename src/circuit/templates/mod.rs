@@ -350,6 +350,20 @@ impl PeriodicTemplate {
         }
     }
 
+    /// Options of the search for the junction temperatures with `opts`: larger steps where they do not
+    /// change the losses ([`simulate_periodic`]); `None` where a search saves nothing.
+    fn search_options(&self, opts: &PeriodicOptions) -> Option<PeriodicOptions> {
+        let f_sw = match self {
+            PeriodicTemplate::Buck(t) => t.f_sw,
+            PeriodicTemplate::Boost(t) => t.f_sw,
+            PeriodicTemplate::HalfBridge(t) => t.f_sw,
+            _ => return None,
+        };
+        let h_max = 1.0 / (SEARCH_STEPS * f_sw);
+        (opts.mode == PeriodicMode::Shooting && opts.h_max <= 0.5 * h_max)
+            .then_some(PeriodicOptions { h_max, ..*opts })
+    }
+
     /// Output power in W of a steady state `result` of this template, for the templates whose
     /// transferred power is a result of the simulation rather than an input: the resonant
     /// templates ([`PeriodicTemplate::Cllc`], [`PeriodicTemplate::BidirectionalCll`]) between
@@ -638,6 +652,12 @@ impl PeriodicResult {
 /// periodic state. The thermal time constants are assumed ≫ T, so T_j is constant over the
 /// period and set by the period-average losses.
 ///
+/// Shooting of a buck, boost or half bridge searches T_j with steps of up to T/10
+/// (`SEARCH_STEPS`) and then solves the steady state at that T_j with `opts.h_max`. The waveforms and
+/// losses returned always come from `opts.h_max`; T_j is within 5 mK of T_a + R_th,ja·P for them
+/// (`SEARCH_TOL`, or the thermal tolerance if it is larger), else the whole iteration runs with
+/// `opts.h_max`.
+///
 /// Errors: those of [`PeriodicTemplate::build`], [`periodic_steady_state`](super::periodic_steady_state),
 /// [`circuit_losses`](super::losses::circuit_losses) and [`solve_network_coupled`] (thermal runaway, no convergence);
 /// [`Error::InvalidParameter`] for an `r_th_ja` of the wrong length or not > 0.
@@ -649,6 +669,15 @@ pub fn simulate_periodic(
     simulate_periodic_observed(template, t_j, opts, &mut |_| Control::Continue)
 }
 
+/// Steps per period of the search for the junction temperatures. Between two gate edges the currents of a
+/// buck, boost or half bridge are almost straight lines, so this moves the losses by 1e-5 at most; the
+/// ripple voltage of the output capacitor, a parabola, would be up to 4 % off.
+const SEARCH_STEPS: f64 = 10.0;
+
+/// Largest difference in K between T_j of the search and T_a + R_th·P with the losses of the step of the
+/// caller. It moves the losses by about 0.4 %/K, that is 2e-5.
+const SEARCH_TOL: f64 = 5e-3;
+
 /// Steady state, losses and element breakdown of one template build.
 type Solved = (
     TemplateCircuit,
@@ -656,6 +685,9 @@ type Solved = (
     CircuitLosses,
     Vec<ElementLosses>,
 );
+
+/// Steady state at the junction temperatures (°C) with the given options.
+type Solve<'a> = dyn FnMut(&[f64], &PeriodicOptions) -> Result<Solved> + 'a;
 
 /// [`simulate_periodic`] with a progress observer, called after every accepted step of every
 /// period integration (see [`Progress`]). Over the whole call, including every steady-state
@@ -674,7 +706,7 @@ pub fn simulate_periodic_observed(
     let mut warm: Option<Vec<f64>> = None;
     // Periods and simulated time (s) of the steady-state solves already finished.
     let (mut periods_done, mut t_done) = (0_usize, 0.0_f64);
-    let mut solve = |t: &[f64]| -> Result<Solved> {
+    let mut solve = |t: &[f64], opts: &PeriodicOptions| -> Result<Solved> {
         let tc = template.build(t)?;
         let x0 = warm.clone().unwrap_or_else(|| tc.x0.clone());
         let (p0, t0) = (periods_done, t_done);
@@ -717,7 +749,7 @@ pub fn simulate_periodic_observed(
     let mut last = None;
     let thermal_iterations = match t_j {
         JunctionTemperature::Fixed(t) => {
-            last = Some((vec![*t; nd], solve(&vec![*t; nd])?));
+            last = Some((vec![*t; nd], solve(&vec![*t; nd], opts)?));
             0
         }
         JunctionTemperature::Coupled(th) => {
@@ -731,19 +763,42 @@ pub fn simulate_periodic_observed(
                 net.add_resistance(Some(k), None, *r)?;
             }
             let nodes: Vec<usize> = (0..nd).collect();
-            let r = solve_network_coupled(
-                &net,
-                &nodes,
-                |t| {
-                    let s = solve(t)?;
-                    let p = s.2.devices.iter().map(|d| d.losses.total()).collect();
-                    last = Some((t.to_vec(), s));
-                    Ok(p)
-                },
-                th.t_ambient,
-                &th.options,
-            )?;
-            r.iterations
+            let coupled = |solve: &mut Solve<'_>, opts: &PeriodicOptions, last: &mut Option<_>| {
+                solve_network_coupled(
+                    &net,
+                    &nodes,
+                    |t| {
+                        let s = solve(t, opts)?;
+                        let p = device_losses(&s);
+                        *last = Some((t.to_vec(), s));
+                        Ok(p)
+                    },
+                    th.t_ambient,
+                    &th.options,
+                )
+                .map(|r| r.iterations)
+            };
+            let search = template.search_options(opts);
+            match search.map(|o| coupled(&mut solve, &o, &mut last)) {
+                None => coupled(&mut solve, opts, &mut last)?,
+                Some(Err(Error::Cancelled)) => return Err(Error::Cancelled),
+                // The caller gets the error of a run with its own step, if there is one.
+                Some(Err(_)) => coupled(&mut solve, opts, &mut last)?,
+                Some(Ok(iterations)) => {
+                    let t = last.take().map_or_else(Vec::new, |(t, _)| t);
+                    let s = solve(&t, opts)?;
+                    let p = device_losses(&s);
+                    let off = (p.iter().zip(&th.r_th_ja))
+                        .zip(&t)
+                        .map(|((p, r), t)| (th.t_ambient + r * p - t).abs());
+                    if off.fold(0.0, f64::max) <= th.options.tol.max(SEARCH_TOL) {
+                        last = Some((t, s));
+                        iterations + 1
+                    } else {
+                        coupled(&mut solve, opts, &mut last)?
+                    }
+                }
+            }
         }
     };
     // The last pass is at temperatures within `tol` of the fixed point; reporting these keeps
@@ -772,6 +827,11 @@ pub fn simulate_periodic_observed(
         element_power,
         element_losses,
     })
+}
+
+/// Total loss in W of every device.
+fn device_losses(s: &Solved) -> Vec<f64> {
+    s.2.devices.iter().map(|d| d.losses.total()).collect()
 }
 
 /// Adds the average power `p` in W of the element `element` of the device `device` to its switching or
