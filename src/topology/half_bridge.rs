@@ -67,7 +67,7 @@ use serde::{Deserialize, Serialize};
 
 use super::commutation::HardSwitchedCurrents;
 use crate::coupling::FixedPointOptions;
-use crate::losses::{Losses, MosfetParams};
+use crate::losses::{Losses, MosfetParams, TurnOnBasis};
 use crate::thermal::{SharedHeatsink, SharedHeatsinkTemperatures};
 use crate::{Error, Result};
 
@@ -257,6 +257,19 @@ impl HalfBridgeOperatingPoint {
         }
     }
 
+    /// How the turn-on energies of (high side, low side) fit the freewheeling device; `None` for a switch
+    /// without a hard turn-on ([`HardSwitchedCurrents::turn_on_basis`]). Errors as [`Self::validate`].
+    pub fn turn_on_basis(
+        &self,
+        hs: &MosfetParams,
+        ls: &MosfetParams,
+    ) -> Result<(Option<TurnOnBasis>, Option<TurnOnBasis>)> {
+        self.validate()?;
+        let (i_valley, i_peak) = self.commutation_currents();
+        let i = HardSwitchedCurrents::from_commutation_currents(i_valley, i_peak)?;
+        Ok(i.turn_on_basis(hs, ls))
+    }
+
     /// Losses and junction temperatures with electro-thermal coupling.
     ///
     /// Each switch has its own thermal path to ambient (`r_th_ja` = (high side, low side) in
@@ -437,6 +450,7 @@ mod tests {
             v_ref: 50.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         }
     }
 
@@ -451,6 +465,7 @@ mod tests {
             v_ref: 60.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         }
     }
 
@@ -621,6 +636,7 @@ mod tests {
             v_ref: 800.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         };
         let r = op(800.0, 400.0, 20.0, 8.0, 50e3)
             .losses_coupled(&sic, &sic, (1.35, 1.35), 40.0)

@@ -311,6 +311,7 @@ pub fn synchronous_rectifier(m: &MosfetParams) -> DiodeParams {
         r_f_ref: m.r_ds_on_25,
         r_f_tc: m.r_ds_on_tc,
         e_rec_ref: 0.0,
+        recovery: None,
         e_scaling: EnergyScaling::linear(1.0, 1.0, 25.0),
     }
 }
@@ -841,6 +842,7 @@ mod tests {
             v_ref: 400.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         }
     }
 
@@ -852,6 +854,7 @@ mod tests {
             r_f_ref: 10e-3,
             r_f_tc: 0.005,
             e_rec_ref: 20e-6,
+            recovery: None,
             e_scaling: EnergyScaling::linear(20.0, 100.0, 25.0),
         }
     }

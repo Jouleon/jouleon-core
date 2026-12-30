@@ -41,6 +41,7 @@ fn case_devices() -> (IgbtParams, DiodeParams) {
             r_f_ref: 0.006,
             r_f_tc: 0.0,
             e_rec_ref: 0.004,
+            recovery: None,
             e_scaling: scaling,
         },
     )
@@ -116,6 +117,7 @@ fn nonlinear_scaling_matches_period_integral() {
         r_f_ref: 0.008,
         r_f_tc: 0.002,
         e_rec_ref: 1e-3,
+        recovery: None,
         e_scaling: EnergyScaling {
             i_ref: 100.0,
             v_ref: 600.0,

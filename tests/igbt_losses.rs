@@ -35,6 +35,7 @@ fn diode() -> DiodeParams {
         r_f_ref: 0.008,
         r_f_tc: 0.002,
         e_rec_ref: 1e-3,
+        recovery: None,
         e_scaling: EnergyScaling {
             i_ref: 100.0,
             v_ref: 600.0,

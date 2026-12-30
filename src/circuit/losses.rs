@@ -19,7 +19,9 @@
 //!   [`DeviceSpec::v_commutation`] (e.g. the DC-link voltage) when it is set. This reproduces the mode-1 hard/soft rule of
 //!   [`crate::topology::HardSwitchedCurrents`] (issue #42). MOSFET energies scale linearly,
 //!   E = E_ref(T_j)·(I/I_ref)·(V/V_ref) like [`MosfetParams::switching_loss`]; IGBT and diode
-//!   energies use their [`crate::losses::EnergyScaling`].
+//!   energies use their [`crate::losses::EnergyScaling`]. E_on of a MOSFET is the energy measured with a
+//!   freewheeling device of the kind in the circuit ([`crate::losses::turn_on`]): the device that turns off with a
+//!   current at the same instant, a diode or the other switch of the leg.
 //!
 //! - **Output capacitance at a ZVS turn-on** ([`DeviceSpec::c_oss`] > 0, v2.11.0): the circuit
 //!   has no C_oss, so in the dead time the current commutates at once to the antiparallel
@@ -40,9 +42,11 @@
 use serde::{Deserialize, Serialize};
 
 use super::transformer::Magnetics;
-use super::{Circuit, ElementKind, SwitchingEvent, SwitchingResult};
+use super::{Circuit, ElementKind, NodeId, SwitchingEvent, SwitchingResult};
 use crate::coupling::{solve_network_coupled, FixedPointOptions};
-use crate::losses::{DiodeParams, IgbtParams, Losses, MosfetParams};
+use crate::losses::{
+    turn_on_warning, DiodeParams, FreewheelKind, IgbtParams, Losses, MosfetParams, TurnOnBasis,
+};
 use crate::thermal::ThermalNetwork;
 use crate::{Error, Result};
 
@@ -97,6 +101,10 @@ pub struct DeviceLosses {
     pub name: String,
     /// Conduction (switch + diode) and switching (E_on + E_off + E_rec) loss in W.
     pub losses: Losses,
+    /// How E_on of a MOSFET fits its freewheeling device, the misfit with the most energy in the window. `None`: no hard turn-on
+    /// with a noticeable energy or no MOSFET.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_on: Option<TurnOnBasis>,
 }
 
 /// Power balance of the circuit over the window, averages in W.
@@ -162,8 +170,9 @@ struct Part {
     i_min: f64,
 }
 
-/// Hard-switched (current A, voltage V) pairs of one element: (turn-on, turn-off).
-type HardEvents = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+/// Hard-switched (current A, voltage V) pairs of one element: (turn-on with the kind of the freewheeling
+/// device, turn-off).
+type HardEvents = (Vec<(f64, f64, Option<FreewheelKind>)>, Vec<(f64, f64)>);
 
 /// Per device: spec, switch part, switch hard events, diode part, diode hard turn-offs,
 /// C_oss energies (J) of the incomplete ZVS turn-ons of the switch.
@@ -242,6 +251,118 @@ pub(super) fn hard_event(
     (e.current > abs_tol && v > abs_tol).then(|| (e.current, v_com.unwrap_or(v)))
 }
 
+/// Turn-on energies (J) of a device per [`TurnOnBasis`].
+#[derive(Debug, Clone, Default)]
+pub(super) struct TurnOnEnergies(Vec<(TurnOnBasis, f64)>);
+
+impl TurnOnEnergies {
+    /// Part of the switching energy below which a turn-on is not reported (dimensionless): a switch that turns
+    /// on without a current still carries the leakage current of the off state.
+    const NEGLIGIBLE: f64 = 1e-3;
+
+    pub(super) fn add(&mut self, basis: Option<TurnOnBasis>, energy: f64) {
+        let Some(basis) = basis else { return };
+        match self.0.iter_mut().find(|(b, _)| *b == basis) {
+            Some((_, e)) => *e += energy,
+            None => self.0.push((basis, energy)),
+        }
+    }
+
+    /// The fit of the turn-ons with a noticeable part of the switching energy `total` in J: of those that need a
+    /// warning the one with the most energy, else the least certain one.
+    pub(super) fn worst(&self, total: f64) -> Option<TurnOnBasis> {
+        let noticeable = || (self.0.iter()).filter(|(_, e)| *e > Self::NEGLIGIBLE * total);
+        let misfits = noticeable().filter(|(b, _)| turn_on_warning(*b).is_some());
+        let largest = misfits.max_by(|a, b| a.1.total_cmp(&b.1));
+        largest
+            .or_else(|| noticeable().max_by_key(|(b, _)| *b))
+            .map(|(b, _)| *b)
+    }
+}
+
+/// Kind of the device that hands its current over to the switch turning on at `events[n]`: of the devices that
+/// turn off with a current at the same instant, the one at the commutation node whose current has the same
+/// direction there (it gave the current of that node to this switch).
+///
+/// Nodes joined by a small resistor (a shunt, a line) are one node: its voltage drop at the current of the event is
+/// below 5 % of the blocking voltage. A node with a voltage source or a capacitor is a rail and takes any current:
+/// another leg on it can turn off at this instant as well, so it does not name the partner. If no device turns off
+/// at a node of the switch that is no rail, the partner is behind an impedance or a transformer, and all devices that turn off have
+/// to be of one kind.
+///
+/// `None` if the data of the device do not say, or if they differ. If no device turns off, e.g. with a resistive
+/// load, there is no recovery. `kinds` holds the kind per element of `c`.
+pub(super) fn freewheel_at(
+    c: &Circuit,
+    events: &[SwitchingEvent],
+    n: usize,
+    abs_tol: f64,
+    kinds: &[Option<FreewheelKind>],
+) -> Option<FreewheelKind> {
+    let e = &events[n];
+    let first = events.partition_point(|x| x.t < e.t);
+    let off: Vec<&SwitchingEvent> = (events[first..].iter())
+        .take_while(|x| x.t == e.t)
+        .filter(|x| !x.on && x.element != e.element && x.current.abs() > abs_tol)
+        .collect();
+    if off.is_empty() {
+        return Some(FreewheelKind::WithoutRecovery);
+    }
+    // Nodes that the current of an event leaves and enters.
+    let ends = |x: &SwitchingEvent| {
+        let el = &c.elements[x.element];
+        if x.current >= 0.0 {
+            (el.a, el.b)
+        } else {
+            (el.b, el.a)
+        }
+    };
+    // The nodes joined with `node`; empty for a rail.
+    let joined = |node: NodeId| {
+        let mut nodes = vec![node];
+        let mut k = 0;
+        while let Some(&at) = nodes.get(k) {
+            for el in c.elements.iter().filter(|x| x.a == at || x.b == at) {
+                match el.kind {
+                    ElementKind::VoltageSource(_)
+                    | ElementKind::Capacitor { .. }
+                    | ElementKind::NonlinearCapacitor { .. } => return Vec::new(),
+                    ElementKind::Resistor { r } if r * e.current.abs() < 0.05 * e.voltage.abs() => {
+                        let other = if el.a == at { el.b } else { el.a };
+                        if !nodes.contains(&other) {
+                            nodes.push(other);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            k += 1;
+        }
+        nodes
+    };
+    let (from, to) = ends(e);
+    let (from, to) = (joined(from), joined(to));
+    let near = |x: &&&SwitchingEvent| from.contains(&ends(x).0) || to.contains(&ends(x).1);
+    let partners: Vec<_> = off.iter().filter(near).copied().collect();
+    let mut found = if partners.is_empty() { off } else { partners }
+        .into_iter()
+        .map(|x| kinds[x.element]);
+    let kind = found.next()??;
+    found.all(|k| k == Some(kind)).then_some(kind)
+}
+
+impl DeviceSpec {
+    /// Kind of this device as freewheeling device. A body diode without a statement of its own is that of its
+    /// MOSFET.
+    pub(super) fn freewheel_kind(&self) -> Option<FreewheelKind> {
+        let diode = self.diode.as_ref().and_then(|(_, d)| d.freewheel_kind());
+        diode.or(match &self.switch {
+            Some((_, SwitchModel::Mosfet(m))) => Some(m.freewheel_kind()),
+            _ => None,
+        })
+    }
+}
+
 impl SwitchModel {
     /// Reference current (A) and voltage (V) of the switching energies.
     pub(super) fn reference_point(&self) -> (f64, f64) {
@@ -262,17 +383,38 @@ impl SwitchModel {
         }
     }
 
-    /// Energy (J) of one hard turn-on (`on`) or turn-off at the current `i` in A and the voltage `v` in
-    /// V, at `t_j` in °C.
-    pub(super) fn switching_energy(&self, on: bool, i: f64, v: f64, t_j: f64) -> Result<f64> {
+    /// Energy (J) of one hard turn-on at the current `i` in A and the voltage `v` in V, at `t_j` in °C, with a
+    /// freewheeling device of the kind `freewheel` (`None`: unknown; not used for an IGBT).
+    pub(super) fn turn_on_energy(
+        &self,
+        i: f64,
+        v: f64,
+        t_j: f64,
+        freewheel: Option<FreewheelKind>,
+    ) -> Result<f64> {
         match self {
             SwitchModel::Mosfet(m) => {
-                let (e_on, e_off) = m.switching_energies(t_j)?;
-                let e_ref = if on { e_on } else { e_off };
-                Ok(e_ref * (i / m.i_ref) * (v / m.v_ref))
+                Ok(m.turn_on_energy(t_j, freewheel)? * (i / m.i_ref) * (v / m.v_ref))
             }
-            SwitchModel::Igbt(g) if on => g.e_on(i, v, t_j),
+            SwitchModel::Igbt(g) => g.e_on(i, v, t_j),
+        }
+    }
+
+    /// Energy (J) of one hard turn-off, arguments as [`Self::turn_on_energy`].
+    pub(super) fn turn_off_energy(&self, i: f64, v: f64, t_j: f64) -> Result<f64> {
+        match self {
+            SwitchModel::Mosfet(m) => {
+                Ok(m.switching_energies(t_j)?.1 * (i / m.i_ref) * (v / m.v_ref))
+            }
             SwitchModel::Igbt(g) => g.e_off(i, v, t_j),
+        }
+    }
+
+    /// How E_on fits a freewheeling device of the kind `freewheel`; `None` for an IGBT.
+    pub(super) fn turn_on_basis(&self, freewheel: Option<FreewheelKind>) -> Option<TurnOnBasis> {
+        match self {
+            SwitchModel::Mosfet(m) => Some(m.turn_on_basis(freewheel)),
+            SwitchModel::Igbt(_) => None,
         }
     }
 
@@ -324,12 +466,25 @@ pub(super) fn prepare(
             i_min,
         }
     };
+    let mut kinds = vec![None; c.elements.len()];
+    for d in devices {
+        let (js, jd) = device_elements(c, d)?;
+        for j in [js, jd].into_iter().flatten() {
+            kinds[j] = d.freewheel_kind();
+        }
+    }
     let events = |j: usize, diode: bool, v_com: Option<f64>| {
         let mut hard: HardEvents = (Vec::new(), Vec::new());
-        let of_element = res.events.iter().filter(|e| e.element == j);
-        for e in of_element.filter(|e| e.t >= t_a && e.t < t_b) {
-            if let Some(x) = hard_event(e, diode, res.abs_tol, v_com) {
-                if e.on { &mut hard.0 } else { &mut hard.1 }.push(x);
+        let of_element = res.events.iter().enumerate();
+        let of_element = of_element.filter(|(_, e)| e.element == j);
+        for (n, e) in of_element.filter(|(_, e)| e.t >= t_a && e.t < t_b) {
+            if let Some((i, v)) = hard_event(e, diode, res.abs_tol, v_com) {
+                if e.on {
+                    let kind = freewheel_at(c, &res.events, n, res.abs_tol, &kinds);
+                    hard.0.push((i, v, kind));
+                } else {
+                    hard.1.push((i, v));
+                }
             }
         }
         hard
@@ -541,16 +696,22 @@ impl Prepared {
         let mut elements = Vec::new();
         for ((spec, sp, se, dp, de, e_oss), &t) in self.devices.iter().zip(t_j) {
             let mut l = Losses::default();
+            let mut turn_on = None;
             if let Some((n, model)) = &spec.switch {
                 model.check_forward(n, sp.i_min, self.abs_tol)?;
                 let (v_0, r) = model.on_state(t)?;
                 let conduction = (v_0 * sp.q + r * sp.i2t) / tp;
                 let mut e = 0.0;
-                for (on, events) in [(true, &se.0), (false, &se.1)] {
-                    for &(i, v) in events {
-                        e += model.switching_energy(on, i, v, t)?;
-                    }
+                let mut on = TurnOnEnergies::default();
+                for &(i, v, kind) in &se.0 {
+                    let e_on = model.turn_on_energy(i, v, t, kind)?;
+                    on.add(model.turn_on_basis(kind), e_on);
+                    e += e_on;
                 }
+                for &(i, v) in &se.1 {
+                    e += model.turn_off_energy(i, v, t)?;
+                }
+                turn_on = on.worst(e);
                 // Capacitive turn-on after an incomplete ZVS transition (C_oss).
                 let switching = (e + e_oss.iter().sum::<f64>()) / tp;
                 l.conduction += conduction;
@@ -586,6 +747,7 @@ impl Prepared {
             devices.push(DeviceLosses {
                 name: spec.name.clone(),
                 losses: l,
+                turn_on,
             });
         }
         let losses = CircuitLosses {
@@ -700,4 +862,36 @@ pub fn circuit_losses_coupled(
         t_j: r.t_j,
         iterations: r.iterations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two partners of different kinds: the misfit with most of the energy counts, not the one named last in the enum.
+    #[test]
+    fn the_largest_misfit_is_reported() {
+        use TurnOnBasis::*;
+        let worst = |energies: &[(TurnOnBasis, f64)]| {
+            let mut on = TurnOnEnergies::default();
+            for (b, e) in energies {
+                on.add(Some(*b), *e);
+            }
+            on.worst(1.0)
+        };
+        assert_eq!(worst(&[(TooHigh, 0.01), (TooLow, 0.9)]), Some(TooLow));
+        assert_eq!(
+            worst(&[(IncludesRecovery, 0.9), (TooHigh, 0.01)]),
+            Some(TooHigh)
+        );
+        assert_eq!(
+            worst(&[(NoRecovery, 0.9), (NotStated, 0.1)]),
+            Some(NotStated)
+        );
+        assert_eq!(
+            worst(&[(NoRecovery, 0.9), (TooHigh, 1e-4)]),
+            Some(NoRecovery)
+        );
+        assert_eq!(worst(&[(TooHigh, 1e-4)]), None);
+    }
 }

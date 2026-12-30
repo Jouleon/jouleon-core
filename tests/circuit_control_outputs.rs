@@ -364,6 +364,7 @@ fn the_controller_reads_the_junction_temperature() {
         r_f_ref: 4e-3,
         r_f_tc: 0.0,
         e_rec_ref: 0.0,
+        recovery: None,
         e_scaling: EnergyScaling::linear(100.0, 600.0, 25.0),
     };
     let devices = [DeviceSpec {

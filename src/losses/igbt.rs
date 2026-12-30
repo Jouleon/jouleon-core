@@ -420,6 +420,11 @@ pub struct DiodeParams {
     pub r_f_tc: f64,
     /// Reverse-recovery energy E_rec at the test point of `e_scaling` in J. Range: ≥ 0.
     pub e_rec_ref: f64,
+    /// Whether the diode has a recovery, for the turn-on energy of the switch that commutates with it
+    /// ([`super::turn_on`]). `None` (default, omitted in files): it has one if `e_rec_ref` > 0, else unknown. A
+    /// diode without recovery has `e_rec_ref` = 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<super::FreewheelKind>,
     /// Test conditions and scaling law of `e_rec_ref`.
     pub e_scaling: EnergyScaling,
 }
@@ -439,6 +444,7 @@ impl DiodeParams {
             r_f_ref: m.r_ds_on_25,
             r_f_tc: m.r_ds_on_tc,
             e_rec_ref: 0.0,
+            recovery: Some(m.freewheel_kind()),
             e_scaling: EnergyScaling::linear(m.i_ref, m.v_ref, 25.0),
         }
     }
@@ -451,6 +457,12 @@ impl DiodeParams {
         check_non_negative("r_f_ref", self.r_f_ref)?;
         check_finite("r_f_tc", self.r_f_tc)?;
         check_non_negative("e_rec_ref", self.e_rec_ref)?;
+        if self.recovery == Some(super::FreewheelKind::WithoutRecovery) && self.e_rec_ref > 0.0 {
+            return Err(Error::InvalidParameter(format!(
+                "a diode without recovery needs e_rec_ref = 0, got {} J",
+                self.e_rec_ref
+            )));
+        }
         self.e_scaling.validate()
     }
 
@@ -536,6 +548,7 @@ mod tests {
             r_f_ref: 0.008,
             r_f_tc: 0.002,
             e_rec_ref: 1e-3,
+            recovery: None,
             e_scaling: EnergyScaling {
                 i_ref: 100.0,
                 v_ref: 600.0,

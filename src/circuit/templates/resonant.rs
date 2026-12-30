@@ -252,6 +252,7 @@ impl Spec<'_> {
             r_f_ref: r_25,
             r_f_tc: tc,
             e_rec_ref: 0.0,
+            recovery: None,
             e_scaling: EnergyScaling::linear(1.0, v, 25.0),
         };
         Ok(DeviceSpec {

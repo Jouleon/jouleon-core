@@ -47,6 +47,7 @@ fn gan() -> MosfetParams {
         v_ref: 400.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     }
 }
 
@@ -61,6 +62,7 @@ fn si() -> MosfetParams {
         v_ref: 50.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     }
 }
 
@@ -922,6 +924,7 @@ fn body_diode() -> jouleon_core::losses::DiodeParams {
         r_f_ref: 1e-3,
         r_f_tc: 0.0,
         e_rec_ref: 0.0,
+        recovery: None,
         e_scaling: jouleon_core::losses::EnergyScaling::linear(10.0, 400.0, 25.0),
     }
 }

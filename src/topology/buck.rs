@@ -9,7 +9,7 @@ use crate::losses::magnetics::{
 };
 use crate::losses::{
     dc_bias_warnings, CurrentSpectrum, InductorLosses, InductorParams, LossTotal, LossWarning,
-    Losses, MosfetParams, SteinmetzFitRange,
+    Losses, MosfetParams, SteinmetzFitRange, TurnOnBasis,
 };
 use crate::thermal::{SharedHeatsink, SharedHeatsinkTemperatures};
 use crate::{Error, Result};
@@ -129,6 +129,20 @@ impl BuckOperatingPoint {
         }
     }
 
+    /// How the turn-on energies of (high side, low side) fit the freewheeling device; `None` for a switch
+    /// without a hard turn-on ([`HardSwitchedCurrents::turn_on_basis`]). Errors as [`Self::validate`].
+    pub fn turn_on_basis(
+        &self,
+        hs: &MosfetParams,
+        ls: &MosfetParams,
+    ) -> Result<(Option<TurnOnBasis>, Option<TurnOnBasis>)> {
+        self.validate()?;
+        let half = self.i_ripple / 2.0;
+        let i =
+            HardSwitchedCurrents::from_commutation_currents(self.i_out - half, self.i_out + half)?;
+        Ok(i.turn_on_basis(hs, ls))
+    }
+
     /// Loss formulas of [`Self::losses`] for already validated inputs.
     fn losses_unchecked(
         &self,
@@ -183,6 +197,7 @@ mod tests {
             v_ref: 48.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         }
     }
 
@@ -229,6 +244,7 @@ mod tests {
             v_ref: 50.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         }
     }
 
@@ -494,6 +510,7 @@ mod coupled_tests {
             v_ref: 48.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         };
         let op = BuckOperatingPoint {
             v_in: 48.0,
@@ -519,6 +536,7 @@ mod coupled_tests {
             v_ref: 48.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         };
         let op = BuckOperatingPoint {
             v_in: 48.0,

@@ -130,7 +130,8 @@ use std::f64::consts::PI;
 use serde::{Deserialize, Serialize};
 
 use crate::coupling::{solve_network_coupled, FixedPointOptions};
-use crate::losses::{Losses, MosfetParams};
+use crate::losses::turn_on::is_hard_turn_on;
+use crate::losses::{Losses, MosfetParams, TurnOnBasis};
 use crate::thermal::{SharedHeatsink, SharedHeatsinkTemperatures, ThermalNetwork};
 use crate::{Error, Result};
 
@@ -210,6 +211,9 @@ pub struct ResonantSwitch {
     /// Current at the turn-off in A, drain to source: [`ResonantFha::i_turn_off`] (> 0: hard
     /// turn-off) for the driving bridge, 0 for the receiving bridge.
     pub i_turn_off: f64,
+    /// How E_on fits the freewheeling device, the other switch of the leg; `None` without a hard turn-on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_on: Option<TurnOnBasis>,
     /// Conduction and switching loss in W.
     pub losses: Losses,
 }
@@ -799,10 +803,15 @@ impl Tank {
             };
             let i_rms = i_winding / 2f64.sqrt();
             let driving = primary != reverse;
+            let mut turn_on = None;
             let (i_on, i_off, sw) = if driving {
                 // Turn-off loss for a forward current, hard turn-on loss for a forward
                 // current at turn-on (capacitive operation, φ < 0); module docs.
-                let (e_on, e_off) = fet.switching_energies(t)?;
+                // The other switch of the leg (positions k and k ^ 1) is the freewheeling device.
+                let other = switches.get(k ^ 1).map(MosfetParams::freewheel_kind);
+                let e_on = fet.turn_on_energy(t, other)?;
+                turn_on = is_hard_turn_on(s.i_on, s.i_off).then(|| fet.turn_on_basis(other));
+                let (_, e_off) = fet.switching_energies(t)?;
                 let e = e_off * s.i_off.max(0.0) + e_on * s.i_on.max(0.0);
                 let hard = self.f_sw * e / fet.i_ref * (v / fet.v_ref);
                 (s.i_on, s.i_off, hard + self.f_sw * s.e_oss)
@@ -813,6 +822,7 @@ impl Tank {
                 i_rms,
                 i_turn_on: i_on,
                 i_turn_off: i_off,
+                turn_on,
                 losses: Losses {
                     conduction: fet.conduction_loss(i_rms, t),
                     switching: sw,

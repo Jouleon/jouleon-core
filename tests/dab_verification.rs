@@ -46,6 +46,7 @@ fn sic() -> MosfetParams {
         v_ref: 800.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     }
 }
 
@@ -60,6 +61,7 @@ fn gan() -> MosfetParams {
         v_ref: 400.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     }
 }
 

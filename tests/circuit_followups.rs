@@ -236,6 +236,7 @@ fn element_loss_breakdown_matches_closed_form() {
         v_ref: 50.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     };
     let dm = DiodeParams {
         t_j_ref: 25.0,
@@ -244,6 +245,7 @@ fn element_loss_breakdown_matches_closed_form() {
         r_f_ref: r_f,
         r_f_tc: 0.004,
         e_rec_ref: 20e-6,
+        recovery: None,
         e_scaling: EnergyScaling::linear(25.0, 40.0, 25.0),
     };
     let mut c = Circuit::new();
@@ -316,6 +318,7 @@ fn periodic_result_breakdown_sums_to_device_losses() {
         v_ref: 50.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     };
     let body = DiodeParams {
         t_j_ref: 25.0,
@@ -324,6 +327,7 @@ fn periodic_result_breakdown_sums_to_device_losses() {
         r_f_ref: 5e-3,
         r_f_tc: 0.004,
         e_rec_ref: 20e-6,
+        recovery: None,
         e_scaling: EnergyScaling::linear(50.0, 50.0, 25.0),
     };
     let dev = TemplateDevice::Mosfet {

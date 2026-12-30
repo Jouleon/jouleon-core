@@ -269,6 +269,7 @@ mod tests {
             v_ref: 50.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         }
     }
 

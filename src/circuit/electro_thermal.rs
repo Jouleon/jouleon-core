@@ -287,6 +287,7 @@ mod tests {
             v_ref: 1.0,
             e_on_tc: 0.0,
             e_off_tc: 0.0,
+            freewheel: Default::default(),
         }
     }
 
@@ -372,6 +373,7 @@ mod tests {
             r_f_ref: 0.02,
             r_f_tc: 0.004,
             e_rec_ref: 0.0,
+            recovery: None,
             e_scaling: EnergyScaling::linear(1.0, 1.0, 25.0),
         };
         let mut c = Circuit::new();

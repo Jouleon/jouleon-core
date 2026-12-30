@@ -388,6 +388,7 @@ mod tests {
             r_f_ref: 0.006,
             r_f_tc: 0.0,
             e_rec_ref: 4e-3,
+            recovery: None,
             e_scaling: EnergyScaling::linear(150.0, 600.0, 125.0),
         }
     }

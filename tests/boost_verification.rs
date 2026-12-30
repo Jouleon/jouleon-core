@@ -54,6 +54,7 @@ fn example_mosfet(r: f64) -> MosfetParams {
         v_ref: 50.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     }
 }
 
@@ -67,6 +68,7 @@ fn example_diode(v_f0: f64, r_f: f64) -> DiodeParams {
         r_f_ref: r_f,
         r_f_tc: 0.0,
         e_rec_ref: 30e-6,
+        recovery: None,
         e_scaling: EnergyScaling::linear(10.0, 50.0, 25.0),
     }
 }

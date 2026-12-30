@@ -169,6 +169,7 @@ impl TemplateDevice {
                     v_ref: 1.0,
                     e_on_tc: 0.0,
                     e_off_tc: 0.0,
+                    freewheel: Default::default(),
                 };
                 DeviceSpec {
                     name: name.into(),

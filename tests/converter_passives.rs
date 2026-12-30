@@ -586,6 +586,7 @@ fn small_fet() -> MosfetParams {
         v_ref: 100.0,
         e_on_tc: 0.0,
         e_off_tc: 0.0,
+        freewheel: Default::default(),
     }
 }
 
@@ -597,6 +598,7 @@ fn small_diode() -> DiodeParams {
         r_f_ref: 1e-4,
         r_f_tc: 0.0,
         e_rec_ref: 0.0,
+        recovery: None,
         e_scaling: EnergyScaling::linear(10.0, 100.0, 25.0),
     }
 }
