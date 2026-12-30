@@ -26,6 +26,11 @@
 //!    symmetric ordering, so the fill stays close to the one predicted by the ordering; the
 //!    pivot sequence is recomputed every time, so a switch going from r_on to r_off cannot
 //!    spoil the pivots of an earlier factorisation.
+//! 3. **Refactorisation** ([`SparseLu::refactor`]), for the event steps of one switch state, whose
+//!    matrices differ only in the step length: new values in the pattern and the pivot sequence of
+//!    earlier factors, without the depth-first search and the choice of the pivots (the
+//!    refactorisation of Algorithm 907). Every pivot must still pass a threshold test;
+//!    otherwise the caller factorises anew as in 2.
 //!
 //! If the fill-reducing order meets a pivot below the singularity tolerance, the matrix is
 //! factorised once more in the natural order with plain partial pivoting, which is the pivot
@@ -51,8 +56,9 @@ const PIVOT_TOL: f64 = 0.1;
 
 /// Pivot threshold (1) used when numerically refactoring with an existing pivot order
 /// ([`SparseLu::refactor`]); if a pivot falls below this fraction of its column's largest
-/// candidate, the caller falls back to full partial pivoting.
-const REFACTOR_PIVOT_TOL: f64 = 0.01;
+/// candidate, the caller falls back to full partial pivoting. The same value as for fresh factors,
+/// so that both have the same bound on the element growth.
+const REFACTOR_PIVOT_TOL: f64 = PIVOT_TOL;
 
 /// Square sparse matrix assembled by element stamps (units are those of the system).
 ///
@@ -764,7 +770,7 @@ impl SparseLu {
     }
 
     /// Numerically refactorises `a` in place reusing the existing sparsity pattern and pivot
-    /// order `(p, q, l_idx, u_idx)` with zero heap allocations (KLU-style refactor).
+    /// order `(p, q, l_idx, u_idx)` with zero heap allocations (module docs, 3).
     ///
     /// Returns `Ok(true)` if the existing pivot sequence stayed well-conditioned (every pivot
     /// `> tol` and `≥ REFACTOR_PIVOT_TOL · amax`), or `Ok(false)` if the caller should fall back
@@ -1618,6 +1624,92 @@ mod tests {
             factor_triplets(2, &blow_up, &[0, 1], 1e-300, 0.0),
             Err(Error::NonFinite(_))
         ));
+    }
+
+    /// Refactored factors must solve about as accurately as fresh ones in the use they are made for: the
+    /// step system of one switch state, whose capacitor conductances 2C/h change with the step length
+    /// (here by up to 6 decades between two systems) and whose resistances stay. Measure: the
+    /// componentwise backward error max_i |b − A·x|_i / (|A|·|x| + |b|)_i (Oettli & Prager 1964; Higham,
+    /// *Accuracy and Stability of Numerical Algorithms*, 2nd ed., Theorem 7.3), which needs no exact
+    /// solution. Both kinds of factors pass the same pivot threshold, so the worst error over all systems
+    /// must be of the same size; the factor 10 is the element growth that the threshold allows in one step.
+    #[test]
+    fn refactored_factors_solve_with_a_small_backward_error() {
+        // SplitMix64 (Steele, Lea, Flood, OOPSLA 2014).
+        let mut state = 7_u64;
+        let mut unit = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let backward_error = |a: &SparseMatrix, x: &[f64], b: &[f64]| {
+            a.rows.iter().zip(b).fold(0.0_f64, |worst, (row, &b)| {
+                let (r, s) = row.iter().fold((b, b.abs()), |(r, s), &(j, v)| {
+                    (r - v * x[j], s + (v * x[j]).abs())
+                });
+                worst.max(r.abs() / s)
+            })
+        };
+        let (mut worst, mut worst_fresh) = (0.0_f64, 0.0_f64);
+        let (mut reused, mut refused) = (0, 0);
+        for _ in 0..200 {
+            // A random connected network; every other branch a capacitor, conductances over 10 decades.
+            let n = 10 + (unit() * 40.0) as usize;
+            let mut branches = Vec::new();
+            for i in 1..2 * n {
+                let (p, q) = if i < n {
+                    (i, (unit() * i as f64) as usize)
+                } else {
+                    let p = (unit() * n as f64) as usize;
+                    (p, (p + 1 + (unit() * (n - 1) as f64) as usize) % n)
+                };
+                branches.push((p, q, 10_f64.powf(10.0 * unit() - 7.0), unit() < 0.5));
+            }
+            // Node 0 on an ideal voltage source, a leakage to ground everywhere.
+            let mut a = SparseMatrix::new(n + 1);
+            let mut lu: Option<SparseLu> = None;
+            for _ in 0..12 {
+                let per_h = 10_f64.powf(6.0 * unit() - 3.0);
+                a.clear_values();
+                for i in 0..n {
+                    a.add(i, i, 1e-9);
+                }
+                for &(p, q, g, capacitor) in &branches {
+                    let g = if capacitor { g * per_h } else { g };
+                    a.add(p, p, g);
+                    a.add(q, q, g);
+                    a.add(p, q, -g);
+                    a.add(q, p, -g);
+                }
+                a.add(0, n, 1.0);
+                a.add(n, 0, 1.0);
+                let b: Vec<f64> = (0..=n).map(|_| 2.0 * unit() - 1.0).collect();
+                let fresh = SparseLu::factor(&mut a).unwrap();
+                let Some(f) = lu.as_mut() else {
+                    lu = Some(fresh);
+                    continue;
+                };
+                if !f.refactor(&mut a).unwrap() {
+                    refused += 1;
+                    lu = Some(fresh);
+                    continue;
+                }
+                reused += 1;
+                worst = worst.max(backward_error(&a, &f.solve(&b).unwrap(), &b));
+                worst_fresh = worst_fresh.max(backward_error(&a, &fresh.solve(&b).unwrap(), &b));
+            }
+        }
+        assert!(
+            worst <= 10.0 * worst_fresh,
+            "backward error {worst:e}, fresh factors {worst_fresh:e}"
+        );
+        // Both ways were taken.
+        assert!(
+            reused > 100 && refused > 100,
+            "{reused} reused, {refused} refused"
+        );
     }
 
     #[test]
