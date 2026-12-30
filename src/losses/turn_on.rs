@@ -4,8 +4,7 @@
 //! device that carried the load current before. A datasheet measures E_on in a double-pulse test with a
 //! freewheeling diode, usually the body diode of the same part. E_on then contains the loss of that recovery
 //! current in the switch. With a SiC Schottky diode or a GaN HEMT as freewheeling device there is no stored
-//! charge, and E_on is smaller: a datasheet that gives both values (e.g. C3M0040120K, Rev. 3, p. 3) shows a
-//! factor of more than two at 175 °C.
+//! charge, and E_on is smaller. Some datasheets of SiC MOSFETs give both values.
 //!
 //! # Model
 //!
@@ -16,8 +15,8 @@
 //! The difference is **not** calculated from the recovery charge Q_rr. The supply delivers V·Q_rr for the charge
 //! itself and, while the diode recovers, the load current for longer at the full voltage. A part of it becomes heat
 //! in the diode, the tests for Q_rr and for E_on have different slopes di/dt, and Q_rr of a SiC MOSFET contains the
-//! charge of its output capacitance. For datasheets that state all
-//! values the measured difference is between half and one and a half times V·Q_rr.
+//! charge of its output capacitance. The
+//! double-pulse simulation in `tests/turn_on_freewheel.rs` shows both shares, in the switch and in the diode.
 //!
 //! The recovery energy E_rec of a diode ([`super::DiodeParams::e_rec_ref`]) is the heat in the diode. It is not
 //! part of E_on, which is measured at the switch: a rectifier with its own E_rec is a device with recovery, and
