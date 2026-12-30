@@ -101,7 +101,7 @@ pub struct DeviceLosses {
     pub name: String,
     /// Conduction (switch + diode) and switching (E_on + E_off + E_rec) loss in W.
     pub losses: Losses,
-    /// How E_on of a MOSFET fits its freewheeling device, the worst case of the window. `None`: no hard turn-on
+    /// How E_on of a MOSFET fits its freewheeling device, the misfit with the most energy in the window. `None`: no hard turn-on
     /// with a noticeable energy or no MOSFET.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_on: Option<TurnOnBasis>,
@@ -281,12 +281,17 @@ impl TurnOnEnergies {
 }
 
 /// Kind of the device that hands its current over to the switch turning on at `events[n]`: of the devices that
-/// turn off with a current at the same instant, the one at a common node whose current has the same direction
-/// there (it gave the current of that node to this switch). A node with a voltage source or a capacitor takes any
-/// current, so that another leg on the same rail can turn off at this instant as well: a device at a node without them
-/// comes first. Without a common node, e.g. with a stray inductance between the two, all of them have to be of
-/// one kind. `None` if the data of the device do not say. If no device turns off, e.g. with a resistive load,
-/// there is no recovery. `kinds` holds the kind per element of `c`.
+/// turn off with a current at the same instant, the one at the commutation node whose current has the same
+/// direction there (it gave the current of that node to this switch).
+///
+/// Nodes joined by a small resistor (a shunt, a line) are one node: its voltage drop at the current of the event is
+/// below 5 % of the blocking voltage. A node with a voltage source or a capacitor is a rail and takes any current:
+/// another leg on it can turn off at this instant as well, so it does not name the partner. If no device turns off
+/// at a node of the switch that is no rail, the partner is behind an impedance or a transformer, and all devices that turn off have
+/// to be of one kind.
+///
+/// `None` if the data of the device do not say, or if they differ. If no device turns off, e.g. with a resistive
+/// load, there is no recovery. `kinds` holds the kind per element of `c`.
 pub(super) fn freewheel_at(
     c: &Circuit,
     events: &[SwitchingEvent],
@@ -300,6 +305,9 @@ pub(super) fn freewheel_at(
         .take_while(|x| x.t == e.t)
         .filter(|x| !x.on && x.element != e.element && x.current.abs() > abs_tol)
         .collect();
+    if off.is_empty() {
+        return Some(FreewheelKind::WithoutRecovery);
+    }
     // Nodes that the current of an event leaves and enters.
     let ends = |x: &SwitchingEvent| {
         let el = &c.elements[x.element];
@@ -309,32 +317,36 @@ pub(super) fn freewheel_at(
             (el.b, el.a)
         }
     };
-    let (from, to) = ends(e);
-    if off.is_empty() {
-        return Some(FreewheelKind::WithoutRecovery);
-    }
-    let stiff = |node: NodeId| {
-        c.elements.iter().any(|e| {
-            let holds_voltage = matches!(
-                e.kind,
-                ElementKind::VoltageSource(_)
+    // The nodes joined with `node`; empty for a rail.
+    let joined = |node: NodeId| {
+        let mut nodes = vec![node];
+        let mut k = 0;
+        while let Some(&at) = nodes.get(k) {
+            for el in c.elements.iter().filter(|x| x.a == at || x.b == at) {
+                match el.kind {
+                    ElementKind::VoltageSource(_)
                     | ElementKind::Capacitor { .. }
-                    | ElementKind::NonlinearCapacitor { .. }
-            );
-            holds_voltage && (e.a == node || e.b == node)
-        })
+                    | ElementKind::NonlinearCapacitor { .. } => return Vec::new(),
+                    ElementKind::Resistor { r } if r * e.current.abs() < 0.05 * e.voltage.abs() => {
+                        let other = if el.a == at { el.b } else { el.a };
+                        if !nodes.contains(&other) {
+                            nodes.push(other);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            k += 1;
+        }
+        nodes
     };
-    let at = |nodes: (bool, bool)| -> Vec<&SwitchingEvent> {
-        let near =
-            |x: &&&SwitchingEvent| (nodes.0 && ends(x).0 == from) || (nodes.1 && ends(x).1 == to);
-        off.iter().filter(near).copied().collect()
-    };
-    let candidates = [
-        at((!stiff(from), !stiff(to))),
-        at((true, true)),
-        off.clone(),
-    ];
-    let mut found = (candidates.iter().find(|x| !x.is_empty())?.iter()).map(|x| kinds[x.element]);
+    let (from, to) = ends(e);
+    let (from, to) = (joined(from), joined(to));
+    let near = |x: &&&SwitchingEvent| from.contains(&ends(x).0) || to.contains(&ends(x).1);
+    let partners: Vec<_> = off.iter().filter(near).copied().collect();
+    let mut found = if partners.is_empty() { off } else { partners }
+        .into_iter()
+        .map(|x| kinds[x.element]);
     let kind = found.next()??;
     found.all(|k| k == Some(kind)).then_some(kind)
 }

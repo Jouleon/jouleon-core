@@ -240,7 +240,7 @@ struct Device<'a> {
     v_block: f64,
     /// Energies (J) in the averaging window, by [`Heat`].
     energies: [f64; 4],
-    /// Worst fit of E_on to the freewheeling device in the averaging window.
+    /// Fit of E_on to the freewheeling device in the averaging window.
     turn_on: TurnOnEnergies,
 }
 

@@ -456,48 +456,64 @@ fn spec(name: &str, switch: Option<MosfetParams>, diode: Option<DiodeParams>) ->
 /// Two phases on the same rails, half a period apart. At a duty cycle of 0.5 the switch of one phase turns off at the
 /// instant at which that of the other turns on; the freewheeling device is still the diode of the own phase. By hand,
 /// boost 400 → 800 V and buck 800 → 400 V with 20 A per phase: 15 W as in the drawn boost above, at every duty cycle.
+/// Resistors of 2 mΩ (0.04 V at 20 A) at the switch, at the diode or as a common shunt of both phases change nothing.
 #[test]
 fn interleaved_phases_find_their_own_diode() {
     let gnd = NodeId::GROUND;
-    for boost in [true, false] {
-        for duty in [0.48, 0.5] {
-            let mut c = Circuit::new();
-            let (low, high) = (c.add_node("low"), c.add_node("high"));
-            c.voltage_source("Vlow", low, gnd, Waveform::Dc { value: 400.0 });
-            c.voltage_source("Vhigh", high, gnd, Waveform::Dc { value: 800.0 });
-            for (k, phase) in [(1, 0.0), (2, 0.5)] {
-                let sw = c.add_node(&format!("sw{k}"));
-                let gate = Pwm {
-                    phase,
-                    ..Pwm::new(1e5, duty)
-                };
-                let (l, q, d) = (format!("L{k}"), format!("Q{k}"), format!("D{k}"));
-                if boost {
-                    c.inductor(&l, low, sw, 0.1, 20.0);
-                    c.switch(&q, sw, gnd, 1e-6, 1e8, gate);
-                    c.diode(&d, sw, high, 1e-6, 1e8, 0.0);
-                } else {
-                    c.inductor(&l, sw, low, 0.1, 20.0);
-                    c.switch(&q, high, sw, 1e-6, 1e8, gate);
-                    c.diode(&d, gnd, sw, 1e-6, 1e8, 0.0);
-                }
+    let variants = [true, false].map(|boost| {
+        let at = [None, Some("switch"), Some("diode"), Some("shunt")];
+        at.map(|r| [0.48, 0.5].map(|duty| (boost, r, duty)))
+    });
+    for (boost, r_at, duty) in variants.into_iter().flatten().flatten() {
+        let mut c = Circuit::new();
+        let via = |c: &mut Circuit, place: &str, node: NodeId| {
+            if r_at != Some(place) {
+                return node;
             }
-            for (m, p, basis) in [
-                (sic(), 15.0, TurnOnBasis::NoRecovery),
-                (plain(Some(WithRecovery)), 25.0, TurnOnBasis::TooHigh),
-            ] {
-                let (got, fit) = q1(
-                    &c,
-                    &[
-                        spec("Q1", Some(m.clone()), None),
-                        spec("Q2", Some(m), None),
-                        spec("D1", None, Some(schottky())),
-                        spec("D2", None, Some(schottky())),
-                    ],
-                );
-                close(got, p, 2e-3);
-                assert_eq!(fit, Some(basis), "boost {boost}, duty {duty}");
+            let k = c.elements.len();
+            let n = c.add_node(&format!("n{k}"));
+            c.resistor(&format!("R{k}"), node, n, 2e-3);
+            n
+        };
+        let (low, high) = (c.add_node("low"), c.add_node("high"));
+        c.voltage_source("Vlow", low, gnd, Waveform::Dc { value: 400.0 });
+        c.voltage_source("Vhigh", high, gnd, Waveform::Dc { value: 800.0 });
+        // The rail of both switches.
+        let rail = via(&mut c, "shunt", if boost { gnd } else { high });
+        for (k, phase) in [(1, 0.0), (2, 0.5)] {
+            let sw = c.add_node(&format!("sw{k}"));
+            let gate = Pwm {
+                phase,
+                ..Pwm::new(1e5, duty)
+            };
+            let (l, q, d) = (format!("L{k}"), format!("Q{k}"), format!("D{k}"));
+            let at_q = via(&mut c, "switch", sw);
+            let at_d = via(&mut c, "diode", sw);
+            if boost {
+                c.inductor(&l, low, sw, 0.1, 20.0);
+                c.switch(&q, at_q, rail, 1e-6, 1e8, gate);
+                c.diode(&d, at_d, high, 1e-6, 1e8, 0.0);
+            } else {
+                c.inductor(&l, sw, low, 0.1, 20.0);
+                c.switch(&q, rail, at_q, 1e-6, 1e8, gate);
+                c.diode(&d, gnd, at_d, 1e-6, 1e8, 0.0);
             }
+        }
+        for (m, p, basis) in [
+            (sic(), 15.0, TurnOnBasis::NoRecovery),
+            (plain(Some(WithRecovery)), 25.0, TurnOnBasis::TooHigh),
+        ] {
+            let (got, fit) = q1(
+                &c,
+                &[
+                    spec("Q1", Some(m.clone()), None),
+                    spec("Q2", Some(m), None),
+                    spec("D1", None, Some(schottky())),
+                    spec("D2", None, Some(schottky())),
+                ],
+            );
+            close(got, p, 2e-3);
+            assert_eq!(fit, Some(basis), "boost {boost}, {r_at:?}, duty {duty}");
         }
     }
 }
