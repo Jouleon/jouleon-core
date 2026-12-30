@@ -83,7 +83,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::losses::circuit_losses;
+use super::losses::power_balance;
 use super::lu::Lu;
 use super::monodromy::{newton_matrix, StateMatrices};
 use super::switching::{Run, RunCache, RunEnd, RunSetup};
@@ -363,9 +363,7 @@ impl Integrator<'_, '_> {
             .integrate(&x1, true, Some((&first.end, start)))?
             .waveforms;
         let p = |w: &SwitchingResult, from: f64| -> Result<f64> {
-            Ok(circuit_losses(self.c, w, (from, from + t), &[], &[])?
-                .power
-                .p_dissipated)
+            Ok(power_balance(self.c, w, (from, from + t))?.p_dissipated)
         };
         let dp = relative_change(p(&first.waveforms, 0.0)?, p(&w, start)?);
         w.times.iter_mut().for_each(|s| *s -= start);
@@ -798,7 +796,11 @@ fn shooting(
         // The next failure takes the matrix from finite differences.
         from_matrices &= failures == 0;
         failures += 1;
-        for _ in 0..opts.fallback_periods {
+        if opts.fallback_periods > 0 {
+            for _ in 0..opts.fallback_periods - 1 {
+                x = run.waveforms.final_state;
+                run.waveforms.final_state = int.end_state(&x)?;
+            }
             x = run.waveforms.final_state;
             run = int.integrate(&x, true, None)?;
         }

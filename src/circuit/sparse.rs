@@ -26,6 +26,11 @@
 //!    symmetric ordering, so the fill stays close to the one predicted by the ordering; the
 //!    pivot sequence is recomputed every time, so a switch going from r_on to r_off cannot
 //!    spoil the pivots of an earlier factorisation.
+//! 3. **Refactorisation** ([`SparseLu::refactor`]), for the event steps of one switch state, whose
+//!    matrices differ only in the step length: new values in the pattern and the pivot sequence of
+//!    earlier factors, without the depth-first search and the choice of the pivots (the
+//!    refactorisation of Algorithm 907). Every pivot must still pass a threshold test;
+//!    otherwise the caller factorises anew as in 2.
 //!
 //! If the fill-reducing order meets a pivot below the singularity tolerance, the matrix is
 //! factorised once more in the natural order with plain partial pivoting, which is the pivot
@@ -49,6 +54,12 @@ use crate::{Error, Result};
 /// while keeping the predicted fill. KLU uses 0.001.
 const PIVOT_TOL: f64 = 0.1;
 
+/// Pivot threshold (1) used when numerically refactoring with an existing pivot order
+/// ([`SparseLu::refactor`]); if a pivot falls below this fraction of its column's largest
+/// candidate, the caller falls back to full partial pivoting. The same value as for fresh factors,
+/// so that both have the same bound on the element growth.
+const REFACTOR_PIVOT_TOL: f64 = PIVOT_TOL;
+
 /// Square sparse matrix assembled by element stamps (units are those of the system).
 ///
 /// Entries are stored per row and sorted by column. Once an entry exists it stays in the
@@ -61,6 +72,8 @@ pub(crate) struct SparseMatrix {
     rows: Vec<Vec<(usize, f64)>>,
     /// Symbolic analysis of the current pattern; dropped when an entry is added.
     symbolic: Option<Symbolic>,
+    /// Reusable scratch buffers for equilibration and numeric factorisation.
+    work: FactorWorkspace,
 }
 
 impl SparseMatrix {
@@ -70,6 +83,7 @@ impl SparseMatrix {
             n,
             rows: vec![Vec::new(); n],
             symbolic: None,
+            work: FactorWorkspace::default(),
         }
     }
 
@@ -128,13 +142,33 @@ impl SparseMatrix {
     pub fn to_dense(&self) -> Vec<f64> {
         let n = self.n;
         let mut a = vec![0.0; n * n];
-        for (i, row) in self.rows.iter().enumerate() {
-            for &(j, v) in row {
-                a[i * n + j] = v;
-            }
-        }
+        self.write_dense(&mut a);
         a
     }
+
+    /// Writes a row-major dense copy into `out`, reusing its allocation.
+    pub fn write_dense(&self, out: &mut Vec<f64>) {
+        let n = self.n;
+        out.clear();
+        out.resize(n * n, 0.0);
+        for (i, row) in self.rows.iter().enumerate() {
+            let base = i * n;
+            for &(j, v) in row {
+                out[base + j] = v;
+            }
+        }
+    }
+}
+
+/// Reusable O(n + nnz) workspace kept on [`SparseMatrix`] so repeated factorisations do not
+/// reallocate temporary equilibration and Gilbert–Peierls buffers.
+#[derive(Debug, Clone, Default)]
+struct FactorWorkspace {
+    col_max: Vec<f64>,
+    vals: Vec<f64>,
+    step_of_row: Vec<usize>,
+    x: Vec<f64>,
+    search: ReachSearch,
 }
 
 /// Symbolic analysis of a pattern: fill-reducing ordering and the CSC layout of A.
@@ -151,6 +185,8 @@ struct Symbolic {
     /// Entries of L and U in the last factorisation (capacity hints).
     lnz: usize,
     unz: usize,
+    /// Pattern version of [`SparseMatrix`] at analysis time.
+    version: u64,
 }
 
 impl Symbolic {
@@ -176,6 +212,18 @@ impl Symbolic {
                 next[j] += 1;
             }
         }
+        let mut version = 0xcbf2_9ce4_8422_2325_u64;
+        let mix = |h: &mut u64, v: usize| {
+            *h ^= v as u64;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(&mut version, n);
+        for &p in &col_ptr {
+            mix(&mut version, p);
+        }
+        for &r in &row_idx {
+            mix(&mut version, r);
+        }
         Self {
             q: min_degree_order(a),
             col_ptr,
@@ -183,6 +231,7 @@ impl Symbolic {
             slot,
             lnz: nnz,
             unz: nnz,
+            version,
         }
     }
 }
@@ -240,6 +289,8 @@ fn min_degree_order(a: &SparseMatrix) -> Vec<usize> {
 #[derive(Debug, Clone)]
 pub(crate) struct SparseLu {
     n: usize,
+    /// Pattern version of [`SparseMatrix`] for which these factors were built.
+    pattern_version: u64,
     /// Column order of the factorisation (see [`Symbolic::q`]).
     q: Vec<usize>,
     /// Row of A that is pivot row k.
@@ -252,52 +303,73 @@ pub(crate) struct SparseLu {
     u_ptr: Vec<usize>,
     u_idx: Vec<usize>,
     u_val: Vec<f64>,
-    /// Row scales D_r (powers of two).
+    /// Reciprocal of U's diagonal (1 / U(k, k)) for multiplication in back substitution.
+    u_diag_inv: Vec<f64>,
+    /// Row scales D_r (powers of two), in row order of A.
     row_scale: Vec<f64>,
-    /// Column scales D_c (powers of two).
+    /// Column scales D_c (powers of two), in column order of A.
     col_scale: Vec<f64>,
+    /// Row scales pre-permuted by `p`: `p_row_scale[k] = row_scale[p[k]]`.
+    p_row_scale: Vec<f64>,
+    /// Column scales pre-permuted by `q`: `q_col_scale[k] = col_scale[q[k]]`.
+    q_col_scale: Vec<f64>,
 }
 
-/// Equilibration D_r·A·D_c with power-of-two scales, as in the dense LU: returns D_r, D_c,
-/// the scaled values in the CSC order of `sym` and the singularity tolerance
-/// `n · ε · max|scaled a_ij|`. A zero row or column gives [`Error::SingularMatrix`].
-#[allow(clippy::type_complexity)]
-fn equilibrate(a: &SparseMatrix, sym: &Symbolic) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, f64)> {
-    let n = a.n;
-    let mut row_scale = Vec::with_capacity(n);
-    for row in &a.rows {
+/// Equilibration D_r·A·D_c with power-of-two scales, as in the dense LU: fills `row_scale`,
+/// `col_scale`, and `vals` (in the CSC order of `sym`) using `col_max` as scratch, and returns
+/// the singularity tolerance `n · ε · max|scaled a_ij|`. A zero row or column gives
+/// [`Error::SingularMatrix`].
+fn equilibrate_into(
+    rows: &[Vec<(usize, f64)>],
+    sym: &Symbolic,
+    row_scale: &mut Vec<f64>,
+    col_scale: &mut Vec<f64>,
+    col_max: &mut Vec<f64>,
+    vals: &mut Vec<f64>,
+) -> Result<f64> {
+    let n = rows.len();
+    row_scale.clear();
+    row_scale.reserve(n);
+    for row in rows {
         let m = row.iter().fold(0.0_f64, |m, e| m.max(e.1.abs()));
         if m == 0.0 {
             return Err(Error::SingularMatrix);
         }
         row_scale.push(inv_pow2(m));
     }
-    let mut col_max = vec![0.0_f64; n];
-    for (row, r) in a.rows.iter().zip(&row_scale) {
+    col_max.clear();
+    col_max.resize(n, 0.0);
+    for (row, &r) in rows.iter().zip(row_scale.iter()) {
         for &(j, v) in row {
-            col_max[j] = col_max[j].max((v * r).abs());
+            let a = (v * r).abs();
+            if a > col_max[j] {
+                col_max[j] = a;
+            }
         }
     }
-    let mut col_scale = Vec::with_capacity(n);
-    for &m in &col_max {
+    col_scale.clear();
+    col_scale.reserve(n);
+    for &m in col_max.iter() {
         if m == 0.0 {
             return Err(Error::SingularMatrix);
         }
         col_scale.push(inv_pow2(m));
     }
-    let mut vals = vec![0.0; sym.row_idx.len()];
+    vals.resize(sym.row_idx.len(), 0.0);
     let mut scale = 0.0_f64;
     let mut e = 0;
-    for (row, r) in a.rows.iter().zip(&row_scale) {
+    for (row, &r) in rows.iter().zip(row_scale.iter()) {
         for &(j, v) in row {
             let s = v * r * col_scale[j];
-            scale = scale.max(s.abs());
+            let abs = s.abs();
+            if abs > scale {
+                scale = abs;
+            }
             vals[sym.slot[e]] = s;
             e += 1;
         }
     }
-    let tol = scale * f64::EPSILON * n as f64;
-    Ok((row_scale, col_scale, vals, tol))
+    Ok(scale * f64::EPSILON * n as f64)
 }
 
 /// Read-only CSC view of the equilibrated matrix.
@@ -315,6 +387,7 @@ const NOT_PIVOTAL: usize = usize::MAX;
 /// out-edge list that is still to be followed. The out-edges of a row that became pivot row in
 /// step s are the positions `l_ptr[s] + 1 .. l_ptr[s + 1]` of the row index array of L (the
 /// sub-diagonal entries of column s); a row that is not pivotal yet has an empty range.
+#[derive(Debug, Clone, Copy)]
 struct Frame {
     /// Row of A that is being expanded.
     row: usize,
@@ -344,6 +417,7 @@ struct Frame {
 /// search costs O(reached rows + their edges), which the numeric solve of the same column pays
 /// anyway. The explicit stack replaces recursion: the search depth can reach n (a chain of
 /// elements gives a path through all rows).
+#[derive(Debug, Clone, Default)]
 struct ReachSearch {
     /// Step in which the row was last reached (`usize::MAX`: never). Comparing with the
     /// current step marks a row as visited without clearing the array between steps.
@@ -355,13 +429,14 @@ struct ReachSearch {
 }
 
 impl ReachSearch {
-    /// Work arrays for an n × n matrix (O(n) memory, allocated once per factorisation).
-    fn new(n: usize) -> Self {
-        Self {
-            stamp: vec![usize::MAX; n],
-            stack: Vec::with_capacity(n),
-            finished: Vec::with_capacity(n),
-        }
+    /// Prepares work arrays for an n × n matrix, reusing existing capacity.
+    fn reset(&mut self, n: usize) {
+        self.stamp.clear();
+        self.stamp.resize(n, usize::MAX);
+        self.stack.clear();
+        self.stack.reserve(n);
+        self.finished.clear();
+        self.finished.reserve(n);
     }
 
     /// Fills `finished` with every row reachable from `seeds` in the graph of the finished
@@ -494,12 +569,17 @@ fn choose_pivot(
 ///
 /// Errors: [`Error::SingularMatrix`] when a step has no candidate row or its largest candidate
 /// is at or below `tol`; [`Error::NonFinite`] when the elimination overflows.
+#[allow(clippy::too_many_arguments)]
 fn gilbert_peierls(
     a: Csc<'_>,
     q: &[usize],
     pivot_tol: f64,
     tol: f64,
     hint: (usize, usize),
+    pattern_version: u64,
+    step_of_row: &mut Vec<usize>,
+    search: &mut ReachSearch,
+    x: &mut Vec<f64>,
 ) -> Result<SparseLu> {
     let n = q.len();
     let (l_hint, u_hint) = (hint.0.max(n), hint.1.max(n));
@@ -513,20 +593,23 @@ fn gilbert_peierls(
     let mut u_ptr = Vec::with_capacity(n + 1);
     let mut u_idx = Vec::with_capacity(u_hint);
     let mut u_val = Vec::with_capacity(u_hint);
+    let mut u_diag_inv = Vec::with_capacity(n);
     l_ptr.push(0);
     u_ptr.push(0);
 
     let mut p = Vec::with_capacity(n);
-    let mut step_of_row = vec![NOT_PIVOTAL; n];
-    let mut search = ReachSearch::new(n);
+    step_of_row.clear();
+    step_of_row.resize(n, NOT_PIVOTAL);
+    search.reset(n);
     // Dense work vector indexed by row of A; zero outside the rows of the current step.
-    let mut x = vec![0.0_f64; n];
+    x.clear();
+    x.resize(n, 0.0);
 
     for (k, &col) in q.iter().enumerate() {
         let entries = a.col_ptr[col]..a.col_ptr[col + 1];
 
         // 1. Pattern of x: rows reachable from the non-zeros of A(:, q[k]).
-        search.run(k, &a.row_idx[entries.clone()], &step_of_row, &l_ptr, &l_idx);
+        search.run(k, &a.row_idx[entries.clone()], step_of_row, &l_ptr, &l_idx);
 
         // 2. Values: x = A(:, q[k]), then forward substitution in topological order. When a
         //    pivot row is reached, no column still to be applied can change it, so x_r is
@@ -552,8 +635,9 @@ fn gilbert_peierls(
         }
 
         // 3. Pivot row among the reached rows that are not pivotal yet.
-        let pivot_row = choose_pivot(&search.finished, &x, &step_of_row, col, pivot_tol, tol)?;
+        let pivot_row = choose_pivot(&search.finished, x, step_of_row, col, pivot_tol, tol)?;
         let pivot = x[pivot_row];
+        let inv_pivot = 1.0 / pivot;
 
         // 4. Store column k of L (unit diagonal first) and of U (diagonal last), and clear
         //    the work vector on the reached rows.
@@ -575,6 +659,7 @@ fn gilbert_peierls(
         }
         u_idx.push(k);
         u_val.push(pivot);
+        u_diag_inv.push(inv_pivot);
         step_of_row[pivot_row] = k;
         p.push(pivot_row);
         l_ptr.push(l_idx.len());
@@ -588,6 +673,7 @@ fn gilbert_peierls(
 
     Ok(SparseLu {
         n,
+        pattern_version,
         q: q.to_vec(),
         p,
         l_ptr,
@@ -596,13 +682,16 @@ fn gilbert_peierls(
         u_ptr,
         u_idx,
         u_val,
+        u_diag_inv,
         row_scale: Vec::new(),
         col_scale: Vec::new(),
+        p_row_scale: Vec::new(),
+        q_col_scale: Vec::new(),
     })
 }
 
 impl SparseLu {
-    /// Factorises `a`, reusing (or computing and caching) its symbolic analysis.
+    /// Factorises `a`, reusing (or computing and caching) its symbolic analysis and workspace.
     ///
     /// Errors: [`Error::NonFinite`] for a non-finite entry; [`Error::SingularMatrix`] for a
     /// zero row or column, or when the largest pivot candidate of a column of the equilibrated
@@ -619,15 +708,34 @@ impl SparseLu {
         }
         let sym = a.symbolic.as_ref().expect("analysed above");
 
-        let (row_scale, col_scale, vals, tol) = equilibrate(a, sym)?;
+        let mut row_scale = Vec::with_capacity(n);
+        let mut col_scale = Vec::with_capacity(n);
+        let tol = equilibrate_into(
+            &a.rows,
+            sym,
+            &mut row_scale,
+            &mut col_scale,
+            &mut a.work.col_max,
+            &mut a.work.vals,
+        )?;
 
         let csc = Csc {
             col_ptr: &sym.col_ptr,
             row_idx: &sym.row_idx,
-            vals: &vals,
+            vals: &a.work.vals,
         };
         let hint = (sym.lnz, sym.unz);
-        let res = match gilbert_peierls(csc, &sym.q, PIVOT_TOL, tol, hint) {
+        let res = match gilbert_peierls(
+            csc,
+            &sym.q,
+            PIVOT_TOL,
+            tol,
+            hint,
+            sym.version,
+            &mut a.work.step_of_row,
+            &mut a.work.search,
+            &mut a.work.x,
+        ) {
             Err(Error::SingularMatrix) => {
                 // The fill-reducing order met a pivot at or below the tolerance. LU with
                 // partial pivoting is not rank revealing (Golub & Van Loan §3.4.5): for a
@@ -635,21 +743,153 @@ impl SparseLu {
                 // test depends on the order. Decide with the order of the dense LU (natural
                 // column order, largest pivot), so singularity means the same as before.
                 let natural: Vec<usize> = (0..n).collect();
-                gilbert_peierls(csc, &natural, 1.0, tol, hint)
+                gilbert_peierls(
+                    csc,
+                    &natural,
+                    1.0,
+                    tol,
+                    hint,
+                    sym.version,
+                    &mut a.work.step_of_row,
+                    &mut a.work.search,
+                    &mut a.work.x,
+                )
             }
             r => r,
         };
-        let f = res?;
+        let mut f = res?;
         if let Some(s) = a.symbolic.as_mut() {
             s.lnz = f.l_idx.len();
             s.unz = f.u_idx.len();
         }
-        Ok(Self {
-            n,
-            row_scale,
-            col_scale,
-            ..f
-        })
+        f.p_row_scale = f.p.iter().map(|&i| row_scale[i]).collect();
+        f.q_col_scale = f.q.iter().map(|&j| col_scale[j]).collect();
+        f.row_scale = row_scale;
+        f.col_scale = col_scale;
+        Ok(f)
+    }
+
+    /// Numerically refactorises `a` in place reusing the existing sparsity pattern and pivot
+    /// order `(p, q, l_idx, u_idx)` with zero heap allocations (module docs, 3).
+    ///
+    /// Returns `Ok(true)` if the existing pivot sequence stayed well-conditioned (every pivot
+    /// `> tol` and `≥ REFACTOR_PIVOT_TOL · amax`), or `Ok(false)` if the caller should fall back
+    /// to a full [`Self::factor`] (pattern changed or a pivot became too small).
+    ///
+    /// Errors: [`Error::NonFinite`] for a non-finite input entry; [`Error::SingularMatrix`] for a
+    /// zero row or column. On `Ok(false)` or `Err`, `self` may hold partially overwritten factors
+    /// and must be replaced via [`Self::factor`].
+    pub fn refactor(&mut self, a: &mut SparseMatrix) -> Result<bool> {
+        let n = a.n;
+        if n != self.n {
+            return Ok(false);
+        }
+        if a.rows.iter().flatten().any(|e| !e.1.is_finite()) {
+            return Err(Error::NonFinite("MNA matrix entry".into()));
+        }
+        let Some(sym) = a.symbolic.as_ref() else {
+            return Ok(false);
+        };
+        if sym.version != self.pattern_version {
+            return Ok(false);
+        }
+
+        let tol = equilibrate_into(
+            &a.rows,
+            sym,
+            &mut self.row_scale,
+            &mut self.col_scale,
+            &mut a.work.col_max,
+            &mut a.work.vals,
+        )?;
+
+        let step_of_row = &mut a.work.step_of_row;
+        step_of_row.resize(n, 0);
+        for (k, &row) in self.p.iter().enumerate() {
+            step_of_row[row] = k;
+        }
+        let x = &mut a.work.x;
+        x.clear();
+        x.resize(n, 0.0);
+
+        let col_ptr = &sym.col_ptr;
+        let row_idx = &sym.row_idx;
+        let vals = &a.work.vals;
+
+        for (k, &col) in self.q.iter().enumerate() {
+            for e in col_ptr[col]..col_ptr[col + 1] {
+                x[step_of_row[row_idx[e]]] = vals[e];
+            }
+            let u_start = self.u_ptr[k];
+            let u_diag = self.u_ptr[k + 1] - 1;
+            // `u_idx[u_start..u_diag]` was stored in post-order of `ReachSearch`, so iterating in
+            // reverse visits every reached pivot column in the exact topological order.
+            for &s in self.u_idx[u_start..u_diag].iter().rev() {
+                let x_s = x[s];
+                if x_s == 0.0 {
+                    continue;
+                }
+                for e in self.l_ptr[s] + 1..self.l_ptr[s + 1] {
+                    x[self.l_idx[e]] -= self.l_val[e] * x_s;
+                }
+            }
+
+            let l_start = self.l_ptr[k];
+            let l_end = self.l_ptr[k + 1];
+            let pivot = x[k];
+            let pivot_abs = pivot.abs();
+            let mut amax = pivot_abs;
+            let mut finite = pivot.is_finite();
+            for &s in &self.u_idx[u_start..u_diag] {
+                finite &= x[s].is_finite();
+            }
+            for &r in &self.l_idx[l_start + 1..l_end] {
+                let v = x[r];
+                finite &= v.is_finite();
+                let m = v.abs();
+                if m > amax {
+                    amax = m;
+                }
+            }
+            if !finite || pivot_abs <= tol || pivot_abs < REFACTOR_PIVOT_TOL * amax {
+                for &s in &self.u_idx[u_start..=u_diag] {
+                    x[s] = 0.0;
+                }
+                for &r in &self.l_idx[l_start..l_end] {
+                    x[r] = 0.0;
+                }
+                return Ok(false);
+            }
+
+            for e in u_start..u_diag {
+                let s = self.u_idx[e];
+                self.u_val[e] = std::mem::replace(&mut x[s], 0.0);
+            }
+            self.u_val[u_diag] = pivot;
+            self.u_diag_inv[k] = 1.0 / pivot;
+            x[k] = 0.0;
+
+            self.l_val[l_start] = 1.0;
+            for e in l_start + 1..l_end {
+                let r = self.l_idx[e];
+                let l_val = std::mem::replace(&mut x[r], 0.0) / pivot;
+                if !l_val.is_finite() {
+                    for &rem in &self.l_idx[e + 1..l_end] {
+                        x[rem] = 0.0;
+                    }
+                    return Ok(false);
+                }
+                self.l_val[e] = l_val;
+            }
+        }
+
+        for (dst, &i) in self.p_row_scale.iter_mut().zip(&self.p) {
+            *dst = self.row_scale[i];
+        }
+        for (dst, &j) in self.q_col_scale.iter_mut().zip(&self.q) {
+            *dst = self.col_scale[j];
+        }
+        Ok(true)
     }
 
     /// Solves A·x = b with the stored factors. Non-finite results give [`Error::NonFinite`].
@@ -665,8 +905,10 @@ impl SparseLu {
     pub fn solve_into(&self, b: &[f64], y: &mut Vec<f64>, x: &mut Vec<f64>) -> Result<()> {
         let n = self.n;
         // D_r·A·D_c·y = D_r·b, x = D_c·y; P·(D_r·A·D_c)·Q = L·U.
-        y.clear();
-        y.extend(self.p.iter().map(|&i| b[i] * self.row_scale[i]));
+        y.resize(n, 0.0);
+        for ((yk, &i), &rs) in y.iter_mut().zip(&self.p).zip(&self.p_row_scale) {
+            *yk = b[i] * rs;
+        }
         for j in 0..n {
             let yj = y[j];
             if yj != 0.0 {
@@ -677,7 +919,7 @@ impl SparseLu {
         }
         for j in (0..n).rev() {
             let d = self.u_ptr[j + 1] - 1;
-            let yj = y[j] / self.u_val[d];
+            let yj = y[j] * self.u_diag_inv[j];
             y[j] = yj;
             if yj != 0.0 {
                 for p in self.u_ptr[j]..d {
@@ -686,8 +928,8 @@ impl SparseLu {
             }
         }
         x.resize(n, 0.0);
-        for (k, &j) in self.q.iter().enumerate() {
-            x[j] = y[k] * self.col_scale[j];
+        for ((&j, &cs), &yk) in self.q.iter().zip(&self.q_col_scale).zip(y.iter()) {
+            x[j] = yk * cs;
         }
         if x.iter().any(|v| !v.is_finite()) {
             return Err(Error::NonFinite("MNA solution".into()));
@@ -986,17 +1228,41 @@ mod tests {
         let lu = SparseLu::factor(&mut a).unwrap();
         // The fallback is what this test is about: the fill-reducing order alone fails.
         let sym = a.symbolic.clone().unwrap();
-        let (_, _, vals, tol) = equilibrate(&a, &sym).unwrap();
+        let (mut rs, mut cs, mut cm, mut vals) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let tol = equilibrate_into(&a.rows, &sym, &mut rs, &mut cs, &mut cm, &mut vals).unwrap();
         let csc = Csc {
             col_ptr: &sym.col_ptr,
             row_idx: &sym.row_idx,
             vals: &vals,
         };
+        let (mut sor, mut srch, mut wx) = (Vec::new(), ReachSearch::default(), Vec::new());
         assert_eq!(
-            gilbert_peierls(csc, &sym.q, PIVOT_TOL, tol, (0, 0)).unwrap_err(),
+            gilbert_peierls(
+                csc,
+                &sym.q,
+                PIVOT_TOL,
+                tol,
+                (0, 0),
+                sym.version,
+                &mut sor,
+                &mut srch,
+                &mut wx
+            )
+            .unwrap_err(),
             Error::SingularMatrix
         );
-        assert!(gilbert_peierls(csc, &(0..n).collect::<Vec<_>>(), 1.0, tol, (0, 0)).is_ok());
+        assert!(gilbert_peierls(
+            csc,
+            &(0..n).collect::<Vec<_>>(),
+            1.0,
+            tol,
+            (0, 0),
+            sym.version,
+            &mut sor,
+            &mut srch,
+            &mut wx
+        )
+        .is_ok());
         let x = lu.solve(&b).unwrap();
         // Backward error row by row: |b − A·x| against Σ_j |a_ij·x_j| + |b_i|.
         for (i, (row, &b_i)) in a.rows.iter().zip(&b).enumerate() {
@@ -1122,7 +1388,18 @@ mod tests {
             row_idx: &row_idx,
             vals: &vals,
         };
-        gilbert_peierls(csc, q, pivot_tol, tol, (0, 0))
+        let (mut step_of_row, mut search, mut x) = (Vec::new(), ReachSearch::default(), Vec::new());
+        gilbert_peierls(
+            csc,
+            q,
+            pivot_tol,
+            tol,
+            (0, 0),
+            0,
+            &mut step_of_row,
+            &mut search,
+            &mut x,
+        )
     }
 
     /// Dense row-major L and U (pivot numbering) of the factors, after checking the storage
@@ -1347,5 +1624,166 @@ mod tests {
             factor_triplets(2, &blow_up, &[0, 1], 1e-300, 0.0),
             Err(Error::NonFinite(_))
         ));
+    }
+
+    /// Refactored factors must solve about as accurately as fresh ones in the use they are made for: the
+    /// step system of one switch state, whose capacitor conductances 2C/h change with the step length
+    /// (here by up to 6 decades between two systems) and whose resistances stay. Measure: the
+    /// componentwise backward error max_i |b − A·x|_i / (|A|·|x| + |b|)_i (Oettli & Prager 1964; Higham,
+    /// *Accuracy and Stability of Numerical Algorithms*, 2nd ed., Theorem 7.3), which needs no exact
+    /// solution. Both kinds of factors pass the same pivot threshold, so the worst error over all systems
+    /// must be of the same size; the factor 10 is the element growth that the threshold allows in one step.
+    #[test]
+    fn refactored_factors_solve_with_a_small_backward_error() {
+        // SplitMix64 (Steele, Lea, Flood, OOPSLA 2014).
+        let mut state = 7_u64;
+        let mut unit = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let backward_error = |a: &SparseMatrix, x: &[f64], b: &[f64]| {
+            a.rows.iter().zip(b).fold(0.0_f64, |worst, (row, &b)| {
+                let (r, s) = row.iter().fold((b, b.abs()), |(r, s), &(j, v)| {
+                    (r - v * x[j], s + (v * x[j]).abs())
+                });
+                worst.max(r.abs() / s)
+            })
+        };
+        let (mut worst, mut worst_fresh) = (0.0_f64, 0.0_f64);
+        let (mut reused, mut refused) = (0, 0);
+        for _ in 0..200 {
+            // A random connected network; every other branch a capacitor, conductances over 10 decades.
+            let n = 10 + (unit() * 40.0) as usize;
+            let mut branches = Vec::new();
+            for i in 1..2 * n {
+                let (p, q) = if i < n {
+                    (i, (unit() * i as f64) as usize)
+                } else {
+                    let p = (unit() * n as f64) as usize;
+                    (p, (p + 1 + (unit() * (n - 1) as f64) as usize) % n)
+                };
+                branches.push((p, q, 10_f64.powf(10.0 * unit() - 7.0), unit() < 0.5));
+            }
+            // Node 0 on an ideal voltage source, a leakage to ground everywhere.
+            let mut a = SparseMatrix::new(n + 1);
+            let mut lu: Option<SparseLu> = None;
+            for _ in 0..12 {
+                let per_h = 10_f64.powf(6.0 * unit() - 3.0);
+                a.clear_values();
+                for i in 0..n {
+                    a.add(i, i, 1e-9);
+                }
+                for &(p, q, g, capacitor) in &branches {
+                    let g = if capacitor { g * per_h } else { g };
+                    a.add(p, p, g);
+                    a.add(q, q, g);
+                    a.add(p, q, -g);
+                    a.add(q, p, -g);
+                }
+                a.add(0, n, 1.0);
+                a.add(n, 0, 1.0);
+                let b: Vec<f64> = (0..=n).map(|_| 2.0 * unit() - 1.0).collect();
+                let fresh = SparseLu::factor(&mut a).unwrap();
+                let Some(f) = lu.as_mut() else {
+                    lu = Some(fresh);
+                    continue;
+                };
+                if !f.refactor(&mut a).unwrap() {
+                    refused += 1;
+                    lu = Some(fresh);
+                    continue;
+                }
+                reused += 1;
+                worst = worst.max(backward_error(&a, &f.solve(&b).unwrap(), &b));
+                worst_fresh = worst_fresh.max(backward_error(&a, &fresh.solve(&b).unwrap(), &b));
+            }
+        }
+        assert!(
+            worst <= 10.0 * worst_fresh,
+            "backward error {worst:e}, fresh factors {worst_fresh:e}"
+        );
+        // Both ways were taken.
+        assert!(
+            reused > 100 && refused > 100,
+            "{reused} reused, {refused} refused"
+        );
+    }
+
+    #[test]
+    fn sparse_lu_refactor_matches_full_factor_and_falls_back() {
+        let mut a = ladder(20);
+        let mut lu = SparseLu::factor(&mut a).unwrap();
+
+        // Change diagonal companion conductances (same sparsity pattern, different step length).
+        a.clear_values();
+        let (g, g_c) = (0.1, 7.5);
+        for k in 1..=20 {
+            let (p, q) = (k - 1, k);
+            a.add(p, p, g);
+            a.add(q, q, g + g_c);
+            a.add(p, q, -g);
+            a.add(q, p, -g);
+        }
+        a.add(0, 21, 1.0);
+        a.add(21, 0, 1.0);
+
+        assert!(lu.refactor(&mut a).unwrap());
+        let fresh = SparseLu::factor(&mut a).unwrap();
+        let mut b = vec![0.0; 22];
+        b[21] = 1.0;
+        let x_ref = fresh.solve(&b).unwrap();
+        let x_got = lu.solve(&b).unwrap();
+        for (i, (got, expect)) in x_got.iter().zip(&x_ref).enumerate() {
+            assert!(
+                (got - expect).abs() <= 1e-13 * expect.abs().max(1.0),
+                "entry {i}: {got} vs {expect}"
+            );
+        }
+
+        // Flip a 2x2 diagonal to near-zero so the old pivot order must fall back cleanly.
+        let mut m = SparseMatrix::new(2);
+        m.set(0, 0, 10.0);
+        m.set(0, 1, 1.0);
+        m.set(1, 0, 1.0);
+        m.set(1, 1, 10.0);
+        let mut mlu = SparseLu::factor(&mut m).unwrap();
+        m.set(0, 0, 1e-6);
+        m.set(0, 1, 10.0);
+        m.set(1, 0, 10.0);
+        m.set(1, 1, 1e-6);
+        assert!(!mlu.refactor(&mut m).unwrap());
+
+        // Pattern growth invalidates symbolic analysis and falls back with Ok(false).
+        let mut p1 = SparseMatrix::new(3);
+        for i in 0..3 {
+            p1.set(i, i, 4.0);
+        }
+        p1.set(0, 1, 1.0);
+        let mut plu = SparseLu::factor(&mut p1).unwrap();
+        p1.set(1, 2, 1.0);
+        assert!(!plu.refactor(&mut p1).unwrap());
+
+        // Distinct matrix with identical (n, nnz) but different sparsity pattern must not collide.
+        let mut p2 = SparseMatrix::new(3);
+        for i in 0..3 {
+            p2.set(i, i, 4.0);
+        }
+        p2.set(0, 2, 1.0);
+        let _ = SparseLu::factor(&mut p2).unwrap();
+        assert!(!plu.refactor(&mut p2).unwrap());
+
+        // Non-finite entry returns NonFinite; zero row/column returns SingularMatrix.
+        let mut q = SparseMatrix::new(3);
+        for i in 0..3 {
+            q.set(i, i, 2.0);
+        }
+        let mut qlu = SparseLu::factor(&mut q).unwrap();
+        q.set(1, 1, f64::NAN);
+        assert!(matches!(qlu.refactor(&mut q), Err(Error::NonFinite(_))));
+        q.set(1, 1, 0.0);
+        assert_eq!(qlu.refactor(&mut q).unwrap_err(), Error::SingularMatrix);
     }
 }

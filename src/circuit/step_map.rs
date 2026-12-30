@@ -28,8 +28,8 @@ use crate::Result;
 pub(super) const LU_CACHE_ENTRIES: usize = 64;
 
 /// Most stored entries per cache (count, summed over its factorisations, L and U, and maps):
-/// about 32 MiB of values and indices per cache, about 64 MiB for both caches of a run (kept
-/// moderate for mobile devices). Large circuits keep fewer than [`LU_CACHE_ENTRIES`]
+/// about 32 MiB of values and indices per cache, about 96 MiB for both caches of a run and its factors of
+/// event steps, which have the same limit (kept moderate for mobile devices). Large circuits keep fewer than [`LU_CACHE_ENTRIES`]
 /// factorisations (at least one).
 pub(super) const LU_CACHE_MAX_NNZ: usize = 1 << 21;
 
@@ -38,8 +38,13 @@ pub(super) const LU_CACHE_MAX_NNZ: usize = 1 << 21;
 pub(super) const MAX_MAP_VALUES: usize = 1 << 14;
 
 /// A dense linear map s = P·u (module docs), column by column.
+///
+/// When `active_rows` is `Some`, only the listed indices of `out` are stored and updated,
+/// skipping unrecorded resistors/sources during transient stepping.
 pub(super) struct LinearMap {
     rows: usize,
+    /// Indices of `out` corresponding to stored rows `0..rows`; `None` means all `0..rows`.
+    active_rows: Option<Vec<usize>>,
     /// Input of every stored column; columns of zeros are left out.
     inputs: Vec<usize>,
     /// Column-major.
@@ -51,16 +56,28 @@ impl LinearMap {
     pub fn build(
         rows: usize,
         inputs: usize,
+        column: impl FnMut(usize, &mut [f64]) -> Result<()>,
+    ) -> Result<Self> {
+        Self::build_rows(None, rows, inputs, column)
+    }
+
+    /// Map restricted to `active_rows` (if `Some`), otherwise all `rows` outputs.
+    pub fn build_rows(
+        active_rows: Option<Vec<usize>>,
+        rows: usize,
+        inputs: usize,
         mut column: impl FnMut(usize, &mut [f64]) -> Result<()>,
     ) -> Result<Self> {
+        let stored_rows = active_rows.as_ref().map_or(rows, Vec::len);
         let mut map = Self {
-            rows,
+            rows: stored_rows,
+            active_rows,
             inputs: Vec::with_capacity(inputs),
-            values: Vec::with_capacity(rows * inputs),
+            values: Vec::with_capacity(stored_rows * inputs),
         };
         for k in 0..inputs {
             let start = map.values.len();
-            map.values.resize(start + rows, 0.0);
+            map.values.resize(start + stored_rows, 0.0);
             column(k, &mut map.values[start..])?;
             if map.values[start..].iter().any(|v| *v != 0.0) {
                 map.inputs.push(k);
@@ -76,27 +93,74 @@ impl LinearMap {
         self.values.len()
     }
 
-    /// `out` = P·`u`.
+    /// `out` = P·`u` (dense, `out.len() == self.rows`).
     pub fn apply(&self, u: &[f64], out: &mut [f64]) {
-        out.fill(0.0);
+        if self.rows == 0 {
+            return;
+        }
         // Four columns at a time: one pass over `out` instead of four.
         let (inputs, rest_inputs) = self.inputs.as_chunks::<4>();
         let mut columns = self.values.chunks_exact(4 * self.rows);
+        let mut initialized = false;
         for (k, c) in inputs.iter().zip(&mut columns) {
             let u = [u[k[0]], u[k[1]], u[k[2]], u[k[3]]];
             let (c0, c) = c.split_at(self.rows);
             let (c1, c) = c.split_at(self.rows);
             let (c2, c3) = c.split_at(self.rows);
             let c = c0.iter().zip(c1).zip(c2.iter().zip(c3));
-            for (o, ((a, b), (c, d))) in out.iter_mut().zip(c) {
-                *o += a * u[0] + b * u[1] + c * u[2] + d * u[3];
+            if !initialized {
+                for (o, ((a, b), (c, d))) in out.iter_mut().zip(c) {
+                    *o = a * u[0] + b * u[1] + c * u[2] + d * u[3];
+                }
+                initialized = true;
+            } else {
+                for (o, ((a, b), (c, d))) in out.iter_mut().zip(c) {
+                    *o += a * u[0] + b * u[1] + c * u[2] + d * u[3];
+                }
             }
         }
         let rest = columns.remainder().chunks_exact(self.rows.max(1));
-        for (&k, c) in rest_inputs.iter().zip(rest) {
-            for (o, a) in out.iter_mut().zip(c) {
-                *o += a * u[k];
+        if !initialized {
+            let mut it = rest_inputs.iter().zip(rest);
+            if let Some((&k, c)) = it.next() {
+                let uk = u[k];
+                for (o, a) in out.iter_mut().zip(c) {
+                    *o = a * uk;
+                }
+                for (&k, c) in it {
+                    let uk = u[k];
+                    for (o, a) in out.iter_mut().zip(c) {
+                        *o += a * uk;
+                    }
+                }
+            } else {
+                out.fill(0.0);
             }
+        } else {
+            for (&k, c) in rest_inputs.iter().zip(rest) {
+                let uk = u[k];
+                for (o, a) in out.iter_mut().zip(c) {
+                    *o += a * uk;
+                }
+            }
+        }
+    }
+
+    /// Applies the map into `out`, using `buf` as scratch when `active_rows` is `Some`.
+    /// Returns true if every entry written is finite.
+    pub fn apply_into(&self, u: &[f64], buf: &mut Vec<f64>, out: &mut [f64]) -> bool {
+        if let Some(rows) = &self.active_rows {
+            buf.resize(self.rows, 0.0);
+            self.apply(u, buf);
+            let mut finite = true;
+            for (&r, &v) in rows.iter().zip(buf.iter()) {
+                out[r] = v;
+                finite &= v.is_finite();
+            }
+            finite
+        } else {
+            self.apply(u, out);
+            out.iter().all(|v| v.is_finite())
         }
     }
 }
@@ -295,5 +359,43 @@ mod tests {
                 assert_eq!(*o, want, "{inputs} inputs, row {i}");
             }
         }
+    }
+
+    #[test]
+    fn build_rows_apply_into_and_edge_cases() {
+        // Subset active_rows scatter into a larger output slice.
+        let subset = vec![1, 4];
+        let map = LinearMap::build_rows(Some(subset.clone()), 6, 3, |k, c| {
+            c[0] = (k + 1) as f64;
+            c[1] = -(k as f64);
+            Ok(())
+        })
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut out = vec![42.0; 6];
+        assert!(map.apply_into(&[2.0, 3.0, 5.0], &mut buf, &mut out));
+        assert_eq!(out[1], 1.0 * 2.0 + 2.0 * 3.0 + 3.0 * 5.0);
+        assert_eq!(out[4], 0.0 * 2.0 - 1.0 * 3.0 - 2.0 * 5.0);
+        // Untouched rows retain previous values.
+        assert_eq!(out[0], 42.0);
+        assert_eq!(out[5], 42.0);
+        // Non-finite input produces false.
+        assert!(!map.apply_into(&[f64::NAN, 1.0, 1.0], &mut buf, &mut out));
+
+        // All-zero columns (empty `inputs`) zeroes `out` without panicking.
+        let zero = LinearMap::build(4, 3, |_, c| {
+            c.fill(0.0);
+            Ok(())
+        })
+        .unwrap();
+        let mut zout = vec![7.0; 4];
+        assert!(zero.apply_into(&[1.0, 2.0, 3.0], &mut buf, &mut zout));
+        assert_eq!(zout, vec![0.0; 4]);
+
+        // Zero active rows does not panic in `apply` or `apply_into`.
+        let empty = LinearMap::build_rows(Some(Vec::new()), 4, 2, |_, _| Ok(())).unwrap();
+        let mut eout = vec![3.0; 4];
+        assert!(empty.apply_into(&[1.0, 2.0], &mut buf, &mut eout));
+        assert_eq!(eout, vec![3.0; 4]);
     }
 }

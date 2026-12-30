@@ -58,18 +58,27 @@ impl Matrix {
     }
 
     pub(super) fn times(&self, b: &Self) -> Self {
+        let mut out = Self {
+            n: self.n,
+            a: vec![0.0; self.n * self.n],
+        };
+        self.times_into(b, &mut out);
+        out
+    }
+
+    /// Writes `self · b` into `out` (reusing its storage).
+    fn times_into(&self, b: &Self, out: &mut Self) {
         let n = self.n;
-        let mut a = vec![0.0; n * n];
-        for (row, out) in self.a.chunks_exact(n).zip(a.chunks_exact_mut(n)) {
+        out.a.fill(0.0);
+        for (row, out_row) in self.a.chunks_exact(n).zip(out.a.chunks_exact_mut(n)) {
             for (&x, b_row) in row.iter().zip(b.a.chunks_exact(n)) {
                 if x != 0.0 {
-                    for (o, y) in out.iter_mut().zip(b_row) {
+                    for (o, y) in out_row.iter_mut().zip(b_row) {
                         *o += x * y;
                     }
                 }
             }
         }
-        Self { n, a }
     }
 
     /// Largest column sum of the magnitudes.
@@ -100,45 +109,77 @@ impl Matrix {
             n,
             a: self.a.iter().map(|a| a * scale).collect(),
         };
-        // N(X) = Σ c_k·X^k, D(X) = N(−X), e^X − 1 = D⁻¹·(N − D).
-        let mut power = Self::identity(n);
+        // Padé [6/6] coefficients c_k = (12 − k)! · 6! / (12! · k! · (6 − k)!),
+        // evaluated in 4 matrix products instead of 6 (Higham, *Functions of Matrices*, §10.3):
+        // U = X·(c_1·I + c_3·X² + c_5·X⁴), V = c_0·I + c_2·X² + c_4·X⁴ + c_6·X⁶,
+        // N − D = 2·U, D = V − U, e^X − I = D⁻¹·(2·U).
+        const C0: f64 = 1.0;
+        const C1: f64 = 1.0 / 2.0;
+        const C2: f64 = 5.0 / 44.0;
+        const C3: f64 = 1.0 / 66.0;
+        const C4: f64 = 1.0 / 792.0;
+        const C5: f64 = 1.0 / 15_840.0;
+        const C6: f64 = 1.0 / 665_280.0;
+        const _: () = assert!(DEGREE == 6);
+
+        let x2 = x.times(&x);
+        let x4 = x2.times(&x2);
+        let x6 = x4.times(&x2);
+
+        let mut w = Self {
+            n,
+            a: vec![0.0; n * n],
+        };
+        let mut den = Self {
+            n,
+            a: vec![0.0; n * n],
+        };
+        for (((wi, di), &a2), (&a4, &a6)) in
+            w.a.iter_mut()
+                .zip(&mut den.a)
+                .zip(&x2.a)
+                .zip(x4.a.iter().zip(&x6.a))
+        {
+            *wi = C3 * a2 + C5 * a4;
+            *di = C2 * a2 + C4 * a4 + C6 * a6;
+        }
+        for i in 0..n {
+            w.a[i * n + i] += C1;
+            den.a[i * n + i] += C0;
+        }
+        let u = x.times(&w);
         let mut num = Self {
             n,
             a: vec![0.0; n * n],
         };
-        let mut den = power.clone();
-        let mut c = 1.0;
-        for k in 1..=DEGREE {
-            c *= (DEGREE + 1 - k) as f64 / (k * (2 * DEGREE + 1 - k)) as f64;
-            power = power.times(&x);
-            let odd = k % 2 == 1;
-            for ((p, q), y) in num.a.iter_mut().zip(&mut den.a).zip(&power.a) {
-                if odd {
-                    *p += 2.0 * c * y;
-                    *q -= c * y;
-                } else {
-                    *q += c * y;
-                }
-            }
+        for ((ni, di), &ui) in num.a.iter_mut().zip(&mut den.a).zip(&u.a) {
+            *ni = 2.0 * ui;
+            *di -= ui;
         }
+
         let lu = Lu::factor_dense(den.a, n)?;
         let mut out = Self {
             n,
             a: vec![0.0; n * n],
         };
         let mut column = vec![0.0; n];
+        let (mut work, mut sol) = (Vec::with_capacity(n), Vec::with_capacity(n));
         for j in 0..n {
             for (i, c) in column.iter_mut().enumerate() {
                 *c = num.a[i * n + j];
             }
-            for (i, v) in lu.solve(&column)?.into_iter().enumerate() {
+            lu.solve_into(&column, &mut work, &mut sol)?;
+            for (i, &v) in sol.iter().enumerate() {
                 out.a[i * n + j] = v;
             }
         }
-        for _ in 0..squarings {
-            let square = out.times(&out);
-            for (e, s) in out.a.iter_mut().zip(square.a) {
-                *e = 2.0 * *e + s;
+        if squarings > 0 {
+            let mut square = w;
+            for _ in 0..squarings {
+                out.times_into(&out, &mut square);
+                for (e, &s) in out.a.iter_mut().zip(&square.a) {
+                    *e = 2.0 * *e + s;
+                }
             }
         }
         out.a.iter_mut().step_by(n + 1).for_each(|d| *d += 1.0);
@@ -306,15 +347,53 @@ pub(super) fn segments(c: &Circuit, run: &SwitchingResult, max: usize) -> Result
         .enumerate()
         .filter_map(|(q, &j)| {
             let kind = &c.elements[j].kind;
+            let curve = kind.curve()?;
             let x = if kind.is_capacitor() {
                 run.element_voltage(c, j)
             } else {
                 run.element_currents[j].clone()
             };
-            Some((q, kind.curve()?, x))
+            Some((q, curve, x))
         })
         .collect();
     let mut segments: Vec<Segment> = Vec::new();
+    if curves.is_empty() {
+        let switched: Vec<usize> = run
+            .on_states
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(j, _)| j)
+            .collect();
+        for k in 1..run.times.len() {
+            let t = run.times[k - 1];
+            let dt = run.times[k] - t;
+            if dt <= 0.0 {
+                continue;
+            }
+            if let Some(last) = segments.last_mut() {
+                if switched
+                    .iter()
+                    .all(|&j| run.on_states[j].get(k).copied().unwrap_or(false) == last.piece.0[j])
+                {
+                    last.dt += dt;
+                    continue;
+                }
+            }
+            segments.push(Segment {
+                piece: (state(k), Vec::new()),
+                t,
+                dt,
+                crossing: None,
+            });
+            if segments.len() > max {
+                return Err(Error::Unsupported(format!(
+                    "more than {max} switching states in a period"
+                )));
+            }
+        }
+        return Ok(segments);
+    }
     for k in 1..run.times.len() {
         let t = run.times[k - 1];
         let dt = run.times[k] - t;

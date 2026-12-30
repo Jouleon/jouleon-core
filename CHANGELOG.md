@@ -4,6 +4,15 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.1] - 2026-12-30
+
+### Changed
+
+- Faster circuit simulation with the same results: converters in the time domain take 7 to 15 % less solver time,
+  steady states 13 to 33 % less and RC ladders with 100 to 10,000 stages 42 to 62 % less. The LU factors of a known
+  pattern are refactorised in place, the factors of event steps are kept in a pool of limited size, and a run that
+  records only some signals calculates only those rows of the recurring step.
+
 ## [5.0.0] - 2026-12-30
 
 ### Breaking
