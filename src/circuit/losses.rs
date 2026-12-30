@@ -558,9 +558,7 @@ pub(super) fn power_balance(
         magnetic(&|k| g.energy(&currents(k)));
     }
     for (j, e) in c.elements.iter().enumerate() {
-        let v = res.element_voltage(c, j);
         let i = &res.element_currents[j];
-        let p = res.average_power(c, j, t_a, t_b)?;
         match e.kind {
             // Controlled sources and ideal amplifiers are active: their power comes from a
             // supply outside the circuit, so they count as sources in the balance.
@@ -568,18 +566,20 @@ pub(super) fn power_balance(
             | ElementKind::CurrentSource(_)
             | ElementKind::Vcvs { .. }
             | ElementKind::Vccs { .. }
-            | ElementKind::OpAmp { .. } => p_src -= p,
+            | ElementKind::OpAmp { .. } => p_src -= res.average_power(c, j, t_a, t_b)?,
             ElementKind::Resistor { .. }
             | ElementKind::Switch { .. }
             | ElementKind::Igbt { .. }
             | ElementKind::Thyristor { .. }
-            | ElementKind::Diode { .. } => p_diss += p,
-            ElementKind::Capacitor { .. }
-            | ElementKind::NonlinearCapacitor { .. }
-            | ElementKind::Inductor { .. }
-            | ElementKind::SaturableInductor { .. } => {
-                let x: &[f64] = if e.kind.is_capacitor() { &v } else { i };
-                let at = |t: f64| e.kind.stored_energy(res.value_for_balance(x, t));
+            | ElementKind::Diode { .. } => p_diss += res.average_power(c, j, t_a, t_b)?,
+            ElementKind::Capacitor { .. } | ElementKind::NonlinearCapacitor { .. } => {
+                let v = res.element_voltage(c, j);
+                let at = |t: f64| e.kind.stored_energy(res.value_for_balance(&v, t));
+                e_a += at(t_a).unwrap_or(0.0);
+                e_b += at(t_b).unwrap_or(0.0);
+            }
+            ElementKind::Inductor { .. } | ElementKind::SaturableInductor { .. } => {
+                let at = |t: f64| e.kind.stored_energy(res.value_for_balance(i, t));
                 e_a += at(t_a).unwrap_or(0.0);
                 e_b += at(t_b).unwrap_or(0.0);
             }
@@ -601,11 +601,18 @@ pub(super) fn power_balance(
         e_b += g.energy(&at(t_b));
     }
     let p_stored = (e_b - e_a) / period;
+    let residual = p_src - p_diss - p_stored;
+    if ![p_src, p_diss, p_stored, residual]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return Err(Error::NonFinite("power balance".into()));
+    }
     Ok(PowerBalance {
         p_sources: p_src,
         p_dissipated: p_diss,
         p_stored,
-        residual: p_src - p_diss - p_stored,
+        residual,
     })
 }
 
@@ -893,5 +900,22 @@ mod tests {
             Some(NoRecovery)
         );
         assert_eq!(worst(&[(TooHigh, 1e-4)]), None);
+    }
+
+    #[test]
+    fn power_balance_rejects_non_finite_reactive_waveform() {
+        use crate::circuit::{SwitchingOptions, Waveform};
+        let mut c = Circuit::new();
+        let a = c.add_node("a");
+        c.voltage_source("V", a, NodeId::GROUND, Waveform::Dc { value: 10.0 })
+            .capacitor("C", a, NodeId::GROUND, 1e-6, 10.0);
+        let opts = SwitchingOptions::new(1e-5, 1e-6);
+        let mut res = c.switching_transient(&opts, None).unwrap();
+        // Inject NaN into the capacitor node voltage and verify power_balance fails cleanly.
+        res.node_voltages[0][0] = f64::NAN;
+        assert!(matches!(
+            power_balance(&c, &res, (0.0, 1e-5)),
+            Err(Error::NonFinite(_))
+        ));
     }
 }

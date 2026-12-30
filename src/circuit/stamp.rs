@@ -103,7 +103,7 @@ impl MnaSystem {
     }
 
     /// Current i (A) flowing from `from` through an element into `to`.
-    fn current(&mut self, from: NodeId, to: NodeId, i: f64) {
+    pub(crate) fn current(&mut self, from: NodeId, to: NodeId, i: f64) {
         self.add_b(row(from), -i);
         self.add_b(row(to), i);
     }

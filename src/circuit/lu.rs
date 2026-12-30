@@ -47,6 +47,23 @@ impl Lu {
         }
     }
 
+    /// Numerically refactorises `a` in place reusing existing storage (and pivot sequence for
+    /// sparse LU). Returns `Ok(true)` if `self` now holds the factors of `a`, or `Ok(false)` if
+    /// the caller should fall back to [`Self::factor`].
+    ///
+    /// On `Ok(false)` or `Err`, `self` may hold partially overwritten state and must be replaced
+    /// via [`Self::factor`] before solving.
+    pub(crate) fn refactor(&mut self, a: &mut SparseMatrix) -> Result<bool> {
+        match self {
+            Self::Dense(f) if a.dim() == f.n && a.dim() < DENSE_MAX_DIM => {
+                f.refactor_from_sparse(a)?;
+                Ok(true)
+            }
+            Self::Sparse(f) if a.dim() >= DENSE_MAX_DIM => f.refactor(a),
+            _ => Ok(false),
+        }
+    }
+
     /// Factorises the row-major dense `n × n` matrix `a` (errors as [`DenseLu::factor`]).
     pub(crate) fn factor_dense(a: Vec<f64>, n: usize) -> Result<Self> {
         Ok(Self::Dense(DenseLu::factor(a, n)?))
@@ -137,6 +154,8 @@ pub(crate) struct DenseLu {
     row_scale: Vec<f64>,
     /// Column scales D_c (powers of two).
     col_scale: Vec<f64>,
+    /// Reciprocal of U's diagonal (1 / U(i, i)).
+    u_diag_inv: Vec<f64>,
 }
 
 /// 1/m rounded to a power of two (m > 0, finite): 2^−round(log2 m).
@@ -160,13 +179,34 @@ impl DenseLu {
     /// Returns [`Error::NonFinite`] for a non-finite entry and [`Error::SingularMatrix`] for a
     /// zero row or column, or when a pivot of the equilibrated matrix is below
     /// `n · ε · max|scaled a_ij|` (ε = machine epsilon).
-    pub(crate) fn factor(mut a: Vec<f64>, n: usize) -> Result<Self> {
+    pub(crate) fn factor(a: Vec<f64>, n: usize) -> Result<Self> {
         debug_assert_eq!(a.len(), n * n);
+        let mut out = Self {
+            n,
+            lu: a,
+            perm: Vec::with_capacity(n),
+            row_scale: Vec::with_capacity(n),
+            col_scale: Vec::with_capacity(n),
+            u_diag_inv: Vec::with_capacity(n),
+        };
+        out.factor_in_place()?;
+        Ok(out)
+    }
+
+    /// Copies `a` into `self.lu` and factorises in place with zero heap allocations.
+    fn refactor_from_sparse(&mut self, a: &SparseMatrix) -> Result<()> {
+        a.write_dense(&mut self.lu);
+        self.factor_in_place()
+    }
+
+    fn factor_in_place(&mut self) -> Result<()> {
+        let n = self.n;
+        let a = &mut self.lu;
         if a.iter().any(|v| !v.is_finite()) {
             return Err(Error::NonFinite("MNA matrix entry".into()));
         }
         let max_abs = |it: &mut dyn Iterator<Item = f64>| it.fold(0.0_f64, |m, v| m.max(v.abs()));
-        let mut row_scale = Vec::with_capacity(n);
+        self.row_scale.clear();
         for i in 0..n {
             let m = max_abs(&mut a[i * n..(i + 1) * n].iter().copied());
             if m == 0.0 {
@@ -174,9 +214,9 @@ impl DenseLu {
             }
             let r = inv_pow2(m);
             a[i * n..(i + 1) * n].iter_mut().for_each(|v| *v *= r);
-            row_scale.push(r);
+            self.row_scale.push(r);
         }
-        let mut col_scale = Vec::with_capacity(n);
+        self.col_scale.clear();
         for j in 0..n {
             let m = max_abs(&mut (0..n).map(|i| a[i * n + j]));
             if m == 0.0 {
@@ -184,11 +224,13 @@ impl DenseLu {
             }
             let c = inv_pow2(m);
             (0..n).for_each(|i| a[i * n + j] *= c);
-            col_scale.push(c);
+            self.col_scale.push(c);
         }
         let scale = max_abs(&mut a.iter().copied());
         let tol = scale * f64::EPSILON * n as f64;
-        let mut perm: Vec<usize> = (0..n).collect();
+        self.perm.clear();
+        self.perm.extend(0..n);
+        self.u_diag_inv.clear();
         for k in 0..n {
             // Pivot: largest |a_ik| for i >= k; the first one wins on ties (deterministic).
             let mut p = k;
@@ -204,9 +246,10 @@ impl DenseLu {
                 for j in 0..n {
                     a.swap(k * n + j, p * n + j);
                 }
-                perm.swap(k, p);
+                self.perm.swap(k, p);
             }
             let pivot = a[k * n + k];
+            self.u_diag_inv.push(1.0 / pivot);
             for i in k + 1..n {
                 let m = a[i * n + k] / pivot;
                 a[i * n + k] = m;
@@ -217,13 +260,7 @@ impl DenseLu {
                 }
             }
         }
-        Ok(Self {
-            n,
-            lu: a,
-            perm,
-            row_scale,
-            col_scale,
-        })
+        Ok(())
     }
 
     /// Solves A·x = b with the stored factors. Non-finite results give [`Error::NonFinite`].
@@ -238,15 +275,25 @@ impl DenseLu {
     fn solve_into(&self, b: &[f64], x: &mut Vec<f64>) -> Result<()> {
         let n = self.n;
         // D_r·A·D_c·y = D_r·b, x = D_c·y.
-        x.clear();
-        x.extend(self.perm.iter().map(|&p| b[p] * self.row_scale[p]));
+        x.resize(n, 0.0);
+        for (xi, &p) in x.iter_mut().zip(&self.perm) {
+            *xi = b[p] * self.row_scale[p];
+        }
         for i in 0..n {
-            let s: f64 = (0..i).map(|j| self.lu[i * n + j] * x[j]).sum();
+            let mut s = 0.0;
+            let row = i * n;
+            for j in 0..i {
+                s += self.lu[row + j] * x[j];
+            }
             x[i] -= s;
         }
         for i in (0..n).rev() {
-            let s: f64 = (i + 1..n).map(|j| self.lu[i * n + j] * x[j]).sum();
-            x[i] = (x[i] - s) / self.lu[i * n + i];
+            let mut s = 0.0;
+            let row = i * n;
+            for j in i + 1..n {
+                s += self.lu[row + j] * x[j];
+            }
+            x[i] = (x[i] - s) * self.u_diag_inv[i];
         }
         x.iter_mut().zip(&self.col_scale).for_each(|(v, c)| *v *= c);
         if x.iter().any(|v| !v.is_finite()) {
@@ -313,5 +360,38 @@ mod tests {
             DenseLu::factor(vec![f64::NAN, 0.0, 0.0, 1.0], 2),
             Err(Error::NonFinite(_))
         ));
+    }
+
+    #[test]
+    fn dense_lu_refactor_matches_factor_and_reports_errors() {
+        let mut a = SparseMatrix::new(3);
+        for (r, c, v) in [
+            (0, 0, 4.0),
+            (0, 1, -1.0),
+            (1, 0, -1.0),
+            (1, 1, 5.0),
+            (1, 2, -2.0),
+            (2, 1, -2.0),
+            (2, 2, 6.0),
+        ] {
+            a.set(r, c, v);
+        }
+        let mut lu = Lu::factor(&mut a).unwrap();
+        a.set(0, 0, 9.0);
+        a.set(1, 1, 11.0);
+        a.set(2, 2, 13.0);
+        assert!(lu.refactor(&mut a).unwrap());
+        let fresh = Lu::factor(&mut a).unwrap();
+        let b = [1.0, -2.0, 3.0];
+        let x_got = lu.solve(&b).unwrap();
+        let x_ref = fresh.solve(&b).unwrap();
+        for (g, e) in x_got.iter().zip(&x_ref) {
+            assert!((g - e).abs() < 1e-13, "{g} vs {e}");
+        }
+
+        // Singular update returns SingularMatrix.
+        a.clear_values();
+        a.set(0, 0, 1.0);
+        assert_eq!(lu.refactor(&mut a).unwrap_err(), Error::SingularMatrix);
     }
 }
