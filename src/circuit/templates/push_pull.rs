@@ -6,6 +6,7 @@ use super::{add_energy, check, prune_nodes, TemplateCircuit, TemplateDevice, Tem
 use crate::circuit::losses::{CircuitLosses, ElementLosses};
 use crate::circuit::SwitchingResult;
 use crate::circuit::{Circuit, NodeId, Pwm, TransformerWinding, Waveform};
+use crate::losses::turn_on::is_hard_turn_on;
 use crate::losses::{leakage_turn_on_factor, T_J_RISE};
 use crate::topology::{push_pull_loop_inductance, PushPullOperatingPoint};
 use crate::{Error, Result};
@@ -231,6 +232,7 @@ impl PushPullTemplate {
         let names = tc.circuit.elements.iter().map(|e| e.name.as_str());
         let l_out = names.clone().position(|n| n == "L_out");
         let l_out = &w.element_currents[l_out.ok_or_else(|| missing("L_out"))?];
+        let i_peak = l_out.iter().copied().fold(0.0, f64::max);
         let mut turn_on = [None; 2];
         let mut add = |device: usize, element: &str, e: f64, recovery: bool| {
             add_energy(losses, elements, device, element, e * self.f_sw, recovery)
@@ -241,7 +243,9 @@ impl PushPullTemplate {
             if let Some((name, model)) = &tc.devices[k].switch {
                 let (i_ref, v_ref) = model.reference_point();
                 let kind = tc.devices[3 - k].freewheel_kind();
-                turn_on[k] = model.turn_on_basis(kind).filter(|_| i_l > 0.0);
+                turn_on[k] = model
+                    .turn_on_basis(kind)
+                    .filter(|_| is_hard_turn_on(i_l, i_peak));
                 let e_ref = model.turn_on_energy(i_ref, v_ref, T_J_RISE, kind)?;
                 let (i, v) = (i_l / self.n, self.v_in);
                 let l_loop = push_pull_loop_inductance(self.l_lk);

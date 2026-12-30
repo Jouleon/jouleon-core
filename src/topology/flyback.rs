@@ -96,6 +96,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::losses::turn_on::is_hard_turn_on;
 use crate::losses::{
     leakage_turn_on_factor, DiodeParams, Losses, MosfetParams, TurnOnBasis, T_J_RISE,
 };
@@ -500,8 +501,9 @@ impl FlybackOperatingPoint {
         switch: &MosfetParams,
         rectifier: &DiodeParams,
     ) -> Result<Option<TurnOnBasis>> {
-        let ccm = self.waveforms()?.mode == FlybackMode::Continuous;
-        Ok(ccm.then(|| switch.turn_on_basis(rectifier.freewheel_kind())))
+        let w = self.waveforms()?;
+        let on = w.mode == FlybackMode::Continuous && is_hard_turn_on(w.i_valley, w.i_peak);
+        Ok(on.then(|| switch.turn_on_basis(rectifier.freewheel_kind())))
     }
 
     /// Mode-1 losses at the junction temperatures `t_j` = (switch, rectifier) in °C with the

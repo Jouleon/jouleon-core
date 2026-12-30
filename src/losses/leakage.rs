@@ -16,6 +16,9 @@
 //!   current rise takes half of the time, t_ri = E_on,ref/(V_ref·I_ref).
 //!   The energy at 25 °C sets t_ri at every junction temperature ([`T_J_RISE`]): E_on of a SiC MOSFET grows
 //!   with the temperature through the recovery charge of the freewheeling diode, not through a slower current rise.
+//!   A part with two turn-on energies ([`crate::losses::turn_on`]) sets t_ri from the one that counts at the position. With
+//!   the larger energy, measured with recovery, the rise time is an upper estimate and the remaining part a little
+//!   too large.
 //! - Inductive divider: L and the switch share the voltage V like L·di/dt and the voltage that the
 //!   switch needs to carry the rise. With L_c = V/(di/dt), the inductance that takes the whole voltage at
 //!   the undisturbed di/dt, the remaining part is E_on(L)/E_on = 1/(1 + L/L_c).

@@ -130,6 +130,7 @@ use std::f64::consts::PI;
 use serde::{Deserialize, Serialize};
 
 use crate::coupling::{solve_network_coupled, FixedPointOptions};
+use crate::losses::turn_on::is_hard_turn_on;
 use crate::losses::{Losses, MosfetParams, TurnOnBasis};
 use crate::thermal::{SharedHeatsink, SharedHeatsinkTemperatures, ThermalNetwork};
 use crate::{Error, Result};
@@ -809,7 +810,7 @@ impl Tank {
                 // The other switch of the leg (positions k and k ^ 1) is the freewheeling device.
                 let other = switches.get(k ^ 1).map(MosfetParams::freewheel_kind);
                 let e_on = fet.turn_on_energy(t, other)?;
-                turn_on = (s.i_on > 0.0).then(|| fet.turn_on_basis(other));
+                turn_on = is_hard_turn_on(s.i_on, s.i_off).then(|| fet.turn_on_basis(other));
                 let (_, e_off) = fet.switching_energies(t)?;
                 let e = e_off * s.i_off.max(0.0) + e_on * s.i_on.max(0.0);
                 let hard = self.f_sw * e / fet.i_ref * (v / fet.v_ref);

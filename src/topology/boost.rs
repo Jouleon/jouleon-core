@@ -58,6 +58,7 @@ use serde::{Deserialize, Serialize};
 
 use super::commutation::HardSwitchedCurrents;
 use crate::coupling::{check_thermal_inputs, solve_junction_temperature, FixedPointOptions};
+use crate::losses::turn_on::is_hard_turn_on;
 use crate::losses::{DiodeParams, Losses, MosfetParams, TurnOnBasis};
 use crate::thermal::{SharedHeatsink, SharedHeatsinkTemperatures};
 use crate::{Error, Result};
@@ -501,7 +502,10 @@ impl BoostOperatingPoint {
             BoostRectifier::Synchronous(hs) => i.turn_on_basis(hs, low_side),
             BoostRectifier::Diode(d) => {
                 let basis = || low_side.turn_on_basis(d.freewheel_kind());
-                (None, (i.ls_turn_on > 0.0).then(basis))
+                (
+                    None,
+                    is_hard_turn_on(i.ls_turn_on, i.ls_turn_off).then(basis),
+                )
             }
         })
     }

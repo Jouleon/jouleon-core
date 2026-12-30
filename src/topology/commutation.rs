@@ -31,6 +31,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::losses::turn_on::is_hard_turn_on;
 use crate::losses::{FreewheelKind, MosfetParams, TurnOnBasis};
 use crate::{Error, Result};
 
@@ -154,12 +155,12 @@ impl HardSwitchedCurrents {
         hs: &MosfetParams,
         ls: &MosfetParams,
     ) -> (Option<TurnOnBasis>, Option<TurnOnBasis>) {
-        let basis = |fet: &MosfetParams, other: &MosfetParams, i_on: f64| {
-            (i_on > 0.0).then(|| fet.turn_on_basis(Some(other.freewheel_kind())))
+        let basis = |fet: &MosfetParams, other: &MosfetParams, i_on: f64, i_off: f64| {
+            is_hard_turn_on(i_on, i_off).then(|| fet.turn_on_basis(Some(other.freewheel_kind())))
         };
         (
-            basis(hs, ls, self.hs_turn_on),
-            basis(ls, hs, self.ls_turn_on),
+            basis(hs, ls, self.hs_turn_on, self.hs_turn_off),
+            basis(ls, hs, self.ls_turn_on, self.ls_turn_off),
         )
     }
 }

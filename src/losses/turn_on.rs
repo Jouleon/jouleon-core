@@ -13,9 +13,10 @@
 //! this kind counts: `e_on_ref` or [`FreewheelData::e_on_other`]. If only the value for the other kind is known,
 //! that value counts unchanged and [`TurnOnBasis`] says in which direction the result is off.
 //!
-//! The difference is **not** calculated from the recovery charge Q_rr. V·Q_rr is what the supply delivers for the
-//! recovery at most, a part of it becomes heat in the diode, the tests for Q_rr and for E_on have different slopes
-//! di/dt, and Q_rr of a SiC MOSFET contains the charge of its output capacitance. For datasheets that state all
+//! The difference is **not** calculated from the recovery charge Q_rr. The supply delivers V·Q_rr for the charge
+//! itself and, while the diode recovers, the load current for longer at the full voltage. A part of it becomes heat
+//! in the diode, the tests for Q_rr and for E_on have different slopes di/dt, and Q_rr of a SiC MOSFET contains the
+//! charge of its output capacitance. For datasheets that state all
 //! values the measured difference is between half and one and a half times V·Q_rr.
 //!
 //! The recovery energy E_rec of a diode ([`super::DiodeParams::e_rec_ref`]) is the heat in the diode. It is not
@@ -106,6 +107,12 @@ pub enum TurnOnBasis {
     TooLow,
     /// The energy is too high: it contains a recovery that the freewheeling device does not have.
     TooHigh,
+}
+
+/// Whether a turn-on at the current `i_on` in A is worth a statement about its energy, next to a turn-off at
+/// `i_off` in A. At the limit to soft or discontinuous operation rounding leaves a current that costs nothing.
+pub(crate) fn is_hard_turn_on(i_on: f64, i_off: f64) -> bool {
+    i_on > 1e-3 * i_off.abs()
 }
 
 impl MosfetParams {
@@ -243,6 +250,14 @@ mod tests {
         ]
         .map(|b| crate::losses::turn_on_warning(b).is_some());
         assert_eq!(warned, [false, false, false, true, true, true, true]);
+    }
+
+    #[test]
+    fn a_rounding_current_is_no_turn_on() {
+        assert!(is_hard_turn_on(1.0, 10.0) && is_hard_turn_on(1.0, 0.0));
+        for (i_on, i_off) in [(0.0, 0.0), (0.0, 10.0), (2e-11, 10.0), (-1.0, 10.0)] {
+            assert!(!is_hard_turn_on(i_on, i_off));
+        }
     }
 
     #[test]

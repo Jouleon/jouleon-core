@@ -42,9 +42,11 @@
 use serde::{Deserialize, Serialize};
 
 use super::transformer::Magnetics;
-use super::{Circuit, ElementKind, SwitchingEvent, SwitchingResult};
+use super::{Circuit, ElementKind, NodeId, SwitchingEvent, SwitchingResult};
 use crate::coupling::{solve_network_coupled, FixedPointOptions};
-use crate::losses::{DiodeParams, FreewheelKind, IgbtParams, Losses, MosfetParams, TurnOnBasis};
+use crate::losses::{
+    turn_on_warning, DiodeParams, FreewheelKind, IgbtParams, Losses, MosfetParams, TurnOnBasis,
+};
 use crate::thermal::ThermalNetwork;
 use crate::{Error, Result};
 
@@ -266,19 +268,25 @@ impl TurnOnEnergies {
         }
     }
 
-    /// The worst fit with a noticeable part of the switching energy `total` in J.
+    /// The fit of the turn-ons with a noticeable part of the switching energy `total` in J: of those that need a
+    /// warning the one with the most energy, else the least certain one.
     pub(super) fn worst(&self, total: f64) -> Option<TurnOnBasis> {
-        let noticeable = |e: f64| e > Self::NEGLIGIBLE * total;
-        let kinds = self.0.iter().filter(|(_, e)| noticeable(*e));
-        kinds.map(|(b, _)| *b).max()
+        let noticeable = || (self.0.iter()).filter(|(_, e)| *e > Self::NEGLIGIBLE * total);
+        let misfits = noticeable().filter(|(b, _)| turn_on_warning(*b).is_some());
+        let largest = misfits.max_by(|a, b| a.1.total_cmp(&b.1));
+        largest
+            .or_else(|| noticeable().max_by_key(|(b, _)| *b))
+            .map(|(b, _)| *b)
     }
 }
 
 /// Kind of the device that hands its current over to the switch turning on at `events[n]`: of the devices that
 /// turn off with a current at the same instant, the one at a common node whose current has the same direction
-/// there (it gave the current of that node to this switch). Without a common node, e.g. with a stray inductance
-/// between the two, all of them have to be of one kind. `None` without a device, or if its data do not say.
-/// `kinds` holds the kind per element of `c`.
+/// there (it gave the current of that node to this switch). A node with a voltage source or a capacitor takes any
+/// current, so that another leg on the same rail can turn off at this instant as well: a device at a node without them
+/// comes first. Without a common node, e.g. with a stray inductance between the two, all of them have to be of
+/// one kind. `None` if the data of the device do not say. If no device turns off, e.g. with a resistive load,
+/// there is no recovery. `kinds` holds the kind per element of `c`.
 pub(super) fn freewheel_at(
     c: &Circuit,
     events: &[SwitchingEvent],
@@ -302,11 +310,31 @@ pub(super) fn freewheel_at(
         }
     };
     let (from, to) = ends(e);
-    let near = |x: &&&SwitchingEvent| ends(x).0 == from || ends(x).1 == to;
-    let common: Vec<_> = off.iter().filter(near).copied().collect();
-    let mut found = if common.is_empty() { off } else { common }
-        .into_iter()
-        .map(|x| kinds[x.element]);
+    if off.is_empty() {
+        return Some(FreewheelKind::WithoutRecovery);
+    }
+    let stiff = |node: NodeId| {
+        c.elements.iter().any(|e| {
+            let holds_voltage = matches!(
+                e.kind,
+                ElementKind::VoltageSource(_)
+                    | ElementKind::Capacitor { .. }
+                    | ElementKind::NonlinearCapacitor { .. }
+            );
+            holds_voltage && (e.a == node || e.b == node)
+        })
+    };
+    let at = |nodes: (bool, bool)| -> Vec<&SwitchingEvent> {
+        let near =
+            |x: &&&SwitchingEvent| (nodes.0 && ends(x).0 == from) || (nodes.1 && ends(x).1 == to);
+        off.iter().filter(near).copied().collect()
+    };
+    let candidates = [
+        at((!stiff(from), !stiff(to))),
+        at((true, true)),
+        off.clone(),
+    ];
+    let mut found = (candidates.iter().find(|x| !x.is_empty())?.iter()).map(|x| kinds[x.element]);
     let kind = found.next()??;
     found.all(|k| k == Some(kind)).then_some(kind)
 }
@@ -822,4 +850,36 @@ pub fn circuit_losses_coupled(
         t_j: r.t_j,
         iterations: r.iterations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two partners of different kinds: the misfit with most of the energy counts, not the one named last in the enum.
+    #[test]
+    fn the_largest_misfit_is_reported() {
+        use TurnOnBasis::*;
+        let worst = |energies: &[(TurnOnBasis, f64)]| {
+            let mut on = TurnOnEnergies::default();
+            for (b, e) in energies {
+                on.add(Some(*b), *e);
+            }
+            on.worst(1.0)
+        };
+        assert_eq!(worst(&[(TooHigh, 0.01), (TooLow, 0.9)]), Some(TooLow));
+        assert_eq!(
+            worst(&[(IncludesRecovery, 0.9), (TooHigh, 0.01)]),
+            Some(TooHigh)
+        );
+        assert_eq!(
+            worst(&[(NoRecovery, 0.9), (NotStated, 0.1)]),
+            Some(NotStated)
+        );
+        assert_eq!(
+            worst(&[(NoRecovery, 0.9), (TooHigh, 1e-4)]),
+            Some(NoRecovery)
+        );
+        assert_eq!(worst(&[(TooHigh, 1e-4)]), None);
+    }
 }

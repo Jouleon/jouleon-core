@@ -379,14 +379,6 @@ fn drawn_circuit_finds_the_freewheeling_diode() {
     c.switch("Q", sw, gnd, 1e-6, 1e8, Pwm::new(1e5, 0.5));
     c.diode("D", sw, out, 1e-6, 1e8, 0.0);
     c.voltage_source("Vout", out, gnd, Waveform::Dc { value: 800.0 });
-    let device =
-        |name: &str, switch: Option<MosfetParams>, diode: Option<DiodeParams>| DeviceSpec {
-            name: name.into(),
-            switch: switch.map(|m| (name.into(), SwitchModel::Mosfet(m))),
-            diode: diode.map(|d| (name.into(), d)),
-            v_commutation: None,
-            c_oss: 0.0,
-        };
     let opts = SwitchingOptions::new(1e-4, 1e-7);
     let res = c.switching_transient(&opts, None).unwrap();
     // Two devices with a thermal resistance so small that they stay at 25 °C.
@@ -418,8 +410,8 @@ fn drawn_circuit_finds_the_freewheeling_diode() {
     ] {
         let known = d.is_some();
         let devices = [
-            device("Q", Some(m), None),
-            device("D", None, d.or(Some(schottky()))),
+            spec("Q", Some(m), None),
+            spec("D", None, d.or(Some(schottky()))),
         ];
         let devices = &devices[..if known { 2 } else { 1 }];
         let t = vec![25.0; devices.len()];
@@ -441,6 +433,87 @@ fn drawn_circuit_finds_the_freewheeling_diode() {
         close(r.devices[0].losses.switching, p, 2e-3);
         assert_eq!(r.devices[0].turn_on, Some(basis));
     }
+}
+
+/// The turn-on of Q1 in the circuit `c` with `devices`: switching loss (W) and fit of E_on at 25 °C.
+fn q1(c: &Circuit, devices: &[DeviceSpec]) -> (f64, Option<TurnOnBasis>) {
+    let res = c.switching_transient(&SwitchingOptions::new(1e-4, 1e-7), None);
+    let t = vec![25.0; devices.len()];
+    let l = circuit_losses(c, &res.unwrap(), (5e-5, 1e-4), devices, &t).unwrap();
+    (l.devices[0].losses.switching, l.devices[0].turn_on)
+}
+
+fn spec(name: &str, switch: Option<MosfetParams>, diode: Option<DiodeParams>) -> DeviceSpec {
+    DeviceSpec {
+        name: name.into(),
+        switch: switch.map(|m| (name.into(), SwitchModel::Mosfet(m))),
+        diode: diode.map(|d| (name.into(), d)),
+        v_commutation: None,
+        c_oss: 0.0,
+    }
+}
+
+/// Two phases on the same rails, half a period apart. At a duty cycle of 0.5 the switch of one phase turns off at the
+/// instant at which that of the other turns on; the freewheeling device is still the diode of the own phase. By hand,
+/// boost 400 → 800 V and buck 800 → 400 V with 20 A per phase: 15 W as in the drawn boost above, at every duty cycle.
+#[test]
+fn interleaved_phases_find_their_own_diode() {
+    let gnd = NodeId::GROUND;
+    for boost in [true, false] {
+        for duty in [0.48, 0.5] {
+            let mut c = Circuit::new();
+            let (low, high) = (c.add_node("low"), c.add_node("high"));
+            c.voltage_source("Vlow", low, gnd, Waveform::Dc { value: 400.0 });
+            c.voltage_source("Vhigh", high, gnd, Waveform::Dc { value: 800.0 });
+            for (k, phase) in [(1, 0.0), (2, 0.5)] {
+                let sw = c.add_node(&format!("sw{k}"));
+                let gate = Pwm {
+                    phase,
+                    ..Pwm::new(1e5, duty)
+                };
+                let (l, q, d) = (format!("L{k}"), format!("Q{k}"), format!("D{k}"));
+                if boost {
+                    c.inductor(&l, low, sw, 0.1, 20.0);
+                    c.switch(&q, sw, gnd, 1e-6, 1e8, gate);
+                    c.diode(&d, sw, high, 1e-6, 1e8, 0.0);
+                } else {
+                    c.inductor(&l, sw, low, 0.1, 20.0);
+                    c.switch(&q, high, sw, 1e-6, 1e8, gate);
+                    c.diode(&d, gnd, sw, 1e-6, 1e8, 0.0);
+                }
+            }
+            for (m, p, basis) in [
+                (sic(), 15.0, TurnOnBasis::NoRecovery),
+                (plain(Some(WithRecovery)), 25.0, TurnOnBasis::TooHigh),
+            ] {
+                let (got, fit) = q1(
+                    &c,
+                    &[
+                        spec("Q1", Some(m.clone()), None),
+                        spec("Q2", Some(m), None),
+                        spec("D1", None, Some(schottky())),
+                        spec("D2", None, Some(schottky())),
+                    ],
+                );
+                close(got, p, 2e-3);
+                assert_eq!(fit, Some(basis), "boost {boost}, duty {duty}");
+            }
+        }
+    }
+}
+
+/// A resistor of 40 Ω at 800 V: 20 A at both edges, and no device turns off that could recover. 15 W as above.
+#[test]
+fn resistive_load_has_no_recovery() {
+    let gnd = NodeId::GROUND;
+    let mut c = Circuit::new();
+    let (inp, d) = (c.add_node("in"), c.add_node("d"));
+    c.voltage_source("V", inp, gnd, Waveform::Dc { value: 800.0 });
+    c.resistor("R", inp, d, 40.0);
+    c.switch("Q1", d, gnd, 1e-6, 1e8, Pwm::new(1e5, 0.5));
+    let (p, fit) = q1(&c, &[spec("Q1", Some(sic()), None)]);
+    close(p, 15.0, 2e-3);
+    assert_eq!(fit, Some(TurnOnBasis::NoRecovery));
 }
 
 /// Simulated edges of an invented 1200 V SiC MOSFET at 800 V and 33 A, with the body diode of the same part as

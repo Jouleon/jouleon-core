@@ -44,6 +44,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::losses::turn_on::is_hard_turn_on;
 use crate::losses::{
     leakage_turn_on_factor, DiodeParams, Losses, MosfetParams, TurnOnBasis, T_J_RISE,
 };
@@ -319,7 +320,8 @@ impl PushPullOperatingPoint {
         switches: [&MosfetParams; 2],
         rectifiers: [&DiodeParams; 2],
     ) -> Result<[Option<TurnOnBasis>; 2]> {
-        let on = self.waveforms()?.i_switch_on > 0.0;
+        let w = self.waveforms()?;
+        let on = is_hard_turn_on(w.i_switch_on, w.i_switch_off);
         let basis = |k: usize| switches[k].turn_on_basis(rectifiers[1 - k].freewheel_kind());
         Ok([0, 1].map(|k| on.then(|| basis(k))))
     }

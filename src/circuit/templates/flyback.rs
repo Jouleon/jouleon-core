@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{add_energy, check, TemplateCircuit, TemplateDevice, TemplateWinding};
 use crate::circuit::losses::{CircuitLosses, ElementLosses};
 use crate::circuit::{Circuit, NodeId, Pwm, SwitchingResult, TransformerWinding, Waveform};
+use crate::losses::turn_on::is_hard_turn_on;
 use crate::losses::{DiodeParams, MosfetParams, T_J_RISE};
 use crate::topology::FlybackOperatingPoint;
 use crate::{Error, Result};
@@ -193,7 +194,8 @@ impl FlybackTemplate {
                 let (i_ref, v_ref) = model.reference_point();
                 let kind = tc.devices[1].freewheel_kind();
                 let e_ref = model.turn_on_energy(i_ref, v_ref, T_J_RISE, kind)?;
-                losses.devices[0].turn_on = model.turn_on_basis(kind);
+                losses.devices[0].turn_on =
+                    (model.turn_on_basis(kind)).filter(|_| is_hard_turn_on(i_on, i_off));
                 e += op.turn_on_factor(e_ref, i_ref, v_ref, i_on)?
                     * model.turn_on_energy(i_on, op.v_turn_on(true), t_j[0], kind)?;
             }
