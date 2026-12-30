@@ -321,7 +321,10 @@
 //! (`benchmarks/xsim`, rel_tol 1e-6: `rc-ladder-1000` 17 factorisations for 1463 steps, before
 //! 506 for 1364; `sync-buck` 29 for 20 421 steps, before 3237). The consistent solutions at
 //! events keep their assembled system and the factors per (switch states, relaxed loops) the
-//! same way. In a circuit of linear elements a system that keeps coming back is solved for all its
+//! same way. A step cut at a located event has a length that does not come back: its factors stay
+//! out of that cache, so that they push no ladder step out of it, and are computed anew in the
+//! pivot order of the last such step of the same switch states ([`Lu::refactor`]; at most 8 of them
+//! and 2²¹ stored values). In a circuit of linear elements a system that keeps coming back is solved for all its
 //! unit inputs once; from then on a step is one product of that matrix with the states, their
 //! derivatives and the sources (`step_map`). The runs of one steady-state search share all of this
 //! (`RunCache`), so its later periods factorise next to nothing. Counters: [`SwitchingResult::factorizations`] and
@@ -352,7 +355,7 @@ use super::cutset::{dependent_currents, find_cut_laws, find_off_state_laws, is_i
 use super::lu::Lu;
 use super::sparse::SparseMatrix;
 use super::stamp::{alpha, beta, History, MnaSystem, StepMethod};
-use super::step_map::{FactorCache, LinearMap, LU_CACHE_ENTRIES, MAX_MAP_VALUES};
+use super::step_map::{FactorCache, LinearMap, LU_CACHE_ENTRIES, LU_CACHE_MAX_NNZ, MAX_MAP_VALUES};
 use super::transformer::{find, union, Magnetics};
 use super::{Circuit, ElementKind, NodeId, ReactiveCurve, Waveform};
 use crate::{Error, Result};
@@ -1427,7 +1430,8 @@ impl Drive {
 }
 
 /// Maximum number of per-switch-state scratch LU slots kept for non-cacheable event refinement
-/// steps (refactored in place via [`Lu::refactor`] without polluting [`FactorCache`]).
+/// steps (refactored in place via [`Lu::refactor`] without polluting [`FactorCache`]). Together they
+/// hold at most [`LU_CACHE_MAX_NNZ`] entries, as a cache does (at least one slot).
 const SCRATCH_LU_ENTRIES: usize = 8;
 
 /// One slot in the non-evicting scratch LU pool of [`StepSystem`].
@@ -1437,6 +1441,16 @@ struct ScratchSlot {
     segments: Vec<usize>,
     bits: u64,
     lu: Lu,
+}
+
+/// Drops the oldest slots of the scratch pool until factors with `nnz` stored entries fit.
+fn make_scratch_room(scratch: &mut Vec<ScratchSlot>, nnz: usize) {
+    let mut stored: usize = scratch.iter().map(|s| s.lu.nnz()).sum();
+    while scratch.len() >= SCRATCH_LU_ENTRIES
+        || (!scratch.is_empty() && stored + nnz > LU_CACHE_MAX_NNZ)
+    {
+        stored -= scratch.remove(0).lu.nnz();
+    }
 }
 
 /// Assembly and factors of the step systems ([`Engine::step`]) with buffers.
@@ -4801,9 +4815,7 @@ impl Engine<'_> {
                     self.stamp_step_matrix(sys, ht, rule, segments);
                     let factors = self.factor(&mut sys.a)?;
                     self.nnz_lu.set(self.nnz_lu.get().max(factors.nnz()));
-                    if scratch.len() >= SCRATCH_LU_ENTRIES {
-                        scratch.remove(0);
-                    }
+                    make_scratch_room(scratch, factors.nnz());
                     scratch.push(ScratchSlot {
                         method,
                         on: SwitchKey::from_slice(on, on_mask),
@@ -6134,6 +6146,38 @@ mod tests {
         };
         assert_eq!(run(values).unwrap(), full);
         too_many(run(values / 2));
+    }
+
+    #[test]
+    fn the_scratch_factors_are_limited_in_number_and_size() {
+        // Dense factors of a unit matrix: n² stored entries.
+        let slot = |bits: u64, n: usize| {
+            let mut a = vec![0.0; n * n];
+            a.iter_mut().step_by(n + 1).for_each(|d| *d = 1.0);
+            ScratchSlot {
+                method: StepMethod::Trapezoidal,
+                on: SwitchKey::from_slice(&[], 0),
+                segments: Vec::new(),
+                bits,
+                lu: Lu::factor_dense(a, n).unwrap(),
+            }
+        };
+        let kept = |pool: &[ScratchSlot]| pool.iter().map(|s| s.bits).collect::<Vec<_>>();
+        let mut pool = Vec::new();
+        for k in 0..SCRATCH_LU_ENTRIES as u64 + 3 {
+            make_scratch_room(&mut pool, 4);
+            pool.push(slot(k, 2));
+        }
+        // The last ones.
+        assert_eq!(
+            kept(&pool),
+            (3..SCRATCH_LU_ENTRIES as u64 + 3).collect::<Vec<_>>()
+        );
+        // Large factors leave room for fewer, one that is larger than the limit for none.
+        make_scratch_room(&mut pool, LU_CACHE_MAX_NNZ - 8);
+        assert_eq!(pool.len(), 2);
+        make_scratch_room(&mut pool, LU_CACHE_MAX_NNZ + 1);
+        assert!(pool.is_empty());
     }
 
     #[test]

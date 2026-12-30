@@ -28,8 +28,8 @@ use crate::Result;
 pub(super) const LU_CACHE_ENTRIES: usize = 64;
 
 /// Most stored entries per cache (count, summed over its factorisations, L and U, and maps):
-/// about 32 MiB of values and indices per cache, about 64 MiB for both caches of a run (kept
-/// moderate for mobile devices). Large circuits keep fewer than [`LU_CACHE_ENTRIES`]
+/// about 32 MiB of values and indices per cache, about 96 MiB for both caches of a run and its factors of
+/// event steps, which have the same limit (kept moderate for mobile devices). Large circuits keep fewer than [`LU_CACHE_ENTRIES`]
 /// factorisations (at least one).
 pub(super) const LU_CACHE_MAX_NNZ: usize = 1 << 21;
 
