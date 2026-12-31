@@ -816,6 +816,9 @@ pub fn switching_transient_thermal(
     })
 }
 
+/// Absolute zero in °C.
+const T_ABS_ZERO: f64 = -273.15;
+
 /// Number of equal steps of [`heating_times`].
 const HEATING_STEPS: usize = 1000;
 
@@ -833,7 +836,8 @@ pub fn heating_times(t_stop: f64) -> Result<Vec<f64>> {
     times.extend((1..HEATING_STEPS).map(|k| k as f64 * step));
     times.push(t_stop);
     times.sort_by(f64::total_cmp);
-    times.dedup();
+    // A point of both series is one point, also where the two differ by a rounding error.
+    times.dedup_by(|b, a| *b - *a <= 1e-9 * *b);
     if times.len() < HEATING_STEPS || step < f64::MIN_POSITIVE {
         return Err(Error::InvalidParameter(format!(
             "t_stop = {t_stop} s is too short"
@@ -849,7 +853,8 @@ pub fn heating_times(t_stop: f64) -> Result<Vec<f64>> {
 /// A node without heat capacity follows the others at once, so it leaves its temperature of `start` within
 /// the first step.
 ///
-/// Errors: [`Error::InvalidParameter`] for the times, the start temperatures or an unknown node;
+/// Errors: [`Error::InvalidParameter`] for the times, the start temperatures, an unknown node or a recorded
+/// temperature below absolute zero (heat sources that take out more heat than can flow in);
 /// [`Error::SingularMatrix`] for a node without heat capacity that no resistance connects to the others.
 pub fn heating_curve(
     network: &ThermalNetwork,
@@ -891,7 +896,14 @@ pub fn heating_curve(
             model.step(h, &[0.0], t_ambient)?;
         }
         for n in &mut nodes {
-            n.t.push(model.node_temperatures()[n.node]);
+            let t = model.node_temperatures()[n.node];
+            if t < T_ABS_ZERO {
+                return Err(Error::InvalidParameter(format!(
+                    "the heat sources cool node {} below absolute zero ({t} °C at {} s)",
+                    n.node, times[p]
+                )));
+            }
+            n.t.push(t);
         }
     }
     Ok(ThermalTrace {

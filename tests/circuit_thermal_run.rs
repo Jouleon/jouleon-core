@@ -771,7 +771,16 @@ fn wrong_heating_curves() {
     for t in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-323] {
         assert!(heating_times(t).is_err(), "{t}");
     }
-    assert!(heating_times(1e-9).is_ok() && heating_times(1e9).is_ok());
+    // 0, 79 early points up to 7.9 equal steps, one of them equal to the first step, and 1000 steps.
+    for t in [1e-9, 0.7, 900.0, 3600.0, 1e9] {
+        assert_eq!(heating_times(t).unwrap().len(), 1079, "{t} s");
+    }
+    // 200 W out of a node with 2 K/W to ambient: 400 K below it.
+    let mut cold = ThermalNetwork::new(1);
+    cold.add_resistance(Some(0), None, 2.0).unwrap();
+    cold.add_heat_source(0, -200.0).unwrap();
+    let r = heating_curve(&cold, T_A, &ThermalStart::Ambient, &[0.0, 1.0], &[0]);
+    assert!(matches!(r, Err(Error::InvalidParameter(_))), "{r:?}");
     // Nothing holds the temperature of a node without resistance and capacity.
     let alone = ThermalNetwork::new(1);
     let r = heating_curve(&alone, T_A, &ThermalStart::Ambient, &[0.0, 1.0], &[0]);
