@@ -4,6 +4,14 @@ All notable changes to `jouleon-core` are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.1.0] - 2026-12-31
+
+### Added
+
+- `circuit::thermal_run::heating_curve`: temperatures over time of a thermal network that has only constant heat
+  sources, without a circuit and without devices. `heating_times` gives points that show fast and slow parts.
+- `ThermalNetwork::time_constant_sum`: how long a thermal network takes to heat up.
+
 ## [5.0.1] - 2026-12-30
 
 ### Changed

@@ -8,8 +8,8 @@ use jouleon_core::circuit::electro_thermal::{apply_junction_temperatures, Circui
 use jouleon_core::circuit::losses::{circuit_losses, DeviceSpec, SwitchModel};
 use jouleon_core::circuit::operating_points::OperatingPointLosses;
 use jouleon_core::circuit::thermal_run::{
-    periodic_junction_temperature, switching_transient_thermal, ThermalRun, ThermalRunOptions,
-    ThermalStart, ThermalTrace,
+    heating_curve, heating_times, periodic_junction_temperature, switching_transient_thermal,
+    ThermalRun, ThermalRunOptions, ThermalStart, ThermalTrace,
 };
 use jouleon_core::circuit::{Circuit, Control, NodeId, Pwm, SwitchingOptions, Waveform};
 use jouleon_core::coupling::FixedPointOptions;
@@ -665,4 +665,124 @@ fn load_profile_of_a_circuit() {
     assert!(losses.losses(&[f64::NAN], &[25.0]).is_err());
     let many = (0..60).try_for_each(|k| losses.losses(&[k as f64 + 1.5], &[25.0]).map(|_| ()));
     assert!(matches!(many, Err(Error::InvalidParameter(m)) if m.contains("steps")));
+}
+
+// --- Without devices ---------------------------------------------------------------------------
+
+/// P = 10 W on C = 100 J/K over R = 2 K/W: T(t) = T_a + P·R·(1 − e^(−t/(R·C))), τ = 200 s; from another
+/// start temperature the difference decays with the same τ.
+#[test]
+fn heat_source_on_one_capacity() {
+    let mut net = ThermalNetwork::new(1);
+    net.add_resistance(Some(0), None, 2.0).unwrap();
+    net.add_capacitance(0, 100.0).unwrap();
+    net.add_heat_source(0, 10.0).unwrap();
+    let times = heating_times(1000.0).unwrap();
+    assert_eq!((times[0], times[times.len() - 1]), (0.0, 1000.0));
+    assert!(times
+        .windows(2)
+        .all(|w| w[1] > w[0] && w[1] - w[0] <= 1.0 + 1e-9));
+    for (start, t_0) in [
+        (ThermalStart::Ambient, T_A),
+        (ThermalStart::Uniform(90.0), 90.0),
+    ] {
+        let r = heating_curve(&net, T_A, &start, &times, &[0]).unwrap();
+        assert!(r.devices.is_empty() && r.times == times);
+        for (t, got) in times.iter().zip(&r.nodes[0].t) {
+            let want = T_A + 20.0 + (t_0 - T_A - 20.0) * (-t / 200.0).exp();
+            assert!(
+                (got - want).abs() < 1e-9,
+                "{got} instead of {want} at {t} s"
+            );
+        }
+    }
+}
+
+/// Chip and heat sink: C₁ = 0.1 J/K –(0.5 K/W)– C₂ = 200 J/K –(1 K/W)– 60 °C, with a node without heat
+/// capacity in the middle of the first resistance, 20 W taken from there and 50 W into C₁. The state
+/// x = (T₁ − T₁∞, T₂ − T₂∞) follows the matrix exponential of the 2 × 2 system, here by its eigenvalues.
+#[test]
+fn two_capacities_a_massless_node_and_a_fixed_temperature() {
+    let (c1, c2, r1, r2) = (0.1, 200.0, 0.5, 1.0);
+    let mut net = ThermalNetwork::new(3);
+    net.add_resistance(Some(0), Some(1), 0.5 * r1).unwrap();
+    net.add_resistance(Some(1), Some(2), 0.5 * r1).unwrap();
+    net.add_resistance_to_temperature(2, r2, 60.0).unwrap();
+    net.add_capacitance(0, c1).unwrap();
+    net.add_capacitance(2, c2).unwrap();
+    net.add_heat_source(0, 50.0).unwrap();
+    net.add_heat_source(1, -20.0).unwrap();
+    let times = heating_times(600.0).unwrap();
+    let r = heating_curve(&net, T_A, &ThermalStart::Ambient, &times, &[0, 1, 2]).unwrap();
+    // Steady state: 30 W reach the sink, 50 W leave the chip.
+    let sink = 60.0 + 30.0 * r2;
+    let end = [sink + 0.5 * r1 * 30.0 + 0.5 * r1 * 50.0, sink];
+    // dx/dt = A·x.
+    let a = [
+        [-1.0 / (r1 * c1), 1.0 / (r1 * c1)],
+        [1.0 / (r1 * c2), -(1.0 / r1 + 1.0 / r2) / c2],
+    ];
+    let (tr, det) = (a[0][0] + a[1][1], a[0][0] * a[1][1] - a[0][1] * a[1][0]);
+    let root = (0.25 * tr * tr - det).sqrt();
+    let l1 = 0.5 * tr - root;
+    let l2 = det / l1;
+    let sum = net.time_constant_sum().unwrap();
+    assert!((sum / (-1.0 / l1 - 1.0 / l2) - 1.0).abs() < 1e-9, "{sum} s");
+    let x0 = [T_A - end[0], T_A - end[1]];
+    for (p, t) in times.iter().enumerate().skip(1) {
+        // e^(A·t) = (e^(l1·t)·(A − l2) − e^(l2·t)·(A − l1))/(l1 − l2).
+        let (e1, e2) = ((l1 * t).exp() / (l1 - l2), (l2 * t).exp() / (l1 - l2));
+        let x = [0, 1].map(|i| {
+            let ax = a[i][0] * x0[0] + a[i][1] * x0[1];
+            e1 * (ax - l2 * x0[i]) - e2 * (ax - l1 * x0[i])
+        });
+        let (t1, t2) = (end[0] + x[0], end[1] + x[1]);
+        // Nodal equation of the massless node: the mean of its neighbours less 20 W over r1/4.
+        let want = [t1, 0.5 * (t1 + t2) - 20.0 * 0.25 * r1, t2];
+        for (n, want) in r.nodes.iter().zip(want) {
+            assert!(
+                (n.t[p] - want).abs() < 1e-7,
+                "{} instead of {want} at {t} s",
+                n.t[p]
+            );
+        }
+    }
+    // The chip has settled on the sink long before the sink moves, and the early points show that.
+    assert!(times.iter().filter(|t| **t > 0.0 && **t < 0.05).count() > 30);
+}
+
+#[test]
+fn wrong_heating_curves() {
+    let mut net = ThermalNetwork::new(1);
+    net.add_resistance(Some(0), None, 1.0).unwrap();
+    assert_eq!(net.time_constant_sum().unwrap(), 0.0);
+    let bad = |times: &[f64], nodes: &[usize]| {
+        let r = heating_curve(&net, T_A, &ThermalStart::Ambient, times, nodes);
+        assert!(matches!(r, Err(Error::InvalidParameter(_))), "{r:?}");
+    };
+    bad(&[], &[]);
+    bad(&[0.0], &[]);
+    bad(&[0.0, 0.0], &[]);
+    bad(&[0.0, 2.0, 1.0, 3.0], &[]);
+    bad(&[0.0, f64::NAN, 1.0], &[]);
+    bad(&[0.0, 1.0], &[1]);
+    let start = ThermalStart::Nodes(vec![20.0; 2]);
+    assert!(heating_curve(&net, T_A, &start, &[0.0, 1.0], &[0]).is_err());
+    for t in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-323] {
+        assert!(heating_times(t).is_err(), "{t}");
+    }
+    // 0, 79 early points up to 7.9 equal steps, one of them equal to the first step, and 1000 steps.
+    for t in [1e-9, 0.7, 900.0, 3600.0, 1e9] {
+        assert_eq!(heating_times(t).unwrap().len(), 1079, "{t} s");
+    }
+    // 200 W out of a node with 2 K/W to ambient: 400 K below it.
+    let mut cold = ThermalNetwork::new(1);
+    cold.add_resistance(Some(0), None, 2.0).unwrap();
+    cold.add_heat_source(0, -200.0).unwrap();
+    let r = heating_curve(&cold, T_A, &ThermalStart::Ambient, &[0.0, 1.0], &[0]);
+    assert!(matches!(r, Err(Error::InvalidParameter(_))), "{r:?}");
+    // Nothing holds the temperature of a node without resistance and capacity.
+    let alone = ThermalNetwork::new(1);
+    let r = heating_curve(&alone, T_A, &ThermalStart::Ambient, &[0.0, 1.0], &[0]);
+    assert!(matches!(r, Err(Error::SingularMatrix)), "{r:?}");
 }
