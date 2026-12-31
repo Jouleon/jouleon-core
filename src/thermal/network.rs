@@ -141,6 +141,34 @@ impl ThermalNetwork {
         Ok(self)
     }
 
+    /// Sum of the time constants of the network in s: Σ C_i·R_ii over the nodes with a heat capacity C_i in
+    /// J/K, where R_ii in K/W is the rise of node i per watt at node i. It is an upper bound of the slowest
+    /// time constant and equal to it with one heat capacity, so after five times this value every
+    /// natural mode has decayed below 1 %. 0 without a heat capacity.
+    ///
+    /// Reference: the time constants are the eigenvalues of R·C with the diagonal matrix C, and their sum is
+    /// its trace; sum of the open-circuit time constants, B. L. Cochrun and A. Grabel, "A method for the
+    /// determination of the transfer function of electronic circuits", IEEE Trans. Circuit Theory 20 (1973)
+    /// 16-20.
+    ///
+    /// Errors: as [`Self::transfer_resistances`].
+    pub fn time_constant_sum(&self) -> Result<f64> {
+        let nodes: Vec<usize> = (0..self.nodes)
+            .filter(|&n| self.capacitance(n) > 0.0)
+            .collect();
+        if nodes.is_empty() {
+            return Ok(0.0);
+        }
+        let r = self.transfer_resistances(&nodes)?;
+        let sum = (nodes.iter().enumerate())
+            .map(|(k, &n)| self.capacitance(n) * r[k][k])
+            .sum::<f64>();
+        match sum.is_finite() {
+            true => Ok(sum),
+            false => Err(Error::NonFinite("sum of the thermal time constants".into())),
+        }
+    }
+
     /// Total heat capacity of node `node` in J/K (0 for a massless node or an index out of
     /// range).
     pub fn capacitance(&self, node: usize) -> f64 {

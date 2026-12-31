@@ -36,6 +36,9 @@
 //! waveforms are known: the parameters stay at the given junction temperatures (the means) and only the
 //! network is solved, for the state that repeats after the period.
 //!
+//! [`heating_curve`] is the case without any device: a network with constant heat sources, e.g. a drawn
+//! heat sink without a circuit.
+//!
 //! Reference for the pulse-by-pulse superposition of losses on Z_th: A. Wintrich, U. Nicolai,
 //! W. Tursky, T. Reimann, *Application Manual Power Semiconductors*, 2nd ed., SEMIKRON 2015,
 //! section 5.2.2.
@@ -55,7 +58,7 @@ use super::{
     SwitchingResult, MAX_RECORDED_VALUES,
 };
 use crate::losses::Losses;
-use crate::thermal::{ThermalScheme, ThermalTransient};
+use crate::thermal::{ThermalNetwork, ThermalScheme, ThermalTransient};
 use crate::{Error, Result};
 
 /// Temperatures at the start of a [`switching_transient_thermal`].
@@ -752,13 +755,7 @@ pub fn switching_transient_thermal(
         )));
     }
     let mut th = Integrator::new(c, devices, thermal, run.average_from, &run.record_nodes)?;
-    match &run.start {
-        ThermalStart::Ambient => th.model.reset(thermal.t_ambient)?,
-        ThermalStart::Uniform(t) => th
-            .model
-            .set_node_temperatures(&vec![*t; th.model.node_count()])?,
-        ThermalStart::Nodes(t) => th.model.set_node_temperatures(t)?,
-    }
+    set_start(&mut th.model, &run.start, thermal.t_ambient)?;
     th.start();
     let mut t_j = th.model.t_j();
     // The controller can measure the junction temperatures of the interval.
@@ -817,6 +814,104 @@ pub fn switching_transient_thermal(
         node_temperatures: th.model.node_temperatures().to_vec(),
         waveforms,
     })
+}
+
+/// Number of equal steps of [`heating_times`].
+const HEATING_STEPS: usize = 1000;
+
+/// Times in s from 0 to `t_stop` (s) for a [`heating_curve`]: 1000 equal steps, and before them 20 points per
+/// decade from 10⁻⁶·`t_stop` on, so that small heat capacities next to large ones show their rise.
+///
+/// Errors: [`Error::InvalidParameter`] for a `t_stop` that is not finite and > 0 or too small to divide.
+pub fn heating_times(t_stop: f64) -> Result<Vec<f64>> {
+    check_interval("t_stop", t_stop)?;
+    let step = t_stop / HEATING_STEPS as f64;
+    let early = (0..).map(|k| t_stop * 10f64.powf(-6.0 + f64::from(k) / 20.0));
+    let mut times = vec![0.0];
+    // Up to where the equal steps are the finer ones.
+    times.extend(early.take_while(|t| t * (10f64.powf(0.05) - 1.0) < step));
+    times.extend((1..HEATING_STEPS).map(|k| k as f64 * step));
+    times.push(t_stop);
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    if times.len() < HEATING_STEPS || step < f64::MIN_POSITIVE {
+        return Err(Error::InvalidParameter(format!(
+            "t_stop = {t_stop} s is too short"
+        )));
+    }
+    Ok(times)
+}
+
+/// Temperatures over time of a thermal `network` without devices: only its constant heat sources, its fixed
+/// temperatures and the ambient temperature `t_ambient` (°C) act. `times` are the points in s (at least two,
+/// not decreasing; the first one has the temperatures of `start`), `record_nodes` the indices of the nodes to
+/// record. The result is exact at every point, whatever their distance ([`ThermalScheme::Exponential`]).
+/// A node without heat capacity follows the others at once, so it leaves its temperature of `start` within
+/// the first step.
+///
+/// Errors: [`Error::InvalidParameter`] for the times, the start temperatures or an unknown node;
+/// [`Error::SingularMatrix`] for a node without heat capacity that no resistance connects to the others.
+pub fn heating_curve(
+    network: &ThermalNetwork,
+    t_ambient: f64,
+    start: &ThermalStart,
+    times: &[f64],
+    record_nodes: &[usize],
+) -> Result<ThermalTrace> {
+    let (from, to) = match (times.first(), times.last()) {
+        (Some(&a), Some(&b)) if b > a => (a, b),
+        _ => {
+            return Err(Error::InvalidParameter(
+                "a heating curve needs times that increase".into(),
+            ))
+        }
+    };
+    if !times.iter().all(|t| t.is_finite()) || times.windows(2).any(|w| w[1] < w[0]) {
+        return Err(Error::InvalidParameter(
+            "the times of a heating curve must be finite and must not decrease".into(),
+        ));
+    }
+    // The model wants a heat source: one without heat.
+    let mut model = ThermalTransient::network(network, &[0], ThermalScheme::Exponential)?;
+    if let Some(n) = record_nodes.iter().find(|&&n| n >= model.node_count()) {
+        return Err(Error::InvalidParameter(format!(
+            "record_nodes: the thermal network has no node {n}"
+        )));
+    }
+    set_start(&mut model, start, t_ambient)?;
+    let mut nodes: Vec<NodeTrace> = (record_nodes.iter())
+        .map(|&node| NodeTrace {
+            node,
+            t: Vec::with_capacity(times.len()),
+        })
+        .collect();
+    for p in 0..times.len() {
+        let h = if p == 0 { 0.0 } else { times[p] - times[p - 1] };
+        if h > 0.0 {
+            model.step(h, &[0.0], t_ambient)?;
+        }
+        for n in &mut nodes {
+            n.t.push(model.node_temperatures()[n.node]);
+        }
+    }
+    Ok(ThermalTrace {
+        times: times.to_vec(),
+        loss_interval: to - from,
+        devices: Vec::new(),
+        nodes,
+    })
+}
+
+/// Sets the temperatures of `start` at the ambient temperature `t_ambient` (°C).
+fn set_start(model: &mut ThermalTransient, start: &ThermalStart, t_ambient: f64) -> Result<()> {
+    match start {
+        ThermalStart::Ambient => model.reset(t_ambient),
+        ThermalStart::Uniform(t) => {
+            let t = vec![*t; model.node_count()];
+            model.set_node_temperatures(&t)
+        }
+        ThermalStart::Nodes(t) => model.set_node_temperatures(t),
+    }
 }
 
 /// Junction temperatures over one period of a circuit in a periodic steady state (see the
