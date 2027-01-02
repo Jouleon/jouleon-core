@@ -161,7 +161,7 @@ impl ThermalNetwork {
         }
         let r = self.transfer_resistances(&nodes)?;
         let sum = (nodes.iter().enumerate())
-            .map(|(k, &n)| self.capacitance(n) * r[k][k])
+            .map(|(k, &n)| self.capacitance(n) * r[n][k])
             .sum::<f64>();
         match sum.is_finite() {
             true => Ok(sum),

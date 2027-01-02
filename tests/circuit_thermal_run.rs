@@ -751,6 +751,24 @@ fn two_capacities_a_massless_node_and_a_fixed_temperature() {
     assert!(times.iter().filter(|t| **t > 0.0 && **t < 0.05).count() > 30);
 }
 
+/// Nodes without heat capacity may come before the others. One capacity C = 2.5 J/K at a node with 6 K/W to
+/// ambient and a second path over 12 K/W and 1 K/W has the time constant C·(6 ∥ 13 K/W); a second capacity of
+/// 4 J/K behind 5 K/W of its own adds 20 s.
+#[test]
+fn time_constants_behind_massless_nodes() {
+    let mut net = ThermalNetwork::new(4);
+    net.add_resistance(Some(0), None, 1.0).unwrap();
+    net.add_resistance(Some(0), Some(1), 12.0).unwrap();
+    net.add_resistance(Some(1), None, 6.0).unwrap();
+    net.add_resistance(Some(2), None, 3.0).unwrap();
+    net.add_resistance(Some(3), None, 5.0).unwrap();
+    net.add_capacitance(1, 2.5).unwrap();
+    let one = 2.5 * 6.0 * 13.0 / 19.0;
+    assert!((net.time_constant_sum().unwrap() - one).abs() < 1e-12);
+    net.add_capacitance(3, 4.0).unwrap();
+    assert!((net.time_constant_sum().unwrap() - one - 20.0).abs() < 1e-12);
+}
+
 #[test]
 fn wrong_heating_curves() {
     let mut net = ThermalNetwork::new(1);
